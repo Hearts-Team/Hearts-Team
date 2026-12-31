@@ -118,13 +118,15 @@ def test_read_uses_selected_provider_and_meters_one_request(
     proxy, engine, api, budget_path, monkeypatch
 ):
     monkeypatch.setenv("OPENAI_API_KEY", "offline-test")
-    monkeypatch.setenv("HEARTS_MAIN_MODEL", "openai")
+    # 서버 기본값과 다른 모델을 선택한 경우에도 그 요청과 비용 주체만 사용한다.
+    monkeypatch.setenv("HEARTS_MAIN_MODEL", "ergo")
     sent, responses = api
     body = request("월요일 일정") | {"mode": "openai"}
     plan = {"text": body["message"], "choices": ["월요일 일정"], "remainder": "none"}
     responses.append(response(call("ReadPlan", parts=[plan])))
     with shared_client(proxy) as client:
         login(client, issue(client))
+        assert client.get("/config").json()["default_mode"] == "bedrock"
         origin = {"Origin": f"https://{HOST}"}
         path = begin(client, body, headers=origin)
         result = wait_for_run(client, path, "completed")

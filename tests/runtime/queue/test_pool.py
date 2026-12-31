@@ -504,16 +504,19 @@ def test_two_live_pools_share_new_resumed_and_returned_jobs_without_notification
             async with running(a) as left, running(b) as right:
                 try:
                     view = await b.snapshot(first, parked.run_id)
-                    await b.decide(
-                        first,
-                        parked.run_id,
-                        Decision(
-                            command_id=uuid4(),
-                            action="answer",
-                            wait_id=view.wait_id,
-                            value_id=choice,
-                        ),
+                    answer = Decision(
+                        command_id=uuid4(),
+                        action="answer",
+                        wait_id=view.wait_id,
+                        value_id=choice,
                     )
+                    # v2 전용 풀은 v1 질문을 소비할 수 없다. 원 버전이 같은 답변을 한 번만 접수한다.
+                    with pytest.raises(Rejected, match="UNSUPPORTED_VERSION") as unsupported:
+                        await b.decide(first, parked.run_id, answer)
+                    assert unsupported.value.status == 503
+                    assert (await a.snapshot(first, parked.run_id)).wait_id == view.wait_id
+                    receipt = await a.decide(first, parked.run_id, answer)
+                    assert await a.decide(first, parked.run_id, answer) == receipt
                     runs = [(first, parked), (previous, returned)]
                     for queue in (a, a, a, b, b, b, b):
                         who = actor()
