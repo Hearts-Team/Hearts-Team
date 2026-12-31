@@ -4,13 +4,14 @@ import json
 import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
 import yaml
 from botocore.exceptions import ClientError, NoCredentialsError
 from botocore.session import get_session
+from botocore.stub import Stubber
 from botocore.validate import validate_parameters
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -45,17 +46,40 @@ def aws(monkeypatch):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("HEARTS_DASHBOARD_AWS", "1")
     monkeypatch.setenv("AWS_REGION", "ap-northeast-2")
-    session = MagicMock()
-    clients = {"logs": MagicMock(), "cloudwatch": MagicMock()}
+    session = Mock()
+    clients = {
+        "logs": Mock(spec_set=["filter_log_events", "close"]),
+        "cloudwatch": Mock(spec_set=["get_metric_data", "close"]),
+    }
     session.return_value.client.side_effect = lambda service, **kwargs: clients[service]
-    clients["logs"].__enter__.return_value.filter_log_events.return_value = {"events": []}
-    clients["cloudwatch"].__enter__.return_value.get_metric_data.side_effect = _metrics
+    clients["logs"].filter_log_events.return_value = {"events": []}
+    clients["cloudwatch"].get_metric_data.side_effect = _metrics
     monkeypatch.setattr(dashboard_aws.boto3, "Session", session)
-    return (
-        session,
-        clients["logs"].__enter__.return_value,
-        clients["cloudwatch"].__enter__.return_value,
+    return session, clients["logs"], clients["cloudwatch"]
+
+
+def test_real_boto_clients_without_network(monkeypatch):
+    # 실제 SDK의 클라이언트를 만들고 HTTP 전송만 Stubber에서 차단한다.
+    monkeypatch.setenv("HEARTS_DASHBOARD_AWS", "1")
+    monkeypatch.setenv("AWS_REGION", "ap-northeast-2")
+    monkeypatch.delenv("HEARTS_FILES_BUCKET", raising=False)
+    session = dashboard_aws.boto3.Session(
+        aws_access_key_id="test", aws_secret_access_key="test", region_name="ap-northeast-2"
     )
+    metrics = session.client("cloudwatch", config=dashboard_aws._CONFIG)
+    logs = session.client("logs", config=dashboard_aws._CONFIG)
+    clients = {"logs": logs, "cloudwatch": metrics}
+    monkeypatch.setattr(session, "client", lambda name, **kw: clients[name])
+    monkeypatch.setattr(dashboard_aws.boto3, "Session", lambda **kw: session)
+    with Stubber(metrics) as metric_api, Stubber(logs) as log_api:
+        metric_api.add_response("get_metric_data", {"MetricDataResults": []})
+        log_api.add_response("filter_log_events", {"events": []})
+        response = _client().get(PATH)
+        assert response.status_code == 200
+        assert response.json()["metrics"]["status"] == "partial"
+        assert response.json()["logs"]["status"] == "ok"
+        metric_api.assert_no_pending_responses()
+        log_api.assert_no_pending_responses()
 
 
 def _metrics(**params):
@@ -255,6 +279,8 @@ def test_aws_errors_are_local_to_each_source_and_never_echoed(aws):
     )
     response = _client().get(PATH)
     assert "private" not in response.text
+    logs.close.assert_called_once_with()
+    cloudwatch.close.assert_called_once_with()
     assert response.json()["logs"]["status"] == "denied"
     assert response.json()["metrics"]["status"] == "ok"
     logs.filter_log_events.side_effect = None

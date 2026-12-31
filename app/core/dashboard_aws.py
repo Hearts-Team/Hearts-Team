@@ -2,6 +2,7 @@
 
 import os
 import re
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from math import isfinite
 from threading import BoundedSemaphore
@@ -152,7 +153,7 @@ def _logs(session, query, now):
     status = "ok"
     truncated = False
     try:
-        with session.client("logs", config=_CONFIG) as client:
+        with closing(session.client("logs", config=_CONFIG)) as client:
             for _ in range(3):
                 page = client.filter_log_events(**params)
                 for row in page.get("events", []):
@@ -293,7 +294,7 @@ def _read_metrics(client, groups, start, now, period):
 def _metrics(session, query, now):
     status, series = "ok", []
     try:
-        with session.client("cloudwatch", config=_CONFIG) as client:
+        with closing(session.client("cloudwatch", config=_CONFIG)) as client:
             start = now - timedelta(hours=query.hours)
             series, partial = _read_metrics(client, _groups(), start, now, 300)
             # 일별 지표는 사용자가 고른 시간이 짧아도 최근 게시분을 볼 수 있게 따로 조회한다.
