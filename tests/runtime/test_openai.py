@@ -867,3 +867,35 @@ def test_zero_run_limit_stops_before_sdk(client, api, monkeypatch, budget_path):
     assert result["status"] == "failed" and api[0] == []
     assert result["summary"]["failure_code"] == "BUDGET_EXCEEDED"
     assert result["summary"].get("bedrock") is None
+
+
+def test_planned_reads_reach_the_sdk_and_return_only_verified_progress(client, api):
+    sent, responses = api
+    steps = [
+        {"goal": "첫째 날 확인", "tool": "get_schedule", "after": []},
+        {"goal": "둘째 날과 비교", "tool": "get_schedule", "after": [1]},
+    ]
+    responses.extend(
+        [
+            response(call("plan_task", steps=steps)),
+            response(call("get_schedule", day="월요일") | {"id": "fc_2", "call_id": "call_2"}),
+            response(message("확인하지 않은 둘째 날도 끝냈습니다.")),
+            response(call("get_schedule", day="화요일") | {"id": "fc_3", "call_id": "call_3"}),
+            response(message("두 날을 비교했어요.")),
+        ]
+    )
+    result = run(client, "월요일 일정을 읽고 화요일 일정과 비교해줘")
+    assert result["status"] == "completed"
+    assert result["message"] == "두 날을 비교했어요."
+    assert result["summary"]["tool_calls"] == 2
+    assert result["summary"]["model_calls"] == len(sent) == 5
+    assert [field["value"] for field in result["task_preview"]["fields"]] == [
+        "가상 일정 조회 · 성공",
+        "가상 일정 조회 · 성공",
+    ]
+    assert "첫째 날 확인" not in str(result)
+    schema = next(tool["parameters"] for tool in sent[0]["tools"] if tool["name"] == "plan_task")
+    assert schema["required"] == ["steps"]
+    assert "확인하지 않은 둘째" not in str(sent[-1])
+    assert "2 pending" in str(sent[-2])
+    assert "2 succeeded" in str(sent[-1])

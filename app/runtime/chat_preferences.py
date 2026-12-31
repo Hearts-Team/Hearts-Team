@@ -272,6 +272,7 @@ def preference_specs(
             needs_approval=True,
             display_name="선호 기억",
             prepare=prepare,
+            target_key=lambda args: args["confirmed"]["question_id"],
             preview=preview,
             recover=recover,
             retry_on_unknown=False,

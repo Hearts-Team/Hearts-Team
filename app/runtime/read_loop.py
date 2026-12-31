@@ -159,6 +159,7 @@ class _ReadAgent(AgentRuntime):
     """한 실행의 관찰과 목표만 보유한다. 기존 Run의 재개나 승인을 받지 않는다."""
 
     _reserve_answer_call = False
+    _supports_task_plans = False  # 조회 전용 그래프는 자체 계획과 원본 검증을 사용한다.
 
     def __init__(
         self, model, tools, goals, routes, max_model_calls, max_tool_calls, *, extra_tools=()

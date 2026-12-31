@@ -516,6 +516,7 @@ class VenueTools(Contract):
                 needs_approval=True,
                 display_name="시연 매장 예약",
                 prepare=prepare,
+                target_key=lambda args: args["slot_id"],
                 preview=preview,
                 recover=recover,
                 retry_on_unknown=False,

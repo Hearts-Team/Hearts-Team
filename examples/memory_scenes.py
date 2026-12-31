@@ -27,7 +27,7 @@ from app.core.llm import create_bedrock_model
 from app.interaction.phone import PHONE_RULES, phone_tool
 from app.memory.conversation import SEOUL
 from app.memory.retrieval import build_context
-from app.runtime import AgentRuntime
+from app.runtime import AgentRuntime, planner
 from tools.memory_lab.clock import virtual_clock
 
 from .memory_cases import SCENES, Scene
@@ -110,6 +110,9 @@ class NoCalls:
 
     recover = call_approved
 
+    async def wait_late_result(self, action, result):
+        raise AssertionError("승인하지 않은 전화의 결과 대기")
+
 
 def _records_hash(records: list[Memory]) -> str:
     """모든 장면에 같은 순서로 들어가는 기억은 한 번만 계산한다."""
@@ -134,6 +137,7 @@ def _fixture_hash(scene: Scene, records_hash: str, task: Task, tools: list[ToolS
             {"schema": convert_to_openai_tool(spec.tool), "needs_approval": spec.needs_approval}
             for spec in tools
         ],
+        "plan": {"schema": convert_to_openai_tool(planner.plan_task), "rules": planner.RULES},
         "answer_max_tokens": MEMORY_ANSWER_MAX_TOKENS,
         "judge": JUDGE_PROMPT,
         "max_sentences": MAX_SENTENCES,

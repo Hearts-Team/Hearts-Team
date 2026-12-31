@@ -335,9 +335,9 @@ def test_real_run_keeps_default_tools_and_only_short_chat_gets_priority(monkeypa
             await run.worker
             assert run.view().message == "done"
         assert sent == [
-            (True, ["ask_user", "get_schedule"]),
-            (False, ["ask_user", "get_schedule"]),
-            (False, ["ask_user", "browser_use", "get_schedule"]),
+            (True, ["ask_user", "get_schedule", "plan_task"]),
+            (False, ["ask_user", "get_schedule", "plan_task"]),
+            (False, ["ask_user", "browser_use", "get_schedule", "plan_task"]),
         ]
 
     asyncio.run(scenario())

@@ -596,7 +596,7 @@ def test_finished_call_and_business_outcome_are_independent(
     report["outcome"] = reported
     assert client.post("/kat/result", json=report, headers=headers).status_code == 200
     fake.state = "COMPLETED"
-    wait_run(client, path, "completed")
+    wait_run(client, path, "completed" if expected == "succeeded" else "partial_failed")
     assert len(fake.dials) == 1
     result = phone_result(model)
     assert result["outcome"] == expected and result["data"]["outcome"] == reported
@@ -622,14 +622,14 @@ def test_conflicting_confirmation_survives_restart(client, monkeypatch, fake, st
     report.update(outcome="CONFIRMED", summary="예약 확정 TEST-42")
     if late:
         fake.state = status
-        wait_run(client, path, "completed")
+        wait_run(client, path, "partial_failed")
         first = client.get(call).json()
         assert first["result"] is None and "처리됐는지는 알 수 없습니다" in first["error"]
     assert client.post("/kat/result", json=report, headers=headers).json() == {"ok": True}
     if not late:
         assert client.get(call).json()["result"] is None
         fake.state = status
-        wait_run(client, path, "completed")
+        wait_run(client, path, "partial_failed")
 
     # 종료 후에 온 보고는 이미 끝난 실행을 다시 열지 않는다.
     result = phone_result(model)
@@ -785,7 +785,7 @@ def test_lost_phone_receipt_requires_fresh_decision_without_redial(
         service = client.app.state.phone
         service._discard(service.calls[UUID(pending["action"]["operation_id"])])
     assert decide_run(client, path, retry, True).status_code == 200
-    wait_run(client, path, "completed")
+    wait_run(client, path, "partial_failed")
     assert phone_result(model)["outcome"] == "unknown" and len(fake.dials) == 1
 
 
@@ -833,7 +833,7 @@ def test_full_capacity_preserves_valid_decisions_and_defers_expiry(
         fake.state = "NO_ANSWER"
         assert decide_run(client, path, approval, True).status_code == 200
     assert decide_run(client, path, approval, True).status_code == 409
-    wait_run(client, path, "completed")
+    wait_run(client, path, "completed" if expired else "partial_failed")
     assert model.ainvoke.await_count == 2
     assert len(fake.dials) == (0 if expired else 1)
 
@@ -853,12 +853,13 @@ def test_full_capacity_preserves_valid_decisions_and_defers_expiry(
 def test_phone_without_report_is_not_success(
     client, monkeypatch, fake, state, expected, maybe_handled
 ):
+    monkeypatch.setattr("app.runtime.graph.RESULT_WAIT_SECONDS", 0.05)
     monkeypatch.setattr(phone, "RESULT_GRACE_SECONDS", 0.01)
     monkeypatch.setattr(phone, "CALL_WAIT_SECONDS", 0.1)
     model, path, approval = start_phone_run(client, monkeypatch)
     fake.state = state
     decide_run(client, path, approval, True)
-    run = wait_run(client, path, "completed")
+    run = wait_run(client, path, "partial_failed")
     result = phone_result(model)
     assert result["outcome"] == expected and result["error"]
     assert [row["outcome"] for row in run["result_preview"]["fields"]] == [expected]
@@ -873,12 +874,13 @@ def test_phone_without_report_is_not_success(
 
 
 def test_late_report_survives_capacity_and_restart(client, monkeypatch, fake):
+    monkeypatch.setattr("app.runtime.graph.RESULT_WAIT_SECONDS", 0.05)
     monkeypatch.setattr(phone, "MAX_CALLS", 2)
     monkeypatch.setattr(phone, "RESULT_GRACE_SECONDS", 0)
     model, path, approval = start_phone_run(client, monkeypatch)
     fake.state = "COMPLETED"
     decide_run(client, path, approval, True).raise_for_status()
-    wait_run(client, path, "completed")
+    wait_run(client, path, "partial_failed")
     assert phone_result(model)["outcome"] == "unknown"
     call = "/phone-calls/" + approval["action"]["operation_id"]
     headers, report = sample_report(call)
@@ -961,8 +963,10 @@ def test_evicted_report_is_not_acknowledged_after_delete_reply_is_lost(client, m
     assert len(fake.dials) == 1
 
 
-def test_restart_during_call_reports_result_without_redial(monkeypatch, fake):
-    """통화 중 서버가 재시작돼도 기존 통화의 결과를 받아 이어 간다."""
+@pytest.mark.parametrize("while_waiting", [False, True])
+def test_restart_during_call_reports_result_without_redial(monkeypatch, fake, while_waiting):
+    """통화 중이나 종료 후 보고를 기다릴 때 재시작해도 원래 결과를 이어받는다."""
+    monkeypatch.setattr(phone, "RESULT_GRACE_SECONDS", 0)
     storage = checkpoint.memory_storage()
 
     @asynccontextmanager
@@ -988,6 +992,9 @@ def test_restart_during_call_reports_result_without_redial(monkeypatch, fake):
         assert client.get(path).json()["approval"] == approval
         assert decide_run(client, path, approval, True, EDITS).status_code == 200
         call = wait_call(client, approval)
+        if while_waiting:
+            fake.state = "COMPLETED"
+            wait_for_report(client, path)
     with server() as client:
         assert client.get(path).json()["status"] == "running"
         headers, report = sample_report(call)
@@ -1216,3 +1223,85 @@ def test_live_timing_is_forwarded_only_for_the_same_call(client, fake):
     fake.timing["endedAt"] = "2026-12-01T01:02:30Z"
     fake.state = "COMPLETED"
     assert client.get(path).json()["ended_at"] == fake.timing["endedAt"]
+
+
+@pytest.mark.parametrize("approve_second", [True, False])
+def test_declined_destination_allows_only_a_new_approved_target(
+    client, monkeypatch, fake, approve_second
+):
+    """다른 번호는 별도 승인, 같은 번호는 표기나 목적을 바꿔도 중복이다."""
+
+    def request(number, ident):
+        return AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "name": "make_phone_call",
+                    "id": ident,
+                    "args": {"phone_number": number, "objective": f"빈자리 확인 {ident}"},
+                }
+            ],
+        )
+
+    model = Mock()
+    model.bind_tools.return_value = model
+    model.ainvoke = AsyncMock(
+        side_effect=[
+            request("02-000-0000", "a"),
+            request("020000000", "duplicate"),
+            request("02-000-0001", "b"),
+            AIMessage(content="확인 결과입니다."),
+        ]
+    )
+    monkeypatch.setattr(runs, "build_model", lambda mode: model)
+    monkeypatch.setattr(phone, "POLL_SECONDS", 0.02)
+    body = {"message": "첫 식당이 거절하면 두 번째 식당에도 빈자리를 물어봐. 전화마다 승인받아."}
+    path = "/runs/" + client.post("/runs", json=body).json()["run_id"]
+    first = wait_run(client, path, "waiting_approval")["approval"]
+    decide_run(client, path, first, True).raise_for_status()
+    headers, report = sample_report(wait_call(client, first))
+    report.update(outcome="DECLINED", summary="빈자리 없음")
+    client.post("/kat/result", json=report, headers=headers).raise_for_status()
+    fake.state = "COMPLETED"
+    second = wait_run(client, path, "waiting_approval")["approval"]
+    assert len(fake.dials) == 1
+    assert first["approval_id"] != second["approval_id"]
+    assert first["action"]["operation_id"] != second["action"]["operation_id"]
+    assert second["action"]["arguments"]["phone_number"] == "020000001"
+    assert "이미 처리한" in model.ainvoke.await_args_list[2].args[0][-1].text
+    assert decide_run(client, path, first, True).status_code == 409
+    fake.request_id = str(uuid4())
+    fake.state = "ACCEPTED"
+    decide_run(client, path, second, approve_second).raise_for_status()
+    if approve_second:
+        headers, report = sample_report(wait_call(client, second))
+        client.post("/kat/result", json=report, headers=headers).raise_for_status()
+        fake.state = "COMPLETED"
+    view = wait_run(client, path, "completed" if approve_second else "partial_failed")
+    assert len(fake.dials) == (2 if approve_second else 1)
+    outcomes = [field["outcome"] for field in view["result_preview"]["fields"]]
+    assert outcomes == (["failed", "succeeded"] if approve_second else ["failed"])
+
+
+def wait_for_report(client, path):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        view = client.get(path).json()
+        if "처리 결과" in (view.get("progress_preview") or {}).get("title", ""):
+            return view
+        time.sleep(0.01)
+    pytest.fail("보고 대기 상태에 진입하지 않았습니다.")
+
+
+def test_late_phone_report_resumes_original_task(client, monkeypatch, fake):
+    monkeypatch.setattr(phone, "RESULT_GRACE_SECONDS", 0)
+    model, path, call, (headers, report) = approved_run(client, monkeypatch)
+    fake.state = "COMPLETED"
+    view = wait_for_report(client, path)
+    assert view["status"] == "running" and model.ainvoke.await_count == 1
+    for _ in range(2):
+        client.post("/kat/result", json=report, headers=headers).raise_for_status()
+    view = wait_run(client, path, "completed")
+    assert phone_result(model)["outcome"] == "succeeded"
+    assert model.ainvoke.await_count == 2 and len(fake.dials) == 1
+    assert [row["outcome"] for row in view["result_preview"]["fields"]] == ["succeeded"]

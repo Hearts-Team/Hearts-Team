@@ -266,7 +266,11 @@ def test_decision_survives_crash(postgres, tmp_path, approve, cut):
             again = {"approval_id": current["approval_id"], "approve": cut == "after"}
             assert client.post(path + "/decision", json=again).status_code == 200
             assert client.post(path + "/decision", json=again).status_code == 409
-        final = wait_for(client, path, "completed")["approval"]
+        ending = "partial_failed" if cut == "in_tool" else "completed"
+        restored = wait_for(client, path, ending)
+        if cut == "in_tool":
+            assert "확인되지" in restored["message"]
+        final = restored["approval"]
         assert final["status"] == ("rejected" if cut == "in_tool" else expected)
         assert final["approval_id"] == current["approval_id"]
         assert final["action"]["operation_id"] == pending["action"]["operation_id"]

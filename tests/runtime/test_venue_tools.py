@@ -323,8 +323,13 @@ def reserve(
         }
         client.post(path + "/decision", json=decision).raise_for_status()
         assert client.post(path + "/decision", json=decision).status_code == 409
-    done = wait_for_run(client, path, "completed", timeout=10)
-    assert done["message"] == answer and ("venue_calendar" in done) == expect_calendar
+    if stop in ("full", "changed"):
+        done = wait_for_run(client, path, "partial_failed", timeout=10)
+        assert "실패" in done["message"]
+    else:
+        done = wait_for_run(client, path, "completed", timeout=10)
+        assert done["message"] == answer
+    assert ("venue_calendar" in done) == expect_calendar
     rows = client.portal.call(book.read).rows(ref)
     if stop:
         assert rows == ledger.rows(ref)
