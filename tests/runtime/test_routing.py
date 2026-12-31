@@ -845,6 +845,24 @@ def test_memory_disables_shortcut_and_retains_output_limit(client, api, monkeypa
     assert [r["max_output_tokens"] for r in sent] == [MEMORY_ANSWER_MAX_TOKENS] * 2
 
 
+def test_mobile_plan_is_separate_from_routing_and_browser(monkeypatch):
+    monkeypatch.setenv("HEARTS_LLM_MODELS", '{"browser_plan":"openai"}')
+    routes = ModelRoutes.load()
+    assert routes.select(ModelRole.MOBILE_PLAN) == TERRA
+    assert routes.select(ModelRole.TOOL_SELECT) == routes.select(ModelRole.CHAT) == LUNA
+    assert routes.select(ModelRole.BROWSER_PLAN) == TERRA
+    saved = routes.model_dump_json()
+    monkeypatch.setenv("HEARTS_LLM_MODELS", '{"browser_plan":"openai","mobile_plan":"luna"}')
+    changed = ModelRoutes.load()
+    assert changed.select(ModelRole.MOBILE_PLAN) == LUNA
+    for role in ModelRole:
+        if role != ModelRole.MOBILE_PLAN:
+            assert changed.select(role) == routes.select(role)
+            assert changed.uses_openai(role) == routes.uses_openai(role)
+    assert ModelRoutes.model_validate_json(saved).select(ModelRole.MOBILE_PLAN) == TERRA
+    assert ModelRoutes.load("mock").select(ModelRole.MOBILE_PLAN) == "mock"
+
+
 def test_auto_role_overrides_and_existing_specialists(monkeypatch):
     monkeypatch.delenv("BEDROCK_BROWSER_MODEL_ID", raising=False)
     monkeypatch.delenv("BEDROCK_MODEL_ID", raising=False)
