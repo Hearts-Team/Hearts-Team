@@ -87,6 +87,18 @@
               <label><input type="radio" name="transport" value="7b" id="wsTransport" autocomplete="off"><span>7b · WebSocket</span></label>
             </div>
           </div>
+          <div class="loop-bar">
+            <label for="llmGateway">LLM Gateway</label>
+            <div class="picker gateway-picker">
+              <select id="llmGateway" autocomplete="off" disabled>
+                <option value="" selected>서버 기본</option>
+                <option value="auto">자동 · Luna / Terra</option>
+                <option value="luna">Luna 고정</option>
+                <option value="terra">Terra 고정</option>
+              </select>
+              <svg aria-hidden="true"><use href="#down"/></svg>
+            </div>
+          </div>
         </div>
         <p id="transportNotice" role="status"></p>
         <form>

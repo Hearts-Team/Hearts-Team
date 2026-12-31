@@ -147,6 +147,7 @@ class ModelRole(StrEnum):
 
 MAIL_ROLES = frozenset(role for role in ModelRole if role.value.startswith("mail_"))
 type ModelChoice = Literal["openai", "luna", "ergo", "nova"]
+type GatewayPolicy = Literal["auto", "luna", "terra"]
 
 
 class ModelRoutes(BaseModel):
@@ -160,13 +161,25 @@ class ModelRoutes(BaseModel):
     overrides: dict[ModelRole, ModelChoice] = Field(default_factory=dict)
     # 기존 체크포인트에 없던 정책을 재개 시 소급 적용하지 않는다.
     automatic: bool = False
+    # 서버 기본값과 같은 모델을 직접 골라도 재접수와 화면 복원에서는 두 요청을 구분한다.
+    llm_gateway: GatewayPolicy | None = Field(default=None, exclude_if=lambda v: v is None)
 
     @classmethod
-    def load(cls, mode: str | None = None, *, legacy: bool = False) -> "ModelRoutes":
+    def load(
+        cls,
+        mode: str | None = None,
+        *,
+        legacy: bool = False,
+        llm_gateway: GatewayPolicy | None = None,
+    ) -> "ModelRoutes":
         mode = mode or bedrock_preset() or "openai"
+        if llm_gateway is not None and (mode != "openai" or legacy):
+            raise ValueError("새 OpenAI 실행에서만 Gateway 정책을 선택할 수 있습니다.")
         bedrock = os.getenv("BEDROCK_MODEL_ID", BEDROCK_PRESETS["ergo"]).strip()
         browser = os.getenv("BEDROCK_BROWSER_MODEL_ID", BEDROCK_PRESETS["nova"]).strip()
-        if mode == "openai":
+        if llm_gateway is not None:
+            main = OPENAI_MODEL_ID if llm_gateway == "terra" else LUNA_MODEL_ID
+        elif mode == "openai":
             main = OPENAI_MODEL_ID if legacy else openai_model_id()
         elif mode == "bedrock":
             main = bedrock
@@ -187,7 +200,11 @@ class ModelRoutes(BaseModel):
             raise ValueError("HEARTS_LLM_MODELS의 역할 또는 모델 설정을 확인하세요.") from None
         if ModelRole.AGENT in overrides:
             raise ValueError("agent는 HEARTS_MAIN_MODEL로 지정하세요.")
-        automatic = mode == "openai" and not legacy and automatic_routing()
+        automatic = (
+            llm_gateway == "auto"
+            if llm_gateway is not None
+            else mode == "openai" and not legacy and automatic_routing()
+        )
         if automatic:
             # 상위 대화는 OpenAI 안에서만 전환한다. 기억과 전화는 별도 검증 전까지 Terra.
             for role in (ModelRole.REASON, ModelRole.SYNTHESIZE):
@@ -211,6 +228,7 @@ class ModelRoutes(BaseModel):
                     raise ValueError(f"auto의 {role} 모델은 openai 또는 luna만 가능합니다.")
         return cls(
             automatic=automatic,
+            llm_gateway=llm_gateway,
             main=main,
             main_openai=mode == "openai",
             browser=browser,
