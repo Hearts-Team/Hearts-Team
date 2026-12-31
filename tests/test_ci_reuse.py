@@ -1,5 +1,6 @@
 """PR의 검사 결과를 머지 후 어느 범위까지 사용할 수 있는지 확인한다."""
 
+from tools import ci_reuse
 from tools.ci_reuse import reuse
 
 REPO = "team/project"
@@ -45,14 +46,14 @@ def pr_run():
         f"git/commits/{MERGED}": merged,
     }
 
-    def plan():
-        return reuse(REPO, "dev", MERGED, BASE, responses.__getitem__)
+    def plan(before=BASE, *, branch="dev", event="push"):
+        return reuse(REPO, branch, MERGED, before, responses.__getitem__, event=event)
 
-    return plan, pr, jobs, merged
+    return plan, pr, jobs, merged, responses
 
 
 def test_same_tree_reuses_checks_but_history_and_image_need_separate_proof():
-    plan, _, jobs, merged = pr_run()
+    plan, _, jobs, merged, _ = pr_run()
     expected = {
         "run_id": "12",
         "attempt": "2",
@@ -72,10 +73,12 @@ def test_same_tree_reuses_checks_but_history_and_image_need_separate_proof():
 
 
 def test_unrelated_or_incomplete_pr_cannot_skip_checks():
-    plan, pr, jobs, _ = pr_run()
+    plan, pr, jobs, _, _ = pr_run()
     pr["head"]["repo"]["full_name"] = "fork/project"
     assert plan() == {}
-    pr["head"]["repo"]["full_name"] = REPO
+    pr["head"]["repo"] = None
+    assert plan() == {}
+    pr["head"]["repo"] = {"full_name": REPO}
     pr["number"] = 8
     assert plan() == {}
     pr["number"] = 7
@@ -83,3 +86,76 @@ def test_unrelated_or_incomplete_pr_cannot_skip_checks():
     assert plan() == {}
     jobs["Runtime DB"].update(conclusion="success", run_attempt=1)
     assert plan() == {}
+
+
+def test_push_requires_matching_before_for_gitleaks_reuse():
+    plan, _, _, _, _ = pr_run()
+    expected = {
+        "run_id": "12",
+        "attempt": "2",
+        "tested": TESTED,
+        "same_range": "false",
+        "image_sha": "a" * 64,
+        "openapi_sha": "b" * 64,
+    }
+    assert plan("") == expected
+    assert plan("not-a-sha") == expected
+    assert plan("9" * 40) == expected
+
+
+def test_auto_merge_dispatch_reuses_all_checks_only_for_exact_dev_merge(monkeypatch, tmp_path):
+    plan, _, _, merged, responses = pr_run()
+    expected = {
+        "run_id": "12",
+        "attempt": "2",
+        "tested": TESTED,
+        "same_range": "true",
+        "image_sha": "a" * 64,
+        "openapi_sha": "b" * 64,
+    }
+    assert plan("", event="workflow_dispatch") == expected
+    assert plan("", branch="main", event="workflow_dispatch") == {}
+    assert plan("", event="pull_request") == {}
+
+    # 스쿼시, 부모 선행, 옥토퍼스 머지, 부모 순서 불일치는 Gitleaks 재사용 불가.
+    for bad_parents in (
+        [{"sha": BASE}],
+        [{"sha": "9" * 40}, {"sha": HEAD}],
+        [{"sha": BASE}, {"sha": HEAD}, {"sha": "9" * 40}],
+        [{"sha": HEAD}, {"sha": BASE}],
+    ):
+        merged["parents"] = bad_parents
+        assert plan("", event="workflow_dispatch") == expected | {"same_range": "false"}
+    merged["parents"] = [{"sha": BASE}, {"sha": HEAD}]
+
+    output = tmp_path / "out"
+    summary = tmp_path / "summary"
+    lookups = []
+
+    def lookup(path):
+        lookups.append(path)
+        return responses[path]
+
+    monkeypatch.setattr(ci_reuse, "github", lookup)
+    monkeypatch.setenv("PATH", str(tmp_path))  # 대역이 빠져도 실제 gh를 호출하지 않는다.
+    monkeypatch.delenv("BEFORE", raising=False)
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
+    monkeypatch.setenv("GITHUB_REF", "refs/tags/dev")
+    monkeypatch.setenv("GITHUB_REPOSITORY", REPO)
+    monkeypatch.setenv("GITHUB_REF_NAME", "dev")
+    monkeypatch.setenv("GITHUB_SHA", MERGED)
+    monkeypatch.setenv("GITHUB_SERVER_URL", "https://github.com")
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    ci_reuse.main()
+    assert not output.exists()
+    assert not lookups
+
+    monkeypatch.setenv("GITHUB_REF", "refs/heads/dev")
+    ci_reuse.main()
+    assert set(lookups) == responses.keys()
+    lines = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
+    assert lines == expected
+    assert "https://github.com/team/project/actions/runs/12/attempts/2" in summary.read_text(
+        encoding="utf-8"
+    )
