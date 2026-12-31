@@ -101,7 +101,10 @@ def nearby_tool(
     locate: Callable[[], Awaitable[Point | None]] | None = None,
     found: Callable[[Found], None] | None = None,
 ):
-    """locate는 이 기기에서 위치 사용을 허용한 경우에만 넘긴다. 좌표는 이 도구 밖에 남기지 않는다."""
+    """locate는 이 기기에서 위치 사용을 허용한 경우에만 넘긴다. 받은 좌표는 이 도구 밖에 남기지 않는다.
+
+    found에는 찾은 장소의 좌표만 넘긴다. 모델에는 좌표를 보내지 않는다.
+    """
     lock = asyncio.Lock()
     located: list[Point | None] = []
 
