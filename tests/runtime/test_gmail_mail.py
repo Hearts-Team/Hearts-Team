@@ -23,14 +23,18 @@ from app.contracts import DeviceRegistration
 from app.contracts.agenda import AgendaEntry
 from app.core import gateway
 from app.integration import gmail_connection, gmail_mail
-from app.integration.connections import ConnectionStore, TokenCipher, connections
+from app.integration.connections import (
+    ConnectionStore,
+    TokenCipher,
+    connections,
+    mail_notices,
+)
 from app.integration.connectors import schedule
 from app.integration.connectors.gmail import API
 from app.interaction import booking
 from app.interaction.booking_outbox import BookingOutbox
 from app.playground import scope_for
 from app.proactivity.booking_store import BookingStore
-from app.proactivity.store import metadata
 from tests.integration.test_connections import FakeKms, error
 
 from .api_helpers import HOST, issue, login, shared_client
@@ -325,10 +329,9 @@ def test_trial_judges_once_and_only_keeps_steps_with_mail(
 
 
 @pytest.fixture
-def phone(tmp_path, monkeypatch):
-    """발송함과 DB는 실제 코드이고 Google로 나가는 전송만 대역이다."""
-    db = sa.create_engine(f"sqlite:///{tmp_path / 'push.db'}", hide_parameters=True)
-    metadata.create_all(db)
+def phone(engine, monkeypatch):
+    """발송함과 DB는 실제 코드이고 Google로 나가는 전송만 대역이다. 서버처럼 연결과 같은 DB를 쓴다."""
+    db = engine
     sent = []
 
     async def send(token, push):
@@ -364,8 +367,7 @@ def phone(tmp_path, monkeypatch):
             uuid4(),
             DeviceRegistration(platform=platform, push_token=token),
         )
-    yield SimpleNamespace(sent=sent, outbox=outbox)
-    db.dispose()
+    return SimpleNamespace(sent=sent, outbox=outbox)
 
 
 def pushed(phone, count):
@@ -401,8 +403,6 @@ def test_worthwhile_mail_reaches_only_its_owners_android_phone_once(phone, trial
     other = {"X-API-Key": issue(client, "dev2")["api_key"]}
     assert client.get(path, headers=other).status_code == 404
 
-    # Gmail이 같은 메일을 이력에 다시 적어도 같은 알림이다.
-    asyncio.run(phone.outbox.announce(scope_for("api", "dev1"), push))
     google.deliver(f"질문 {MARK}")
     assert signal(client, google.latest) == 204
     sent = pushed(phone, 2)
@@ -433,6 +433,41 @@ def test_notice_is_not_sent_after_the_mail_is_forgotten(phone, trial, google):
     assert asyncio.run(phone.outbox._deliverable(item))
     assert client.delete(CONNECT, headers=me).status_code == 200
     assert not asyncio.run(phone.outbox._deliverable(item))
+
+
+def test_notice_survives_a_restart_and_a_full_inbox(phone, trial, google, mail, engine):
+    client, me, model = trial
+    model.responses = [AIMessage(content="장소가 B홀로 바뀌었어요.")]
+    connect(client, me)
+    google.deliver(f"비밀 제목 {MARK}")
+    assert signal(client, google.latest) == 204
+    ((_, push),) = pushed(phone, 1)
+    for n in range(gmail_mail.RECENT + 1):
+        google.deliver(f"평소 메일 {n}")
+    assert signal(client, google.latest) == 204
+    mail._recent.clear()  # 서버를 다시 켜면 메모리는 비어 있다.
+    path = f"/api/runs/mail-notices/{push.reference_id}"
+    assert client.get(path, headers=me).json() == {"message": "장소가 B홀로 바뀌었어요."}
+    (found,) = mail.notices.from_sender(scope_for("api", "dev1"), "Friend <FRIEND@example.com>")
+    assert found.subject == f"비밀 제목 {MARK}"
+    with engine.connect() as conn:
+        stored = repr(tuple(conn.execute(sa.select(mail_notices)).one()))
+    for secret in ("B홀", "비밀 제목", "friend@example.com", BODY):
+        assert secret not in stored
+
+
+def test_kms_outage_is_not_reported_as_a_missing_notice(phone, trial, google, kms):
+    client, me, model = trial
+    model.responses = [AIMessage(content="회의가 발표와 겹쳐요.")]
+    connect(client, me)
+    google.deliver(MARK)
+    assert signal(client, google.latest) == 204
+    ((_, push),) = pushed(phone, 1)
+    path = f"/api/runs/mail-notices/{push.reference_id}"
+    kms.failure = error("ThrottlingException")
+    assert client.get(path, headers=me).status_code == 503
+    kms.failure = None
+    assert client.get(path, headers=me).status_code == 200
 
 
 def test_trial_ignores_unmarked_mail_and_other_owners(trial, google):

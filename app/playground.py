@@ -548,7 +548,7 @@ def install_playground(
                         announce = None
                         if state["booking"]:
                             outbox = state["booking"].outbox
-                            outbox.mail_notice = app.state.gmail_mail.notice
+                            outbox.mail_notice = app.state.gmail_mail.notices.valid
                             announce = outbox.announce
                         mail_runs = MailRuns(
                             storage, app.state.gmail_mail, scope_for("api", owner), mark, announce

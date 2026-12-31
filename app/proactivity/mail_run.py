@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 from functools import partial
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
+import sqlalchemy as sa
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.tools import tool
 from langchain_core.tracers.context import register_configure_hook
@@ -31,6 +32,7 @@ from app.core.usage import UsageTracker
 from app.integration import gmail_mail as gmail
 from app.integration.connectors import schedule
 from app.integration.connectors.gmail import GmailError
+from app.integration.mail_notices import SavedNotice
 from app.runtime.checkpoint import Storage
 from app.runtime.graph import AgentRuntime
 from app.runtime.runs import run_capacity
@@ -45,7 +47,8 @@ MAX_BODY = 8_000
 # 늦게 켠 휴대폰에 지난 소식을 띄우지 않는다(임시값).
 NOTICE_FOR = timedelta(hours=2)
 
-type Announce = Callable[[Scope, PushNotification], Awaitable[None]]
+type Queue = Callable[[sa.Connection], object]
+type Announce = Callable[[Scope, PushNotification, Callable[[Queue], bool]], Awaitable[bool]]
 
 GOAL = "사용자의 메일함에 새 메일이 왔다. 사용자를 위해 지금 할 일이 있는지 판단하고 처리한다."
 RULES = (
@@ -239,12 +242,14 @@ class MailRuns:
         if self._mail.on_mail is None:
             return
         item.judgment = gmail.MailJudgment()
-        task = asyncio.create_task(self._run(event, item.judgment))
+        task = asyncio.create_task(self._run(event, item, item.judgment))
         item.track(task)
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
-    async def _run(self, event: Event, judgment: gmail.MailJudgment) -> None:
+    async def _run(
+        self, event: Event, item: gmail.RecentMail, judgment: gmail.MailJudgment
+    ) -> None:
         body = partial(self._mail.body, event.scope)
         await judge_mail(event, body, self._storage, judgment)
         # 질문도 사용자가 알아야 할 일이다. 여기서 답을 받을 수는 없어 문구만 알린다.
@@ -256,12 +261,26 @@ class MailRuns:
             reference_id=judgment.notice_id,
             expires_at=datetime.now(UTC) + NOTICE_FOR,
         )
+        saved = SavedNotice(
+            notice_id=judgment.notice_id,
+            received_at=item.received_at,
+            message=judgment.message,
+            subject=item.subject,
+            sender=item.sender,
+        )
+
+        def record(queue: Queue) -> bool:
+            return self._mail.notices.add(event.scope, item._connection, saved, queue)
+
         try:
-            await self._announce(event.scope, push)
+            queued = await self._announce(event.scope, push, record)
         except Exception as error:
+            queued = False
             logger.warning("mail_notice status=failed reason=%s", type(error).__name__)
         else:
-            logger.info("mail_notice status=queued")
+            logger.info("mail_notice status=%s", "queued" if queued else "disconnected")
+        if not queued:
+            judgment.notice_id = None
 
     async def close(self) -> None:
         self._mail.on_mail = None
