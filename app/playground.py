@@ -468,7 +468,7 @@ def install_playground(
                 **mobile.SUPPORT.model_dump(),
                 routing=True,
                 vision=mobile.iphone_enabled()
-                and ModelRoutes.load(default_mode()).uses_openai(ModelRole.TOOL_SELECT),
+                and ModelRoutes.load(default_mode()).uses_openai(ModelRole.MOBILE_PLAN),
             )
             if mobile.enabled(request)
             else None,
