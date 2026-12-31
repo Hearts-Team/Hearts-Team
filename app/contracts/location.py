@@ -1,11 +1,14 @@
-"""서버가 필요할 때만 앱에 요청하는 현재 위치. 좌표는 저장하거나 모델에 보내지 않는다."""
+"""서버가 필요할 때만 앱에 요청하는 현재 위치와 앱이 지도에 그릴 장소.
+
+현재 위치 좌표는 저장하거나 모델에 보내지 않는다.
+"""
 
 from typing import Self
 from uuid import UUID
 
 from pydantic import AwareDatetime, Field, model_validator
 
-from ._base import Contract
+from ._base import Contract, NonBlank
 
 
 class LocationRequest(Contract, frozen=True):
@@ -29,3 +32,9 @@ class LocationReply(Contract, frozen=True):
     @property
     def point(self) -> tuple[float, float] | None:
         return None if self.latitude is None else (self.latitude, self.longitude)
+
+
+class MapPoint(Contract, frozen=True):
+    name: NonBlank
+    latitude: float = Field(ge=-90, le=90)
+    longitude: float = Field(ge=-180, le=180)
