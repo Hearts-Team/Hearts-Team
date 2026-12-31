@@ -658,6 +658,7 @@ class Run:
         self.location = False
         self.location_request: LocationRequest | None = None
         self._location: asyncio.Future[LocationReply] | None = None
+        # 지도는 답변과 함께 한 번 보여 준다. 장소 좌표를 실행 기록에 저장하지 않는다.
         self.nearby: nearby.Found | None = None
         self.voice_character = voice_character
         self.lookups: list[Lookup] = []
