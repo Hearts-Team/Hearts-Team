@@ -33,13 +33,19 @@ def api_client(proxy, engine, monkeypatch):
         yield client, key, key | {"X-Mobile-Token": str(uuid4())}
 
 
-def test_iphone_paused_before_routing_and_run(proxy, engine, fixture, api, monkeypatch):
+def test_iphone_without_negotiation_cannot_route_or_run(proxy, engine, fixture, api, monkeypatch):
     monkeypatch.delenv("HEARTS_IPHONE_USE", raising=False)
     with shared_client(proxy) as client:
         key = {"X-API-Key": issue(client)["api_key"]}
         ios = key | {"X-Hearts-Platform": "ios"}
         android = key | {"User-Agent": "okhttp/4.12.0"}
-        for hdr in (ios, key | {"User-Agent": "Iris/23 CFNetwork Darwin"}, key):
+        for hdr in (
+            ios,
+            ios | {"X-Hearts-Mobile-Use": "2"},
+            key | {"X-Hearts-Mobile-Use": "1"},
+            key | {"User-Agent": "Iris/23 CFNetwork Darwin"},
+            key,
+        ):
             assert client.get("/api/config", headers=hdr).json().get("mobile_use") is None
             response = client.post(
                 "/api/runs/mobile-route", headers=hdr, json={"message": "가상 앱에서 찾기"}
@@ -53,6 +59,40 @@ def test_iphone_paused_before_routing_and_run(proxy, engine, fixture, api, monke
             r = client.post("/api/runs", headers=headers, json=fixture["start"])
             assert r.status_code == 404
         assert not api[0]
+
+
+def test_iphone_negotiation_is_native_and_text_only(api_client, fixture, monkeypatch, api):
+    monkeypatch.delenv("HEARTS_IPHONE_USE", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "offline-test")
+    client, key, token = api_client
+    flags = {"X-Hearts-Platform": "ios", "X-Hearts-Mobile-Use": "1"}
+    headers = token | flags
+    assert client.get("/api/config", headers=flags).status_code == 401
+    config = client.get("/api/config", headers=key | flags).json()["mobile_use"]
+    assert config["version"] == 1 and config["routing"] and not config.get("vision")
+    duplicate = list((key | flags).items()) + [("X-Hearts-Mobile-Use", "1")]
+    assert not client.get("/api/config", headers=duplicate).json().get("mobile_use")
+    offer = fixture["start"]["mobile"]
+    for platform, app, vision in (
+        ("android", "org.example.shop", False),
+        ("ios", "web:shop.example", False),
+        ("ios", "org.example.shop", True),
+    ):
+        offer.update(platform=platform, allowed_apps=[app], vision=vision)
+        assert client.post("/api/runs", headers=headers, json=fixture["start"]).status_code == 404
+    offer["vision"] = False
+    r = client.post("/api/runs", headers=key | flags, json=fixture["start"])
+    assert r.status_code == 401
+    path = start(client, headers, fixture)
+    turn = fixture["first"]
+    turn["screen"]["app_key"] = app
+    for bad in (
+        token,
+        token | {"X-Hearts-Platform": "ios"},
+        token | {"X-Hearts-Platform": "android"},
+    ):
+        assert client.post(path + "/mobile", headers=bad, json=turn).status_code == 404
+    assert not api[0]
 
 
 def start(client, headers, fixture):
@@ -268,7 +308,10 @@ def test_native_guidance_and_partial_outcome(
     sent, replies = api
     monkeypatch.setenv("OPENAI_API_KEY", "offline-test")
     monkeypatch.setattr(mobile, "WAIT_SECONDS", 5)
+    monkeypatch.delenv("HEARTS_IPHONE_USE", raising=False)
     headers = headers | {"X-Hearts-Platform": platform}
+    if platform == "ios":
+        headers["X-Hearts-Mobile-Use"] = "1"
     fixture["start"]["message"] = goal
     fixture["start"]["mobile"].update(platform=platform, allowed_apps=[app], cart_quantity=1)
     path = start(client, headers, fixture)
