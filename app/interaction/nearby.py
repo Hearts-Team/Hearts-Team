@@ -78,6 +78,21 @@ class Found(BaseModel):
         return NearbyMap(center=self.center, places=tuple(places)) if places else None
 
 
+def _candidates(ranked: list[tuple[int, kakao_local.Place]]) -> list[MapPlace]:
+    places = []
+    for distance, place in ranked:
+        places.append(
+            MapPlace(
+                name=place.place_name,
+                latitude=place.latitude,
+                longitude=place.longitude,
+                distance_m=distance,
+                url=_link(place.place_url),
+            )
+        )
+    return places
+
+
 def nearby_tool(locate: Callable[[], Awaitable[Point | None]] | None = None):
     """locate는 이 기기에서 위치 사용을 허용한 경우에만 넘긴다. 좌표는 이 도구 밖에 남기지 않는다."""
     lock = asyncio.Lock()
