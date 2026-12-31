@@ -232,6 +232,20 @@ def test_map_lookup_failure_is_not_a_missing_place(send):
     assert json.loads(text)["not_found"] == ["없는 곳"] and outcome == ToolOutcome.FAILED
 
 
+def test_looking_again_removes_the_wrong_place(send):
+    maps = []
+    replies = [
+        found(place(name, *HERE, place_url=f"https://place.map.kakao.com/{number}"))
+        for number, name in enumerate(("가상빵집 첫째점", "가상빵집 둘째점"), 1)
+    ]
+    send.side_effect = [*replies, found()]
+    for name in ("가상빵집", "둘째 가상빵집", "셋째 가상빵집"):
+        show(name, found=maps.append)
+    again = maps[0].merged(maps[1])
+    assert [p.name for p in again.shown("둘째점이에요.").places] == ["가상빵집 둘째점"]
+    assert again.merged(maps[2]).shown("찾지 못했어요.") is None
+
+
 def test_two_searches_share_one_location_request(send):
     locate = AsyncMock(return_value=HERE)
     send.return_value = found()

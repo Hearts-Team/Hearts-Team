@@ -35,6 +35,7 @@ MAP_RULES = (
 SHOW_RULES = (
     "이름이 정해진 장소의 위치를 물었거나, 앞에서 말한 장소를 지도로 보고 싶어 하면 show_on_map을 쓰세요. "
     "평판이나 분위기가 중요한 추천은 web_search로 찾은 뒤 답변에 넣을 실제 장소 이름을 show_on_map에 넘기세요. "
+    "보여 줄 장소는 한 번에 모두 넣으세요. 다시 부르면 지도가 새 장소로 바뀝니다. "
     "같은 이름이 여러 곳이면 지역을 붙이세요. 찾은 이름과 주소가 대화의 장소와 다르면 그대로 답하지 말고 "
     "지역을 붙여 다시 찾거나 어느 곳인지 물으세요. 사용자의 집이나 기억, 일정에서만 알게 된 장소는 넣지 마세요. "
 )
@@ -108,14 +109,16 @@ class Found(BaseModel):
     chosen: bool = False
 
     def merged(self, later: "Found") -> "Found":
-        """같은 기준으로 여러 번 찾으면 한 지도에 모으고, 기준이나 찾는 방법이 바뀌면 나중 것만 쓴다."""
-        if (self.center, self.chosen) != (later.center, later.chosen):
+        """같은 기준으로 주변을 여러 번 찾으면 한 지도에 모으고, 나머지는 나중 것만 쓴다.
+
+        이름으로 다시 찾는 것은 앞의 장소가 틀렸다는 뜻일 수 있어 모으지 않는다.
+        """
+        if later.chosen or (self.center, self.chosen) != (later.center, later.chosen):
             return later
         known = {place.url for place in self.places}
         return Found(
             center=self.center,
             places=self.places + [p for p in later.places if p.url not in known],
-            chosen=self.chosen,
         )
 
     def shown(self, answer: str) -> NearbyMap | None:
@@ -160,7 +163,7 @@ def map_tool(found: Callable[[Found], None] | None = None):
         if None in results:
             return "장소 검색에 실패했습니다. 확인할 수 없습니다.", ToolOutcome.FAILED
         matched = [(name, result[0]) for name, result in zip(names, results, strict=True) if result]
-        if found and matched:
+        if found:
             places_found = _candidates([(None, place) for _, place in matched])
             found(Found(center=None, places=places_found, chosen=True))
         text = json.dumps(
