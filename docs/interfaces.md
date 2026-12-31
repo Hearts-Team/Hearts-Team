@@ -869,6 +869,7 @@ ElevenLabs에 보내는 텍스트는 최종 답변의 문장으로 한정합니�
 1. 사용자가 앱에서 현재 위치 사용을 허용했으면 `POST /runs`에 `"location": true`를 넣습니다. 좌표는 넣지 않습니다. `location_requests`가 없는 서버는 이 필드를 422로 거절하므로 먼저 확인합니다.
 2. 사용자가 “강남역 근처 카페”처럼 장소를 말하면 기기 위치를 요청하지 않습니다. 장소가 없고 위치 사용을 허용했으면 SSE로 `location_request`를 보내고 실행 조회에도 같은 `request_id`와 `expires_at`을 표시합니다. 실행 상태는 `running`입니다.
 3. 앱은 20초 안에 `POST /runs/{run_id}/location`으로 답합니다. 거부했거나 읽지 못했으면 `request_id`만 보냅니다.
+4. 완료된 실행의 결과에 `nearby_map`이 있으면 앱이 지도를 그립니다. 답변에 이름이 나온 장소를 가까운 순서로 최대 5곳 보냅니다. 이름이 하나도 없으면 가까운 5곳입니다.
 
 ```json
 {"request_id":"4b8d3c1e-6a53-4a0e-9b0c-2f6f1f3f7a10","latitude":37.123456,"longitude":127.654321}
