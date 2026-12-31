@@ -16,6 +16,8 @@ from .web_search import PRIVATE, SECRET
 Point = tuple[float, float]  # 위도, 경도
 PLACE_LIMIT = 8
 MAP_LIMIT = 5
+# 가까운 곳에 하나도 없을 때만 다음 반경(m)으로 넓혀 찾는다.
+RADII = (1000, 3000, 10_000)
 EARTH_RADIUS = 6_371_000
 
 DESCRIPTION = "카페, 음식점, 약국처럼 특정 지점에서 가까운 장소를 거리순으로 찾습니다."
