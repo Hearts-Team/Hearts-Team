@@ -63,6 +63,9 @@ class Found(BaseModel):
     center: MapPoint | None
     places: list[MapPlace]
 
+    def merged(self, later: "Found") -> "Found":
+        return Found(center=self.center, places=self.places + later.places)
+
     def shown(self, answer: str) -> NearbyMap | None:
         named = [place for place in self.places if place.name in answer]
         places = (named or self.places)[:MAP_LIMIT]
