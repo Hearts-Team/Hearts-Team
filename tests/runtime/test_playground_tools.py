@@ -27,6 +27,7 @@ from .test_bedrock import aws_client as aws_client
 from .test_bedrock import response as bedrock_response
 from .test_playground_gateway import offline as offline
 from .test_playground_gateway import request
+from .test_playground_hybrid import NONE
 from .test_playground_hybrid import wire as wire
 from .test_playground_queue import QUEUE, assert_completed_turns, turns
 from .test_playground_queue import postgres as postgres
@@ -318,10 +319,11 @@ def test_unavailable_or_unregistered_requests_never_reach_the_model(client, api,
 @pytest.mark.runtime_db
 @pytest.mark.parametrize("queued", [False, True])
 def test_personal_calendar_uses_web_scope_without_exposing_titles_to_models(
-    proxy, engine, postgres, api, monkeypatch, run_logs, queued, budget_path
+    proxy, engine, postgres, wire, monkeypatch, run_logs, queued
 ):
     pages = Pages(monkeypatch, [{}], [])
-    sent, replies = api
+    # 혼합 계획이 자체 SDK 클라이언트를 닫은 뒤 다음 요청도 새 클라이언트를 연다.
+    sent, replies = wire
     monkeypatch.setattr(conversation, "now", lambda: datetime(2034, 4, 15, 0, 30, tzinfo=SEOUL))
     with shared_client(proxy) as client:
         me, other = (issue(client, uuid4().hex) for _ in range(2))
@@ -339,8 +341,9 @@ def test_personal_calendar_uses_web_scope_without_exposing_titles_to_models(
         body = tools(f"{DOCUMENT} 문서 제목과 내일 내 일정 알려줘")
         if queued:
             body.update(runtime="7a", llm_gateway="hybrid")
-        read = call("ReadPlan", **plan(body, "문서 제목", "내일 내 일정"))
-        replies.append(response(read, model=LUNA if queued else TERRA))
+        replies.append(
+            (LUNA if queued else TERRA, ["문서 제목", "내일 내 일정"], NONE if queued else None)
+        )
         path = begin(client, body, SESSION)
         view = wait_for_run(client, path, "completed")
         if queued:
@@ -360,11 +363,11 @@ def test_personal_calendar_uses_web_scope_without_exposing_titles_to_models(
         monkeypatch.setenv("HEARTS_BROWSER", "0")
         assert client.get("/config").json()["read_tools"] == {"browser": False, "calendar": True}
         agenda = tools("2034-04-16 내 일정 알려줘")
-        replies.append(response(call("ReadPlan", **plan(agenda, "2034-04-16 내 일정"))))
+        replies.append((TERRA, ["2034-04-16 내 일정"], None))
         second = wait_for_run(client, begin(client, agenda, SESSION), "completed")
         assert "타인 회의" in second["message"] and "비공개 회의" not in str(second)
         partial = tools(f"{DOCUMENT} 문서 제목과 내일 내 일정 알려줘")
-        replies.append(response(call("ReadPlan", **plan(partial, "내일 내 일정"))))
+        replies.append((TERRA, ["내일 내 일정"], None))
         result_view = wait_for_run(client, begin(client, partial, SESSION), "partial_failed")
         assert (
             "타인 회의" in result_view["message"] and "Installation" not in result_view["message"]
