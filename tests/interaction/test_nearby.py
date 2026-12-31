@@ -143,6 +143,7 @@ def test_map_marks_the_named_place_and_merges_the_same_center(send):
         call(None, maps.append, query=name, near="가상역")
     merged = maps[0].merged(maps[0]).merged(maps[1])
     assert merged.center.name == "가상역"
+    assert [p.name for p in merged.places] == ["돈까스집", "약국"]
 
 
 def test_two_searches_share_one_location_request(send):
