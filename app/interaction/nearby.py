@@ -8,7 +8,7 @@ from math import cos, hypot, radians
 from langchain_core.tools import tool
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.contracts import MapPlace, MapPoint, ToolOutcome
+from app.contracts import MapPlace, MapPoint, NearbyMap, ToolOutcome
 from app.integration.connectors import kakao_local
 
 from .web_search import PRIVATE, SECRET
@@ -62,6 +62,10 @@ class Found(BaseModel):
 
     center: MapPoint | None
     places: list[MapPlace]
+
+    def shown(self) -> NearbyMap:
+        places = self.places[:MAP_LIMIT]
+        return NearbyMap(center=self.center, places=tuple(places))
 
 
 def nearby_tool(locate: Callable[[], Awaitable[Point | None]] | None = None):
