@@ -50,6 +50,7 @@ def intercept(
     if any(c["name"] not in specs or specs[c["name"]].needs_approval for c in calls):
         return {}
     previous = None
+    index = None
     plan = state.get("plan", [])
     if len(calls) == 1:
         call = calls[0]
@@ -98,20 +99,30 @@ def intercept(
                 else "직전 결과가 미확인입니다. 반복하지 말고 확인하지 못한 점을 안내하세요.",
                 name=calls[0]["name"],
                 tool_call_id=calls[0]["id"],
-                response_metadata={"7c_skip": previous},
+                response_metadata={"7c_skip": previous, "7c_step": index},
             )
         ]
     }
 
 
 def unconfirmed(state: AgentState) -> bool:
-    """미확인이라 생략한 조회는 동일 도구의 새 성공 근거가 있어야 해소된다."""
+    """계획 안에서는 같은 단계, 계획 밖에서는 같은 도구의 새 근거를 확인한다."""
+    plan = state.get("plan", [])
     pending = set()
     for message in state["messages"]:
         if not isinstance(message, ToolMessage) or message.status != "success":
             continue
         if message.response_metadata.get("7c_skip") == ToolOutcome.UNKNOWN:
-            pending.add(message.name)
+            index = message.response_metadata.get("7c_step")
+            if index is None:
+                pending.add(message.name)
+            elif not (
+                type(index) is int
+                and 0 <= index < len(plan)
+                and plan[index]["outcome"] == "succeeded"
+                and "observed_at" in plan[index]
+            ):
+                return True
         elif message.response_metadata.get("read_outcome") == ToolOutcome.SUCCEEDED:
             pending.discard(message.name)
     return bool(pending)

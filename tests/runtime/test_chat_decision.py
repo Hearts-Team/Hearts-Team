@@ -119,12 +119,29 @@ def test_replan_respects_budget_and_does_not_accept_unsupported_completion(limit
     assert result.status == "partial_failed" and "실패" in result.message
 
 
-def test_confirmed_change_allows_same_read_again_on_the_original_run():
+@pytest.mark.parametrize("replace_unknown", [False, True])
+def test_confirmed_change_allows_same_read_again_on_the_original_run(replace_unknown):
     from app.contracts import ApprovalStatus
 
+    @tool(response_format="content_and_artifact")
+    def source():
+        """원래 자료의 상태를 확인한다."""
+        return "미확인", ToolOutcome.UNKNOWN
+
     sent = []
+    later = (step("신청", "submit", 1), step("재확인", "lookup", 2))
+    initial = (
+        [
+            plan(step("확인", "source"), *later),
+            [call("source", "first")],
+            [call("source", "repeat")],
+        ]
+        if replace_unknown
+        else []
+    )
     model = script(
-        plan(step("확인", "lookup"), step("신청", "submit", 1), step("재확인", "lookup", 2)),
+        *initial,
+        plan(step("확인", "lookup"), *later, ident="current"),
         [call("lookup", "before")],
         send("north"),
         [call("lookup", "after")],
@@ -137,19 +154,20 @@ def test_confirmed_change_allows_same_read_again_on_the_original_run():
     def agent():
         return AgentRuntime(
             model,
-            tools=[reader(lookup), submit_spec(sent, "succeeded")],
+            tools=[reader(source), reader(lookup), submit_spec(sent, "succeeded")],
             decision_7c=True,
             checkpointer=saver,
         )
 
     async def scenario():
         waiting = await agent().run(task, trace=trace, finish_trace=False)
-        assert waiting.status == "waiting_approval" and trace.tool_calls == 1 and not sent
+        reads = 2 if replace_unknown else 1
+        assert waiting.status == "waiting_approval" and trace.tool_calls == reads and not sent
         restored = agent()
         approval = await restored.pending_approval(trace.run_id)
         decision = approval.model_copy(update={"status": ApprovalStatus.APPROVED})
         final = await restored.run(task, trace=trace, decision=decision)
-        assert final.status == "completed" and trace.tool_calls == 3
+        assert final.status == "completed" and trace.tool_calls == reads + 2
         assert [a.operation_id for a in sent] == [approval.action.operation_id]
 
     asyncio.run(scenario())
