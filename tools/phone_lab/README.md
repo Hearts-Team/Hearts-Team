@@ -27,7 +27,7 @@
 
 ## 실제 앱에서 한 실행을 대조하기
 
-`--trace`와 `--compare-guide`는 `feature/mobile-use-v2`에 있고 아직 `dev`에는 없어요. 실제 앱의 화면 글이 OpenAI로 전송되고 비용이 들어요. 기기 소유자에게 앱, 전송, 비용을 먼저 승인받으세요. `OPENAI_API_KEY`가 필요해요.
+실제 앱의 화면 글이 OpenAI로 전송되고 비용이 들어요. 기기 소유자에게 앱, 전송, 비용을 먼저 승인받으세요. `OPENAI_API_KEY`가 필요해요.
 
 ```sh
 uv run --locked python -m tools.phone_lab up --state "$HOME/.local/state/hearts/mobile-trace" \

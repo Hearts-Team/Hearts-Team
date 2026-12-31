@@ -10,7 +10,7 @@
 
 ## 이 상태에서 이어간다
 
-- 서버 `~/dev/worktrees/hearts-mobile-use-v2-server`, 클라이언트 `~/dev/worktrees/hearts-mobile-use-v2-client`. 두 곳 모두 `feature/mobile-use-v2`다. 각 저장소의 `AGENTS.md`, [공통 검증 기준](agent-use-validation.md), [Note20 기록](mobile-use-v2.md)을 먼저 읽는다. 미커밋 변경까지 확인하고 원래 브랜치와 작업을 보존한다. 미병합 클라이언트 PR #34의 Android 변경은 이미 비교 후 이식했다. 다시 덮어쓰지 않는다.
+- 서버와 클라이언트 모두 최신 `dev`에서 분기한다. 각 저장소의 `AGENTS.md`, [공통 검증 기준](agent-use-validation.md), [Note20 기록](mobile-use-v2.md)을 먼저 읽는다. 미커밋 변경까지 확인하고 원래 브랜치와 작업을 보존한다. 미병합 클라이언트 PR #34의 Android 변경은 이미 비교 후 이식했다. 다시 덮어쓰지 않는다.
 - [기존 Skill 선택](../app/interaction/task_skills.py)은 사용자 지시로 `task_skill`을 고른다. [앱별 안내](../app/interaction/mobile_guides.py)는 현재 앱, 화면, 업무로 `app_guide`를 고른다. 서버가 고른 짧은 안내다. 모델이 설명을 보고 Skill 본문을 직접 읽었다는 증거가 아니다.
 - 이전 실기기 기록에서 세 메뉴의 장바구니 상품과 수량을 확인했지만 결제 직전 주문서까지 도달하지 못했다. 새우버거 실행 `80d8ec97`은 미도달을 알리고도 서버에서 `done`이 됐다. 이후 `goal_status`와 안내를 변경했다. 변경 후 결과와 남은 일은 [05~07시 기록](mobile-use-v2.md#2026-12-31-0507시-안내를-줄인-v2를-실기기에서-다시-확인한-결과)에 있다. 거짓 완료가 고쳐졌는지는 아직 미확인이다. 시작할 때 이 기록보다 새 근거가 있으면 그 지점부터 이어간다.
 
