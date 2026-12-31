@@ -133,6 +133,18 @@ def test_map_keeps_only_places_in_the_answer(send):
     assert nearby.Found(center=None, places=[]).shown("없어요.") is None
 
 
+def test_map_marks_the_named_place_and_merges_the_same_center(send):
+    maps = []
+    station = place("가상역", *HERE)
+    for name in ("돈까스집", "약국"):
+        number = len(maps) + 1
+        link = f"https://place.map.kakao.com/{number}"
+        send.side_effect = [found(station), found(place(name, *HERE, place_url=link))]
+        call(None, maps.append, query=name, near="가상역")
+    merged = maps[0].merged(maps[0]).merged(maps[1])
+    assert merged.center.name == "가상역"
+
+
 def test_two_searches_share_one_location_request(send):
     locate = AsyncMock(return_value=HERE)
     send.return_value = found()
