@@ -42,3 +42,4 @@ class MapPoint(Contract, frozen=True):
 
 class MapPlace(MapPoint, frozen=True):
     address: str = ""
+    distance_m: int = Field(ge=0)
