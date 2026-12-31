@@ -1832,7 +1832,8 @@ class Run:
             )
             tools.append(ToolSpec(tool=tool, needs_approval=False, display_name="웹 검색"))
         if self.mode != "mock" and self.task.scope.account_id is None and kakao_local.enabled():
-            rules.append(nearby.RULES + (nearby.HERE_RULES if self.location else nearby.ASK_RULES))
+            here = nearby.HERE_RULES if self.location else nearby.ASK_RULES
+            rules.append(nearby.MAP_RULES + nearby.SHOW_RULES + nearby.RULES + here)
             tools.append(
                 ToolSpec(
                     tool=nearby.nearby_tool(
@@ -1840,6 +1841,13 @@ class Run:
                     ),
                     needs_approval=False,
                     display_name="주변 장소 찾기",
+                )
+            )
+            tools.append(
+                ToolSpec(
+                    tool=nearby.map_tool(self._nearby_found),
+                    needs_approval=False,
+                    display_name="지도에 보여 주기",
                 )
             )
         if self.mode != "mock" and transport.enabled():

@@ -269,7 +269,7 @@ def test_off_without_a_key(client, monkeypatch):
     monkeypatch.delenv("KAKAO_REST_API_KEY", raising=False)
     config = client.get("/config").json()
     assert config["location_requests"] is False
-    assert "find_nearby_places" not in [t["name"] for t in config["tools"]]
+    assert not {"find_nearby_places", "show_on_map"} & {t["name"] for t in config["tools"]}
 
 
 def begin(client, monkeypatch, *replies, **body):
@@ -320,6 +320,7 @@ def test_location_is_requested_once_and_leaves_no_trace(client, send, monkeypatc
     for shown in (timeless, str(model.calls), json.dumps(result)):
         assert "37.12" not in shown and "127.65" not in shown
     assert nearby.HERE_RULES in str(model.calls)
+    assert nearby.MAP_RULES in str(model.calls) and nearby.SHOW_RULES in str(model.calls)
 
 
 @pytest.mark.parametrize("declined", [True, False])

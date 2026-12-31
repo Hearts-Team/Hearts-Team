@@ -422,6 +422,7 @@ def install_playground(
             tools.append({"name": "web_search", "description": web_search.DESCRIPTION})
         if kakao_local.enabled():
             tools.append({"name": "find_nearby_places", "description": nearby.DESCRIPTION})
+            tools.append({"name": "show_on_map", "description": nearby.MAP_DESCRIPTION})
         if transport.enabled():
             tools.append({"name": "browser_use", "description": WEB_DESCRIPTION})
         tools.append({"name": ask_user.name, "description": ask_user.description})
