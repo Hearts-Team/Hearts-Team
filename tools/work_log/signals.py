@@ -54,6 +54,7 @@ PRODUCT_STAGES = {
     "mail_group",
     "mail_compare",
     "check_time",
+    "decision_7c",
 }
 AGENT_ROLES = {"main", "child", "reviewer"}
 _AGENT_COUNTS = {"duplicate_logs", "failures", "cancelled"}

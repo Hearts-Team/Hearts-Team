@@ -21,7 +21,7 @@ LABELS = {
         (
             "task model tool llm approval clarification plan action verify checkpoint cleanup "
             "activity settlement budget memory memory_load memory_write public_select speech "
-            "phone_dial scheduler collect mail_classify mail_group mail_compare check_time"
+            "phone_dial scheduler collect mail_classify mail_group mail_compare check_time decision_7c"
         ).split()
     ),
     "status": frozenset(
