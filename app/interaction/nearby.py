@@ -80,15 +80,15 @@ def nearby_tool(locate: Callable[[], Awaitable[Point | None]] | None = None):
             )
         center = "현재 위치"
         if near:
-            found = await kakao_local.search(near)
-            if found is None:
+            bases = await kakao_local.search(near)
+            if bases is None:
                 return "장소 검색에 실패했습니다. 확인할 수 없습니다.", ToolOutcome.FAILED
-            if not found:
+            if not bases:
                 return (
                     "기준 장소를 찾지 못했습니다. ask_user로 지역을 다시 물으세요.",
                     ToolOutcome.FAILED,
                 )
-            base = found[0]
+            base = bases[0]
             point = base.latitude, base.longitude
             center = {
                 "name": base.place_name,
