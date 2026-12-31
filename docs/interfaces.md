@@ -520,12 +520,19 @@ Hearts 자체 할 일을 [서버 DB](../app/integration/widget_store.py)에 저�
 
 ### Playground에서 Runtime 고르기
 
-기본값은 기존 Runtime입니다. 웹 설정 `GET /config`의 `runtime_7a`가 참일 때 **7a · 큐 + Worker**를 선택할 수 있습니다. 선택한 텍스트 요청만 `POST /runs/queue`로 보냅니다. 앱과 개발자 API는 기존 경로를 사용합니다.
+기본값은 기존 Runtime입니다. 웹 설정 `GET /config`의 `runtime_7a`가 참일 때 **7a · 큐 + Worker**를 선택할 수 있습니다. 선택한 텍스트 요청만 `POST /runs/queue`로 보냅니다. 앱과 개발자 API는 기존 `POST /api/runs`를 사용합니다. [Android 시험 계정](#android-일반-채팅에서-7a-시험하기)도 웹 전용 경로를 호출하지 않습니다.
 
 - `runtime`은 `7a`로 지정하고 `message`, `mode`(mock, openai, bedrock), `request_id`(UUID)를 함께 보냅니다. 기존 루프는 `previous_run_id`로 대화를 이어갈 수 있습니다. `agent_loop`가 `7c`(가상 조회) 또는 `7c-tools`(실제 조회)이면 이전 대화를 받지 않습니다. 실제 조회는 OpenAI와 Bedrock에서만 가능합니다. `llm_gateway`는 OpenAI에서만 선택하며 혼합 정책은 7c에서만 사용합니다. 첨부·음성·기기 제어용 필드는 받지 않습니다.
 - 원 실행이 있는 동안 같은 접수의 재전송은 같은 실행을 반환합니다. 같은 요청 ID로 Runtime이나 입력을 바꾸면 409입니다. PostgreSQL 미설정이나 Worker 기동 실패 시 503을 반환합니다. 큐 포화가 확인되면 입력을 소비하지 않고 429를 반환합니다. 확인 직후에 큐가 찬 경우에는 미접수가 확실할 때만 같은 턴으로 최대 2분 기다립니다. 큐 처리가 불확실해도 기존 경로로 다시 보내지 않습니다.
 - 7a 실행에만 `runtime` 값 `7a`가 표시됩니다. 최초 실행과 승인·답변 뒤의 재개를 각각 한 번씩 큐에 넣고 사용자 입력 대기 중에는 Worker를 반납합니다. 조회·SSE·7b·답변·승인·취소는 모두 원래 `run_id`를 씁니다. 실행 제한과 비용 집계는 기존 경로와 공유합니다.
 - 일반 루프의 저장된 질문·승인은 재기동 후에도 7a로 이어집니다. 진행 중 끊긴 턴은 처리 여부를 확정할 수 없어 실패로 표시하고 자동 재실행하지 않습니다. 7c의 대화 상태는 이전과 같이 서버를 재시작하면 사라집니다.
+
+### Android 일반 채팅에서 7a 시험하기
+
+[서버에서 지정한 계정](development.md#android-채팅의-7a-배정)만 대상입니다. 인증한 API 사용자와 일치하고 `X-Hearts-Platform: android` 헤더가 하나일 때, `message`와 유효한 `request_id`만 보내거나 `previous_run_id`를 함께 보내는 일반 채팅을 7a로 시작합니다. 플랫폼 표시는 기기 인증 수단이 아닙니다. 같은 계정의 다른 키로도 이 요청 형식을 보내면 대상입니다.
+
+- 앱은 기존 모델과 Agent Loop, SSE, 조회·답변·승인·취소 API를 사용합니다. 파일, 음성, 기기 작업, 명시적 모델 지정과 제안 처리는 기존 경로를 유지합니다. `/api/runs` 본문에서 Runtime·Agent Loop·Gateway를 고를 수 없습니다.
+- 응답의 `runtime`이 `7a`인 실행에만 위 큐 규칙을 적용합니다. 원 실행이 남아 있는 동안 같은 입력과 키로 같은 접수를 다시 보내면 서버의 배정 설정이 바뀌어도 원 실행을 반환합니다. 미확정 접수와 충돌하면 409로 중단합니다. 설정 변경 뒤에도 기존 대기의 답변과 승인은 원 실행을 이어갑니다.
 
 ### Playground에서 Agent Loop 고르기
 
