@@ -67,7 +67,9 @@ class Phone:
         self.previous = None
         self.run.publish = lambda status, message: self.ended.append((status.value, message))
         self.run.trace = SimpleNamespace(
-            usage=SimpleNamespace(routes=object()), invoke_model=lambda call: call
+            usage=SimpleNamespace(routes=object()),
+            invoke_model=lambda call: call,
+            keep=lambda kind, **data: None,
         )
 
         async def structured(*, messages, **_):

@@ -2,7 +2,7 @@
 
 import asyncio
 import sqlite3
-from collections.abc import AsyncGenerator, Awaitable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
@@ -210,6 +210,8 @@ class UsageTracker:
         self.quotas = quotas or QuotaManager()
         self.quota_subject = quota_subject
         self.meter: tuple[UsageLedger, UUID] | None = None
+        # 동의한 사용자의 원문 저장. 로그와 달리 입력과 답을 받으므로 저장소가 동의를 확인한다.
+        self.record: Callable[..., None] | None = None
         self.routes = routes
         # SDK 객체와 초기화 작업은 같은 요청·이벤트 루프 안에서만 공유하고 저장하지 않는다.
         self.clients = {}
@@ -319,6 +321,22 @@ class _Step:
 
 active_usage: ContextVar[UsageTracker | None] = ContextVar("active_usage", default=None)
 _step: ContextVar[_Step | None] = ContextVar("model_step", default=None)
+_guidance: ContextVar[tuple[str | None, str | None]] = ContextVar("guidance", default=(None, None))
+
+
+@contextmanager
+def guided_by(skill: dict[str, str] | None, guide: dict[str, str] | None):
+    """이 판단의 입력에 실제로 넣은 업무별 Skill과 플레이북의 ID를 원문 기록에 붙인다."""
+    token = _guidance.set((skill and skill["id"], guide and guide["id"]))
+    try:
+        yield
+    finally:
+        _guidance.reset(token)
+
+
+def _tool_names(options: dict) -> list[str]:
+    tools = [tool for tool in options.get("tools") or () if isinstance(tool, dict)]
+    return [(tool.get("function") or tool).get("name", "") for tool in tools]
 
 
 @contextmanager
@@ -369,8 +387,12 @@ class _Response:
     usage: dict | None = None
     unsent: bool = False
     check_model: bool = False
+    # 원문을 남기는 실행에서만 답을 모은다.
+    replies: list | None = None
 
     def observe(self, message) -> None:
+        if self.replies is not None:
+            self.replies.append(message)
         # 혼합 계획은 원 시도에 귀속되는 모델이 확인돼야 그 단가로 정산할 수 있다.
         if (
             self.check_model
@@ -393,7 +415,11 @@ def track_request(
     """제한기를 통과한 뒤에만 호출한다. 스트림은 마지막 사용량을 한 번만 반영한다."""
     tracker = tracker or active_usage.get() or UsageTracker()
     step = step or _step.get() or _Step(ModelRole.AGENT)
-    response = _Response(_Model(region, model_id, missing=1), check_model=step.plan is not None)
+    response = _Response(
+        _Model(region, model_id, missing=1),
+        check_model=step.plan is not None,
+        replies=[] if tracker.record else None,
+    )
     price = PRICES.get((region, model_id))
     if step.attempts:
         counter = "retries"
@@ -688,6 +714,24 @@ async def transmission(
             sdk_ms=round(1000 * timing.sdk_response, 3),
             duration_ms=round(1000 * (monotonic() - started), 3),
         )
+        if tracker.record:
+            skill, guide = _guidance.get()
+            tracker.record(
+                "model",
+                role=step.role.value,
+                skill=skill,
+                guide=guide,
+                call_id=str(step.call_id),
+                attempt=attempt_number,
+                model=model_id,
+                status=status,
+                error_code=error_code,
+                duration_ms=round(1000 * (monotonic() - started)),
+                answer=step.answer,
+                tools=_tool_names(options),
+                messages=messages,
+                reply=response.replies if response else [],
+            )
         usage = None
         if attempt_number and tracker.meter is not None:
             ledger, key = tracker.meter

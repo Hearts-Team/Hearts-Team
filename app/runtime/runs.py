@@ -602,6 +602,15 @@ class Run:
         self.usage_key_id = usage_key_id
         self.bedrock_preset = bedrock_preset() if mode == "bedrock" else None
         self.routes = gateway_routes or ModelRoutes.load(self.bedrock_preset or self.mode)
+        self._keep(
+            "request",
+            message=message,
+            source="user",
+            voice=voice,
+            files=len(self.files),
+            previous=previous,
+            mobile=mobile.offer.allowed_apps if mobile else None,
+        )
         self._launch()
 
     def _setup(
@@ -754,6 +763,7 @@ class Run:
         run = cls.from_record(record, None, checks.storage)
         run.checks = checks
         run.restored = False
+        run._keep("request", message=task.goal, source="proposal")
         return run
 
     @classmethod
@@ -818,6 +828,18 @@ class Run:
             run.trace = run._trace(record.trace)
         return run
 
+    @property
+    def recorder(self) -> Callable[..., None] | None:
+        """동의한 사용자의 원문을 남길 곳. 동의 여부는 쓰기 직전에 저장소가 확인한다."""
+        records = self.storage.records
+        if records is None or self.mode == "mock":
+            return None
+        return records.bind(self.task.scope, self.id)
+
+    def _keep(self, kind: str, **data) -> None:
+        if record := self.recorder:
+            record(kind, **data)
+
     def _trace(self, saved=None) -> RunTrace:
         return RunTrace(
             self.task,
@@ -862,6 +884,7 @@ class Run:
                 )
             tracker = self.trace.usage or UsageTracker(log=self.trace.log)
             tracker.routes = self.routes
+            tracker.record = self.recorder
             tracker.quotas = self.storage.quotas
             tracker.direct_request = self.task.source == "user"
             tracker.short_candidate = (
@@ -903,6 +926,7 @@ class Run:
 
     def _mobile_result(self, status: TaskStatus, message: str) -> None:
         self.result = TaskResult(task_id=self.task.task_id, status=status, message=message)
+        self._keep("end", status=status.value, message=message)
         if self.trace:
             self.trace.finish(
                 cancelled=status == TaskStatus.CANCELLED,
@@ -1579,6 +1603,12 @@ class Run:
             cancelled=result.status == TaskStatus.CANCELLED,
             failure=result.message if result.status == TaskStatus.FAILED else None,
         )
+        self._keep(
+            "end",
+            status=result.status.value,
+            message=result.message,
+            failure_code=self.trace.model_failure_code,
+        )
         if self.closed_check:
             self.view_version = self.closed_check.view_version
             self.approval = self.clarification = None
@@ -1766,7 +1796,7 @@ class Run:
             "type": "tool_call",
             "id": str(self.id),
         }
-        result = await self.trace.invoke_tool(spec.tool.name, spec.tool.ainvoke(call))
+        result = await self.trace.invoke_tool(spec.tool.name, spec.tool.ainvoke(call), call["args"])
         self.trace.raise_if_stopped()
         ok = result.artifact == ToolOutcome.SUCCEEDED
         await self._finish(TaskStatus.COMPLETED if ok else TaskStatus.FAILED, result.text)
@@ -2918,6 +2948,7 @@ class Run:
 
     def _wait_for_input(self) -> None:
         self.waiting = True
+        self._keep("wait", question=self.pending_question, approval=self.approval)
         self.storage.refresh_widgets(self.task.scope)
         if self._slot is not None:
             self._release(self._slot)
@@ -3042,6 +3073,7 @@ class Run:
                 answer = answer.model_copy(update={"text": "추가 정보 수신"})
         self.expiry.cancel()
         self._submitting = answer
+        self._keep("decision", answer=answer)
         self._launch()
         if not await self.wait_saved():
             raise AnswerSaveError
@@ -3090,6 +3122,7 @@ class Run:
         self.expiry.cancel()
         self.waiting = False
         self.approval = self.approval.model_copy(update={"status": status, "action": action})
+        self._keep("decision", status=status.value, edits=edits)
         self._launch()
         return True
 

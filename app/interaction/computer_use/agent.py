@@ -23,6 +23,7 @@ from app.core.browser_gateway import build_browser_model as build_browser_model
 from app.core.budget import BudgetExceeded
 from app.core.config import BROWSER_TIMEOUT, MAX_BROWSER_MODEL_CALLS, MAX_BROWSER_STEPS
 from app.core.llm_recovery import Failure, classify
+from app.core.usage import guided_by
 from app.runtime.graph import AgentRuntime
 from app.runtime.steps import run_step_tool
 
@@ -103,6 +104,7 @@ class Planner:
         self.gateway = BrowserGateway(model_factory)
         self.goal = goal
         self.skill = task_skill(goal)
+        self.guide: dict[str, str] | None = None
         self._choosing = False
         self._revision = 0
         self._unversioned: set[bytes] = set()
@@ -163,12 +165,13 @@ class Planner:
             view = deepcopy(original)
             messages, spec, multiple = self._request(view, pages, previous, attempted)
             self.calls += 1
-            args = await self.gateway.choose(
-                output=BrowserRead.PLAN if multiple else BrowserRead.STEP,
-                spec=spec,
-                messages=messages,
-                check_current=check_current,
-            )
+            with guided_by(self.skill, self.guide):
+                args = await self.gateway.choose(
+                    output=BrowserRead.PLAN if multiple else BrowserRead.STEP,
+                    spec=spec,
+                    messages=messages,
+                    check_current=check_current,
+                )
             try:
                 return self._command(args, view, multiple, attempted)
             except (TypeError, ValueError):
@@ -227,8 +230,9 @@ class Planner:
             data["tried"] = tried
         if self.skill:
             data["task_skill"] = self.skill
-        if guide := site_guide(page["url"], self.goal):
-            data["site_guide"] = guide
+        self.guide = site_guide(page["url"], self.goal)
+        if self.guide:
+            data["site_guide"] = self.guide
         multiple = can_plan(page)
         spec = plan_tool(page) if multiple else step_tool(page)
         messages = [
