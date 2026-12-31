@@ -1611,7 +1611,10 @@ def test_only_an_all_day_entry_is_asked_about_before_telling(proxy, live, api, e
         assert "발표 준비" in shown["message"] and len(sent) == 1
 
 
-def test_an_unanswered_all_day_entry_ends_the_review(proxy, live, api):
+@pytest.mark.parametrize("renew_before_failure", [False, True])
+def test_an_unanswered_all_day_entry_ends_the_review(
+    proxy, live, api, monkeypatch, renew_before_failure
+):
     """문의처를 등록한 예약도 이미 전송한 판단은 재확인과 중복 접수 때 다시 묻지 않는다."""
     at = soon(3)
     midnight = at.astimezone(SEOUL).replace(hour=0, minute=0)
@@ -1619,15 +1622,33 @@ def test_an_unanswered_all_day_entry_ends_the_review(proxy, live, api):
         owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
         put_event(client, owner, "엄마 생일", at, window=period(midnight, 24))
         late = inquiry_at(midnight + timedelta(days=1, hours=2))
-        put_event(client, owner, "도예 수업", at, inquiry=late)
+        _, plan, saved = put_event(client, owner, "도예 수업", at, inquiry=late)
         api[1].append({"status_code": 401, "json": {"error": {"message": "expired"}}})
         body = _notice(_device(client, owner), "도예 수업 안내")
-        received = submit(client, owner, body).raise_for_status().json()
+        store = client.app_state["booking"].store
+        with monkeypatch.context() as blocked:
+            if renew_before_failure:
+                accept = booking.Booking._accept
+                plan["inquiry"]["phone_number"] = "020000001"
+                change = AgendaWrite.model_validate(plan | {"expected_revision": saved["revision"]})
+
+                async def edited(service, scope, *args):
+                    receipts = await accept(service, scope, *args)
+                    agenda = booking.Agenda(service.storage.store, scope)
+                    await agenda.put(UUID(saved["event_id"]), change)
+                    return receipts
+
+                blocked.setattr(booking.Booking, "_accept", edited)
+                close = Mock(side_effect=sa.exc.OperationalError("close", {}, Exception()))
+                blocked.setattr(store, "reviewed", close)
+            received = submit(client, owner, body).raise_for_status().json()
+            if renew_before_failure:
+                close.assert_called_once()
+                assert str(close.call_args.args[1].revision) != saved["revision"]
         review(client)
         assert submit(client, owner, body).raise_for_status().json() == received
         assert len(api[0]) == 1 and not offered(client, owner)
         (scope,) = live[0].owners
-        store = client.app_state["booking"].store
         (closed,) = store.receive(scope, UUID(received["event_id"]))
         assert closed.review_at is None
 

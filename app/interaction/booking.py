@@ -457,7 +457,7 @@ class Booking:
         )
         # 전송한 판단의 종료 기록만 쓰지 못한 경우에 한한다. 발췌나 모델 답은 담지 않는다.
         self._unsaved_reads: dict[UUID, tuple[str, int, datetime]] = {}
-        self._unsaved_reviews: dict[tuple[UUID, UUID, UUID], datetime] = {}
+        self._unsaved_reviews: dict[tuple[UUID, UUID, datetime | None], datetime] = {}
         # 일정을 고친 사용자. 기다리던 접수를 언제 다시 볼지 고친 내용으로 새로 정한다.
         self._edited: set[Scope] = set()
         self.providers = CheckProviders(
@@ -894,7 +894,10 @@ class Booking:
         # 같은 트랜잭션에서 방금 쓴 일정 자체와 겹치는 구간 및 저장 중 지난 시각을 제외한다.
         return await _receipt(agenda, item, proposal_id, digest, receipt.occurred_at)
 
-    async def _evaluate(self, owner: Scope, receipt: Receipt, *, announce: bool = True) -> None:
+    async def _evaluate(
+        self, owner: Scope, receipt: Receipt, *, announce: bool = True
+    ) -> Receipt | None:
+        """판단 전에 일정이 갱신되면 같은 검토 차례에서 이어 볼 최신 접수를 돌려준다."""
         await self._close_stale(owner, receipt)
         agenda = Agenda(self.storage.store, owner)
         if not receipt.periods.windows:
@@ -906,7 +909,7 @@ class Booking:
                 if later := await self._too_early(agenda, latest, item):
                     return await asyncio.to_thread(self.store.reviewed, owner, receipt, later)
                 if await asyncio.to_thread(self.store.renew, owner, receipt, latest):
-                    return await self._evaluate(owner, latest, announce=announce)
+                    return latest
             return await self._judge(owner, receipt)
         # 사용자가 문의처를 더한 접수의 번호는 앞 제안의 번호다. 앞 제안을 닫아야 새 제안이 같은 일로
         # 이어진다. 해결된 것은 아니어서, 문의를 끝내지 않고 희망 시간이 지나면 다시 도울 수 있다.
@@ -927,7 +930,7 @@ class Booking:
             # 버전은 제안한 뒤에만 고정한다. 그 전에 고친 일정은 지금 내용으로 이어서 본다.
             latest = await _latest(agenda, receipt, item)
             if latest and await asyncio.to_thread(self.store.renew, owner, receipt, latest):
-                return await self._evaluate(owner, latest, announce=announce)
+                return latest
         else:
             if checkup_only(receipt) and not unique_checkup(item, events):
                 return await asyncio.to_thread(self.store.reviewed, owner, receipt, None)
@@ -1145,7 +1148,8 @@ class Booking:
     async def _review_once(
         self, owner: Scope, receipt: Receipt, timeout: float | None = None, *, announce: bool = True
     ) -> None:
-        key = (account_id(owner), receipt.event_id, receipt.revision)
+        # renew가 보존하고 reviewed가 대조하는 같은 검토 차례를 사용한다.
+        key = (account_id(owner), receipt.event_id, receipt.review_at)
         if key in self._unsaved_reviews:
             await asyncio.to_thread(self.store.reviewed, owner, receipt, None)
             self._unsaved_reviews.pop(key, None)
@@ -1153,7 +1157,8 @@ class Booking:
         try:
             with observe_submission() as submitted:
                 async with asyncio.timeout(timeout):
-                    await self._evaluate(owner, receipt, announce=announce)
+                    while latest := await self._evaluate(owner, receipt, announce=announce):
+                        receipt = latest
         except (*_REVIEW_ERRORS, asyncio.CancelledError) as error:
             # 모델 대기 중 취소나 응답 뒤 저장 실패를 다음 모델 판단으로 넘기지 않는다.
             if not submitted.attempted and not isinstance(error, Unanswered):
@@ -1200,7 +1205,11 @@ class Booking:
                     with using(self._usage()):
                         await self._review_once(owner, receipt)
             except _REVIEW_ERRORS:
-                if (account_id(owner), receipt.event_id, receipt.revision) in self._unsaved_reviews:
+                if (
+                    account_id(owner),
+                    receipt.event_id,
+                    receipt.review_at,
+                ) in self._unsaved_reviews:
                     logger.warning("예약 판단의 종료 기록만 다시 시도합니다.")
                     continue
                 logger.warning("예약 제안 재확인을 연기했습니다.")

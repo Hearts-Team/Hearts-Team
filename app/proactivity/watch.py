@@ -296,19 +296,22 @@ class Watcher:
                 if problem.kind is Kind.CONFLICT:
                     # 끝나는 시각이나 장소를 나중에 알게 되면 괜찮다고 했던 것도 달라질 수 있다.
                     stale = row and row["basis"] != problem.basis
+                    if row and not stale and not row["verdict"] and row["attempts"]:
+                        # 구버전 비교는 자동으로 다시 보내거나 미확인으로 덮어쓰지 않는다.
+                        continue
                     if (
                         not row
                         or not row["verdict"]
                         or (stale and row["verdict"] != Verdict.RAISED)
                     ):
-                        clashes.append((person, problem, None if stale else row))
+                        clashes.append((person, problem))
                 elif not row:
                     verdict = Verdict.RAISED if problem.sure else Verdict.UNSURE
                     self._save(problem, verdict=verdict, reason=problem.detail, attempts=0)
         # 모델을 부를 수 없어도 위의 문제는 모두 남도록 LLM이 필요한 것은 나중에 한다.
-        self._unsaved_comparisons.intersection_update((p.key, p.basis) for _, p, _ in clashes)
+        self._unsaved_comparisons.intersection_update((p.key, p.basis) for _, p in clashes)
         with track_usage() as usage:
-            for person, problem, row in clashes:
+            for person, problem in clashes:
                 identity = (problem.key, problem.basis)
                 cancelled = None
                 try:
@@ -316,7 +319,7 @@ class Watcher:
                         if identity in self._unsaved_comparisons:
                             result = self._unsure(problem, UnknownReason.NO_RESPONSE)
                         else:
-                            result = await self._judge(problem, row, model, sleep)
+                            result = await self._judge(problem, model, sleep)
                     stop = submitted.rejected
                 except asyncio.CancelledError as error:
                     if not submitted.attempted:
@@ -357,9 +360,7 @@ class Watcher:
             "reason": f"{problem.detail} (확인하지 못함: {reason.value})",
         }
 
-    async def _judge(self, problem: Problem, row, model, sleep) -> dict[str, object]:
-        if row and row["attempts"]:
-            return self._unsure(problem, UnknownReason.NO_RESPONSE, row["attempts"])
+    async def _judge(self, problem: Problem, model, sleep) -> dict[str, object]:
         human = "\n".join(
             [_plan(problem.record), _plan(problem.other), f"계산한 결과: {problem.detail}"]
         )
@@ -399,17 +400,7 @@ class Watcher:
                 if self.unfinished(person):
                     collected = None
                 elif collected is not None:
-                    # 전송 후 미확인으로 닫힌 소식도 기다리던 답장일 수 있다.
-                    with self._engine.connect() as conn:
-                        last_unknown = conn.scalar(
-                            sa.select(sa.func.max(notices.c.occurred_at)).where(
-                                notices.c.user_id == person[0],
-                                notices.c.assistant_id == person[1],
-                                notices.c.occurred_at <= now,
-                                (notices.c.outcome == Outcome.UNKNOWN)
-                                | (notices.c.reason == GROUP_UNCONFIRMED),
-                            )
-                        )
+                    last_unknown = self._last_unknown(*person, now)
             for problem in problems:
                 if problem.key in saved:
                     continue
@@ -422,6 +413,25 @@ class Watcher:
                     continue
                 self._save(problem, verdict=Verdict.RAISED, reason=problem.detail, attempts=0)
 
+    def _last_unknown(self, user_id: UUID, assistant_id: UUID, now: datetime) -> datetime | None:
+        """전송 후 미확인으로 닫힌 소식도 기다리던 답장일 수 있다."""
+        with self._engine.connect() as conn:
+            return conn.scalar(
+                sa.select(sa.func.max(notices.c.occurred_at)).where(
+                    notices.c.user_id == user_id,
+                    notices.c.assistant_id == assistant_id,
+                    notices.c.occurred_at <= now,
+                    (notices.c.outcome == Outcome.UNKNOWN)
+                    | (notices.c.reason == GROUP_UNCONFIRMED)
+                    | (notices.c.outcome.is_(None) & (notices.c.attempts > 0))
+                    | (
+                        notices.c.outcome.in_(GROUPED)
+                        & notices.c.case_id.is_(None)
+                        & (notices.c.group_attempts > 0)
+                    ),
+                )
+            )
+
     def unfinished(self, person: tuple[UUID, UUID]) -> bool:
         """받았지만 아직 판단하거나 묶지 않은 소식이 있는가."""
         with self._engine.connect() as conn:
@@ -430,15 +440,28 @@ class Watcher:
                     sa.exists().where(
                         notices.c.user_id == person[0],
                         notices.c.assistant_id == person[1],
-                        notices.c.outcome.is_(None)
-                        | (notices.c.outcome.in_(GROUPED) & notices.c.case_id.is_(None)),
+                        (notices.c.outcome.is_(None) & (notices.c.attempts == 0))
+                        | (
+                            notices.c.outcome.in_(GROUPED)
+                            & notices.c.case_id.is_(None)
+                            & (notices.c.group_attempts == 0)
+                        ),
                     )
                 )
             )
 
     def open(self, user_id: UUID, assistant_id: UUID) -> list[Signal]:
         """찾은 문제 가운데 지금도 남아 있는 것. 해결됐거나 바뀐 것은 나오지 않는다."""
-        problems = {p.key: p for p in find(self._inbox.cases(user_id, assistant_id), self._now())}
+        now = self._now()
+        problems = {p.key: p for p in find(self._inbox.cases(user_id, assistant_id), now)}
+        if any(p.kind is Kind.MISSING for p in problems.values()):
+            # 이전에 표시했어도 이후에 늦게 받은 소식으로 미수신 근거가 달라진다.
+            if last_unknown := self._last_unknown(user_id, assistant_id, now):
+                problems = {
+                    key: p
+                    for key, p in problems.items()
+                    if p.kind is not Kind.MISSING or p.waiting_since > last_unknown
+                }
         found = [
             Signal(
                 kind=problems[key].kind,

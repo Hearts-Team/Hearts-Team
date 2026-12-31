@@ -410,22 +410,20 @@ class Inbox:
         with self._engine.connect() as conn:
             pending = conn.scalars(
                 sa.select(notices.c.event_id)
-                .where(notices.c.outcome.is_(None))
+                # 구버전 시도 이력은 미처리 상태 그대로 둔다. 새 판단이나 확정으로 바꾸지 않는다.
+                .where(notices.c.outcome.is_(None), notices.c.attempts == 0)
                 .order_by(notices.c.received_at, notices.c.occurred_at)
             ).all()
         self._unsaved_judgments.intersection_update(pending)
         with track_usage() as usage:
             for index, event_id in enumerate(pending):
                 # 모델의 답을 기다리는 동안 DB 연결을 붙잡지 않도록 읽기와 저장을 따로 한다.
-                if (loaded := self._load(event_id)) is None:
+                if (event := self._load(event_id)) is None:
                     continue
-                event, attempts = loaded
-                if event_id in self._unsaved_judgments:
-                    attempts = 1
                 cancelled = None
                 try:
                     with observe_submission() as submitted:
-                        result = await self._judge_one(event, attempts, model, mutes_of, sleep)
+                        result = await self._judge_one(event, model, mutes_of, sleep)
                     stop = submitted.rejected
                 except asyncio.CancelledError as error:
                     if not submitted.attempted:
@@ -447,7 +445,7 @@ class Inbox:
                     if error.unsent:
                         break
                     result = {
-                        "attempts": attempts + 1,
+                        "attempts": 1,
                         "judged_at": self._now(),
                         "outcome": Outcome.UNKNOWN,
                         "reason": UnknownReason.UNAVAILABLE.value,
@@ -458,7 +456,11 @@ class Inbox:
                 with self._engine.begin() as conn:
                     conn.execute(
                         notices.update()
-                        .where(notices.c.event_id == event_id, notices.c.outcome.is_(None))
+                        .where(
+                            notices.c.event_id == event_id,
+                            notices.c.outcome.is_(None),
+                            notices.c.attempts == 0,
+                        )
                         .values(**result)
                     )
                 self._unsaved_judgments.discard(event_id)
@@ -468,30 +470,31 @@ class Inbox:
                     break
         return usage
 
-    def _load(self, event_id: UUID) -> tuple[Event, int] | None:
+    def _load(self, event_id: UUID) -> Event | None:
         """앞의 소식을 판단하는 동안 계정 연결을 끊어 지워졌으면 None을 돌려준다."""
         with self._engine.connect() as conn:
             row = (
                 conn.execute(
                     sa.select(notices).where(
-                        notices.c.event_id == event_id, notices.c.outcome.is_(None)
+                        notices.c.event_id == event_id,
+                        notices.c.outcome.is_(None),
+                        notices.c.attempts == 0,
                     )
                 )
                 .mappings()
                 .one_or_none()
             )
-        return row and (_event(row), row["attempts"])
+        return _event(row) if row is not None else None
 
-    async def _judge_one(self, event, attempts, model, mutes_of, sleep) -> dict[str, object]:
-        # 이전 버전에서 이미 시도하고 결과를 확정하지 못한 판단도 다시 보내지 않는다.
-        if attempts:
+    async def _judge_one(self, event, model, mutes_of, sleep) -> dict[str, object]:
+        if event.event_id in self._unsaved_judgments:
             return {
-                "attempts": attempts,
+                "attempts": 1,
                 "judged_at": self._now(),
                 "outcome": Outcome.UNKNOWN,
                 "reason": UnknownReason.NO_RESPONSE.value,
             }
-        done = {"attempts": attempts + 1, "judged_at": self._now()}
+        done = {"attempts": 1, "judged_at": self._now()}
         try:
             notice = read(event)
         except Exception as error:
@@ -529,7 +532,11 @@ class Inbox:
         with self._engine.connect() as conn:
             pending = conn.scalars(
                 sa.select(notices.c.event_id)
-                .where(notices.c.outcome.in_(GROUPED), notices.c.case_id.is_(None))
+                .where(
+                    notices.c.outcome.in_(GROUPED),
+                    notices.c.case_id.is_(None),
+                    notices.c.group_attempts == 0,
+                )
                 .order_by(notices.c.occurred_at, notices.c.received_at)
             ).all()
         self._unsaved_groups.intersection_update(pending)
@@ -537,7 +544,9 @@ class Inbox:
             for index, event_id in enumerate(pending):
                 with self._engine.connect() as conn:
                     query = sa.select(*_GROUP_COLUMNS).where(
-                        notices.c.event_id == event_id, notices.c.case_id.is_(None)
+                        notices.c.event_id == event_id,
+                        notices.c.case_id.is_(None),
+                        notices.c.group_attempts == 0,
                     )
                     row = conn.execute(query).mappings().one_or_none()
                     if row is None:
@@ -580,7 +589,11 @@ class Inbox:
                         result["case_order"] = (last or 0) + 1
                     conn.execute(
                         notices.update()
-                        .where(notices.c.event_id == event_id, notices.c.case_id.is_(None))
+                        .where(
+                            notices.c.event_id == event_id,
+                            notices.c.case_id.is_(None),
+                            notices.c.group_attempts == 0,
+                        )
                         .values(**result)
                     )
                 self._unsaved_groups.discard(event_id)
@@ -628,8 +641,6 @@ class Inbox:
         ]
 
     async def _group_one(self, row, candidates, model, sleep) -> dict[str, object]:
-        if row["group_attempts"]:
-            return _apart(UnknownReason.NO_RESPONSE, row["group_attempts"])
         alone = {"group_attempts": 1, "case_id": uuid4()}
         upcoming = row["starts"] and row["starts"] > row["occurred_at"] and not row["cancelled"]
         # 후보가 없으면 새 사건이며, 아래의 종료 조건도 이미 거짓으로 정해져 있다.

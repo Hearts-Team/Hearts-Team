@@ -15,6 +15,7 @@ from app.proactivity.inbox import (
     PAYLOAD_RETENTION,
     STALE_AFTER,
     Record,
+    notices,
     signals,
 )
 from app.proactivity.watch import (
@@ -299,6 +300,25 @@ def test_queue_timeout_leaves_the_unsent_comparison_for_later(inbox, watcher):
     assert compare(watcher) == []
 
 
+def test_legacy_pending_group_and_comparison_stay_unchanged(inbox, watcher):
+    plan("가", TOMORROW)(inbox)
+    plan("나", TOMORROW, NEW)(inbox)
+    compare(watcher, clash())
+    old = make_event("구버전")
+    inbox.receive([old])
+    assert judge(inbox, says("구버전")) == 1
+    pending = sa.select(notices).where(notices.c.event_id == old.event_id)
+    with inbox._engine.begin() as conn:
+        conn.execute(signals.update().values(verdict=None, attempts=1, reason=None))
+        conn.execute(
+            notices.update().where(notices.c.event_id == old.event_id).values(group_attempts=1)
+        )
+        before = conn.execute(pending).one(), conn.execute(sa.select(signals)).one()
+    assert not group(inbox) and not compare(watcher)
+    with inbox._engine.connect() as conn:
+        assert before == (conn.execute(pending).one(), conn.execute(sa.select(signals)).one())
+
+
 def test_compare_write_failure_does_not_repeat_the_judgment(inbox, watcher, monkeypatch):
     plan("가", TOMORROW)(inbox)
     plan("나", TOMORROW, NEW)(inbox)
@@ -510,8 +530,15 @@ def test_nothing_is_missing_until_every_notice_is_read(inbox, watcher, clock):
 
 
 @pytest.mark.parametrize("stage", ["judge", "group"])
-def test_unconfirmed_reply_does_not_prove_it_was_missing(inbox, watcher, clock, stage):
+@pytest.mark.parametrize("already_shown", [False, True])
+def test_unconfirmed_reply_does_not_prove_it_was_missing(
+    inbox, watcher, clock, stage, already_shown
+):
     add(inbox, "견적 부탁", at=NOW, facts=WAITING)
+    if already_shown:
+        clock.now = NOW + 2 * DAY
+        check_time(watcher)
+        assert found(watcher) == [(Kind.MISSING, Verdict.RAISED, "견적 부탁", None)]
     inbox.receive([make_event("견적서", at=NOW + DAY)])
     if stage == "judge":
         assert judge(inbox, THROTTLED) == 1

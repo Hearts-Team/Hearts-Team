@@ -258,9 +258,10 @@ def test_attempts_left_by_an_older_version_are_not_sent_again(open_inbox, url):
         conn.execute(update.values(attempts=2))
     engine.dispose()
 
+    before = rows(url)[0]
     assert judge(open_inbox(), says("새 소식")) == 1
     failed, done = rows(url)
-    assert (failed["outcome"], failed["attempts"]) == (Outcome.UNKNOWN, 2)
+    assert failed == before and failed["outcome"] is None
     assert (done["outcome"], done["what"]) == (Outcome.NEEDED, "새 소식")
     assert judge(open_inbox()) == 0
 
