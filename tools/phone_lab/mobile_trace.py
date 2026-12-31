@@ -76,9 +76,9 @@ class Trace:
                     hooks.append(self.received)
             return model
 
-        def guide(*args):
+        def guide(*args, **kwargs):
             hidden = self.compare_guide if self.arm == "A" else None
-            found = mobile_guides.candidates(*args)
+            found = mobile_guides.candidates(*args, **kwargs)
             return next((g for g in found if g["id"] != hidden), None)
 
         if self.compare_guide:
