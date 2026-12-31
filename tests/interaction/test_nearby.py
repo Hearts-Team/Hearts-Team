@@ -223,6 +223,9 @@ def test_location_is_requested_once_and_leaves_no_trace(client, send, monkeypatc
     assert client.post(path + "/location", json=body).status_code == 204
     result = wait_for_run(client, path, "completed")
     assert result["message"] == "가상 카페가 있어요." and "location_request" not in result
+    # 지도는 찾은 장소만 알려 준다. 사용자의 위치는 앱이 이미 알고 있다.
+    shown = result.pop("nearby_map")
+    assert "center" not in shown or shown["center"] is None
     assert client.post(path + "/location", json=body).status_code == 409
     events = client.get(path + "/events").text
     assert events.count("event: location_request\n") == 1
