@@ -12,6 +12,7 @@ from time import monotonic
 from typing import Protocol
 from uuid import UUID, uuid4
 
+from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.utils.aiter import aclosing
 
 from app.contracts.agent_event import (
@@ -34,6 +35,7 @@ from .config import MAIL_ROLES, ModelRole, ModelRoutes
 from .key_usage import Counts, KeyUsage, UsageLedger, today
 from .llm_recovery import needs_charge_evidence
 from .logging import RunLog, Stage
+from .model_queue import Lane, Work
 from .pricing import PRICES, Price
 from .quota import QuotaManager, QuotaSubject
 from .send_guard import SendGuard, check_input
@@ -210,6 +212,11 @@ class UsageTracker:
         self.clients = {}
         self.client_builds = {}
         self.background = background
+        # Server-only hint reattached by Run. No priority field in a client command.
+        self.direct_request: bool | None = None
+        self.short_candidate = False
+        self.default_chat_tools: frozenset[str] = frozenset()
+        self._first_answer_open = True
         self.restore_totals(saved)
 
     @cached_property
@@ -219,6 +226,8 @@ class UsageTracker:
 
     def restore_totals(self, saved: dict | None) -> None:
         """진행 시점의 합계만 복원한다. 실행 중인 원장, 한도, 모델 설정은 그대로 둔다."""
+        if saved is not None:
+            self._first_answer_open = False
         # 시간 집계 도입 전의 실행을 복원할 때는 일부 단계만 합산하지 않는다.
         self.timing = RequestTiming() if saved is None else None
         if saved and saved.get("timing") is not None:
@@ -318,6 +327,12 @@ def model_step(
         yield
     finally:
         _step.reset(token)
+
+
+def current_step_attempted() -> bool:
+    """현재 판단만 확인한다. SDK 인계 전 차단을 확인한 전송은 제외된다."""
+    step = _step.get()
+    return step is not None and step.attempts > 0
 
 
 def register_stream(stream: AsyncGenerator) -> AsyncGenerator:
@@ -442,6 +457,67 @@ def _estimated_cost(model, messages, options) -> int:
     return estimate(messages, options, maximum, rates)
 
 
+def _only_default_tools(tracker: UsageTracker, options: dict) -> bool:
+    if options.get("tool_choice") not in (None, "auto") or options.get("toolConfig"):
+        return False
+    tools = options.get("tools")
+    if not tools:
+        return True
+    if not isinstance(tools, (list, tuple)) or len(tools) != len(tracker.default_chat_tools):
+        return False
+    names = set()
+    for tool in tools:
+        if not isinstance(tool, dict) or tool.get("type") != "function":
+            return False
+        definition = tool.get("function", tool)
+        if not isinstance(definition, dict) or not isinstance(definition.get("name"), str):
+            return False
+        names.add(definition["name"])
+    return names == tracker.default_chat_tools
+
+
+def _work(tracker: UsageTracker, step: _Step, messages, maximum, options) -> Work:
+    """Classify the original work, not the feature executing a nested call."""
+    subject = tracker.quota_subject
+    if (
+        tracker.background
+        or tracker.direct_request is False
+        or tracker.direct_request is None
+        and (step.role in MAIL_ROLES or step.role == ModelRole.PROPOSE)
+    ):
+        return Work(Lane.BACKGROUND, subject)
+    # Only the first registered short-answer position can compete for priority.
+    # A new call, cancellation or re-preparation cannot reset this opportunity.
+    if (
+        tracker.direct_request is True
+        and tracker._first_answer_open
+        and tracker.log.parent_call_id == tracker.log.call_id("model", 1)
+        and step.role in (ModelRole.AGENT, ModelRole.CHAT)
+    ):
+        tracker._first_answer_open = False
+        if (
+            tracker.short_candidate
+            and subject is not None
+            and step.role == ModelRole.CHAT
+            and not step.attempts
+            and not step.answer
+            and not tracker.agent_calls
+            and _only_default_tools(tracker, options)
+            and not options.get("response_format")
+            and type(maximum) is int
+            and 0 < maximum <= 1024
+            and len(messages) == 2
+            and isinstance(messages[0], SystemMessage)
+            and isinstance(messages[0].content, str)
+            and len(messages[0].content) <= 4096
+            and isinstance(messages[1], HumanMessage)
+            and isinstance(messages[1].content, str)
+            and 0 < len(messages[1].content) <= 256
+        ):
+            return Work(Lane.SHORT, subject)
+    return Work(Lane.DIRECT, subject)
+
+
 class _Wait(Protocol):
     async def __call__[T](self, call: Awaitable[T], *, stream=None, closing: bool = False) -> T: ...
 
@@ -462,10 +538,15 @@ async def transmission(
     error_code = None
     started = monotonic()
     try:
+        manager, subject, run_id = tracker.quotas, tracker.quota_subject, tracker.run_id
+        work = _work(tracker, step, messages, _output_limit(model, options), options)
         async with shared_limiter().request(
-            model_id, timing=timing, cancellable=region == "openai"
+            model_id,
+            timing=timing,
+            cancellable=region == "openai",
+            work=work,
+            identify=(lambda: manager.queue_owner(subject)) if subject is not None else None,
         ) as wait:
-            manager, subject, run_id = tracker.quotas, tracker.quota_subject, tracker.run_id
             background = tracker.background or step.role in MAIL_ROLES
 
             def amount():

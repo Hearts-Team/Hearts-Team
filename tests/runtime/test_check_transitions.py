@@ -221,7 +221,8 @@ def test_replacement_after_discard_resumes_same_call_once(monkeypatch, engine):
             assert replacement["approval"]["approval_id"] != old["approval_id"]
             assert replacement["view_version"] == 4
             # 늦게 도착한 옛 승인 이벤트가 새 대기 화면에서 다시 노출돼서는 안 된다.
-            current.events.insert(0, current._event("approval", approval_id=old["approval_id"]))
+            stale = current.events.next_event("approval", approval_id=old["approval_id"])
+            current.events.frames[0] = stale.model_copy(update={"sse_id": 1})
             stream = current.stream(0, booking_v2=True)
             async for event in stream:
                 if "event: approval" in event:

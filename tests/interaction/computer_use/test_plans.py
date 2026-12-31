@@ -6,7 +6,8 @@ from copy import deepcopy
 import pytest
 
 from app.interaction.computer_use import agent
-from app.interaction.computer_use.plans import can_plan
+from app.interaction.computer_use.actions import step_tool
+from app.interaction.computer_use.plans import can_plan, plan_tool
 
 from .test_automatic import shop
 from .test_preview import Script, tool
@@ -47,28 +48,110 @@ def plan(*steps):
         [FILL, {**SORT, "value": "없는 선택지"}],
         [FILL, SUBMIT],
         [FILL, dict(action="done")],
+        [dict(action="scroll")],  # at_end excludes scroll from this observation's schema
         [{**FILL, "value": "지시하지 않은 단어"}, CHECK],
         [FILL, {**CHECK, "index": False}],
     ],
 )
 def test_invalid_tail_rejects_the_entire_plan(steps):
-    model = Script(plan(*steps), plan(*steps))
+    spare = plan(FILL)
+    model = Script(plan(*steps), spare)
     planner = agent.Planner(lambda: model, GOAL)
     with pytest.raises(agent.StopBrowsing, match="invalid_action"):
         asyncio.run(planner.choose(initial(), [], "open"))
-    assert planner.pending is None and planner.calls == 2
+    assert planner.pending is None and planner.calls == 1
+    assert model.replies == [spare]
 
 
-def test_submit_is_terminal_and_already_checked_values_are_skipped():
+@pytest.mark.parametrize(
+    "reply",
+    [
+        plan(SUBMIT, SORT),
+        plan(SORT, CHECK, {**SUBMIT, "index": 0}),
+        tool("NextStep", **SORT),
+        tool("NextPlan", **SORT),
+        plan(SORT, CHECK).model_copy(update={"response_metadata": {"status": "incomplete"}}),
+    ],
+    ids=["early-submit", "invalid-tail", "wrong-tool", "wrong-schema", "truncated"],
+)
+def test_invalid_plan_stops_before_any_edit_or_second_request(reply):
+    spare = plan(SORT)
+    model = Script(reply, spare)
+    result, actions, _ = exercise([edited(), page(controls=[])], model=model)
+    assert result["reason"] == "invalid_action"
+    assert actions == [{"action": "open", "url": URL}]
+    assert model.replies == [spare]
+
+
+def test_already_checked_values_are_skipped_before_the_final_submit():
     view = edited()
     view["controls"][3]["checked"] = True
-    planner = agent.Planner(lambda: Script(plan(SUBMIT, SORT), plan(CHECK, SORT, SUBMIT)), GOAL)
+    planner = agent.Planner(lambda: Script(plan(CHECK, SORT, SUBMIT)), GOAL)
     assert asyncio.run(planner.choose(view, [], "fill")) == dict(**SORT, revision=2)
     next_view = deepcopy(view)
     next_view["revision"] += 1
     next_view["controls"][2]["selected"] = SORT["value"]
     assert planner.resume(next_view) == dict(**SUBMIT, revision=3)
     assert planner.pending is None
+
+
+def test_repeated_first_action_leaves_no_pending_plan():
+    spare = plan(SORT)
+    model = Script(plan(FILL, SORT), spare)
+    planner = agent.Planner(lambda: model, GOAL)
+    with pytest.raises(agent.StopBrowsing, match="invalid_action"):
+        asyncio.run(planner.choose(initial(), [], "back", tried=[{"action": "fill"}]))
+    assert planner.pending is None and planner.resume(edited()) is None
+    assert planner.calls == 1 and model.replies == [spare]
+
+
+@pytest.mark.parametrize("change", ["revision", "option", "unchanged"])
+def test_plan_is_bound_to_the_observation_while_awaiting_a_reply(change):
+    view = initial()
+
+    class ObservingModel(Script):
+        async def ainvoke(self, messages):
+            if change == "revision":
+                view["revision"] += 1
+            elif change == "option":
+                # Both proposed actions are still allowed, but the candidates have changed.
+                view["controls"][2]["options"].append("최신순")
+            return await super().ainvoke(messages)
+
+    spare = plan(FILL)
+    model = ObservingModel(plan(FILL, SORT), spare)
+    planner = agent.Planner(lambda: model, GOAL)
+    if change == "unchanged":
+        assert asyncio.run(planner.choose(view, [], "open")) == {**FILL, "revision": 1}
+        assert planner.resume(edited()) == {**SORT, "revision": 2}
+    else:
+        with pytest.raises(agent.StopBrowsing, match="invalid_action"):
+            asyncio.run(planner.choose(view, [], "open"))
+        assert planner.pending is None
+    assert planner.calls == 1 and model.replies == [spare]
+
+
+def test_only_a_new_observation_can_reopen_a_rejected_plan(monkeypatch):
+    monkeypatch.setattr(agent, "MAX_BROWSER_MODEL_CALLS", 2)
+    first = initial()
+    second = dict(first, revision=2)
+    model = Script(plan(FILL, FILL), plan(FILL), plan(SORT))
+    planner = agent.Planner(lambda: model, GOAL)
+
+    async def scenario():
+        for view in (first, deepcopy(first)):
+            with pytest.raises(agent.StopBrowsing, match="invalid_action"):
+                await planner.choose(view, [], "open")
+            assert planner.calls == 1 and len(model.replies) == 2
+        assert await planner.choose(second, [], "open") == {**FILL, "revision": 2}
+        with pytest.raises(agent.StopBrowsing, match="model_limit"):
+            await planner.choose(dict(edited(), revision=3), [], "fill")
+        assert planner.calls == 2 and len(model.replies) == 1
+
+    asyncio.run(scenario())
+    first_binding, _, second_binding, _ = model.calls
+    for binding, view in ((first_binding, first), (second_binding, second)):
+        assert binding == ([plan_tool(view)], {"tool_choice": "NextPlan"})
 
 
 def test_no_plan_for_dynamic_or_unrelated_controls():
@@ -104,13 +187,17 @@ def test_mismatch_discards_every_remaining_step(change):
 
 
 def test_interrupted_plan_requests_a_fresh_decision_instead_of_submitting():
-    first = edited()
+    first = dict(edited(), revision=1)
     changed = deepcopy(first)
+    changed["revision"] += 1
     changed["form_continues"] = False
     changed["controls"][2]["selected"] = SORT["value"]
     model = Script(plan(SORT, CHECK, SUBMIT), tool("NextStep", action="wait"))
     _, actions, _ = exercise([first, changed, {"error": "site_blocked"}], model=model)
     assert [a["action"] for a in actions] == ["open", "select", "wait"]
+    plan_binding, _, step_binding, _ = model.calls
+    assert plan_binding == ([plan_tool(first)], {"tool_choice": "NextPlan"})
+    assert step_binding == ([step_tool(changed)], {"tool_choice": "NextStep"})
     assert not model.replies
 
 

@@ -1,32 +1,33 @@
 """Browser planning and registration. Runtime drives one action at a time."""
 
 import asyncio
+import hashlib
 import json
 import logging
-import random
 from collections.abc import Callable
+from copy import deepcopy
 from pathlib import Path
 
 from botocore.exceptions import ReadTimeoutError
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
-from langchain_core.runnables import RunnableLambda
 from langchain_core.tools import tool
 from openai import APITimeoutError
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel
 
 from app.contracts import Task, TaskResult, TaskStatus
 from app.contracts.interfaces import StepSpec, ToolSpec
-from app.core import gateway
-from app.core.bedrock_limiter import BedrockQueueTimeout, defer_retry, wait_scope
+from app.core.bedrock_limiter import BedrockQueueTimeout
+from app.core.browser_gateway import BrowserGateway, BrowserRead, InvalidBrowserPlan
+from app.core.browser_gateway import build_browser_model as build_browser_model
 from app.core.budget import BudgetExceeded
-from app.core.config import BROWSER_TIMEOUT, MAX_BROWSER_MODEL_CALLS, MAX_BROWSER_STEPS, ModelRole
-from app.core.llm_recovery import Failure, classify, retry_after
+from app.core.config import BROWSER_TIMEOUT, MAX_BROWSER_MODEL_CALLS, MAX_BROWSER_STEPS
+from app.core.llm_recovery import Failure, classify
 from app.runtime.graph import AgentRuntime
 from app.runtime.steps import run_step_tool
 
 from ..task_skills import task_skill
-from .actions import NextStep, requested_search, step_tool
+from .actions import NextStep, available_actions, requested_search, step_tool
 from .driver import BrowserDriver
 from .driver import initial_action as initial_action
 from .driver import named_link as named_link
@@ -95,44 +96,16 @@ INSTRUCTIONS = (
 )
 
 
-class PreviewModel:
-    """Retry only the model request, never the graph or a browser action."""
-
-    def __init__(self, model, report):
-        self.model = model
-        self.report = report
-
-    def bind_tools(self, tools, **options):
-        bound = self.model.bind_tools(tools, **options)
-
-        async def invoke(messages):
-            with wait_scope():
-                for attempt in range(6):
-                    try:
-                        return await bound.ainvoke(messages)
-                    except Exception as exc:
-                        if attempt == 5 or not classify(exc).can_retry_interactive(attempt):
-                            raise
-                        delay = max(min(24, 2 ** (attempt + 1)), retry_after(exc))
-                        logger.info("Model unavailable, retry %d", attempt + 1)
-                        self.report("모델이 혼잡해 잠시 기다리고 있어요", None, None)
-                        await defer_retry(delay, jitter=random.random(), fallback=asyncio.sleep)
-
-        return RunnableLambda(invoke)
-
-
-def build_browser_model():
-    return gateway.build(ModelRole.BROWSER_PLAN)
-
-
 class Planner:
-    """Build the inner Bedrock client only if a page needs judgment."""
+    """Select a public observation and validate a complete proposal before dispatch."""
 
     def __init__(self, model_factory, goal: str):
-        self.factory = model_factory
+        self.gateway = BrowserGateway(model_factory)
         self.goal = goal
         self.skill = task_skill(goal)
-        self.model = None
+        self._choosing = False
+        self._revision = 0
+        self._unversioned: set[bytes] = set()
         self.calls = 0
         self.pending: Pending | None = None
 
@@ -144,13 +117,84 @@ class Planner:
             command = pending.steps[0].command(page, self.goal)
         except ValueError:
             return None
+        self._revision = page["revision"]
         self.pending = Pending.after(pending.steps, page)
         return command
 
-    async def choose(self, page: dict, pages: list[dict], previous: str, *, tried=()) -> dict:
+    async def choose(
+        self, page: dict, pages: list[dict], previous: str, *, tried=(), current=None
+    ) -> dict:
+        if self._choosing:
+            raise StopBrowsing("invalid_action")
         self.pending = None
         if self.calls >= MAX_BROWSER_MODEL_CALLS:
             raise StopBrowsing("model_limit")
+        # The worker increments revision for each observation. A caller retry,
+        # changed prompt or different previous action alone cannot reopen it.
+        revision = page.get("revision")
+        if revision is not None:
+            if type(revision) is not int or revision <= self._revision:
+                raise StopBrowsing("invalid_action")
+            self._revision = revision
+        else:
+            # Older local callers may omit the worker revision. Retain only a
+            # session-local comparison value, never the frame or a replayable plan.
+            view = {k: v for k, v in page.items() if k not in ("jpeg", "timings_ms")}
+            key = hashlib.sha256(json.dumps(view, sort_keys=True).encode()).digest()
+            if self._revision or key in self._unversioned:
+                raise StopBrowsing("invalid_action")
+            self._unversioned.add(key)
+        self._choosing = True
+        try:
+            original = deepcopy(page)
+            attempted = deepcopy(tried)
+            goal = self.goal
+            owner = asyncio.current_task()
+
+            def check_current():
+                if owner.cancelling():
+                    raise asyncio.CancelledError
+                if (current is not None and current() is not page) or (
+                    page != original or self.goal != goal or tried != attempted
+                ):
+                    raise InvalidBrowserPlan
+
+            # Restrict actions on a copy. Do not edit the worker observation.
+            view = deepcopy(original)
+            messages, spec, multiple = self._request(view, pages, previous, attempted)
+            self.calls += 1
+            args = await self.gateway.choose(
+                output=BrowserRead.PLAN if multiple else BrowserRead.STEP,
+                spec=spec,
+                messages=messages,
+                check_current=check_current,
+            )
+            try:
+                return self._command(args, view, multiple, attempted)
+            except (TypeError, ValueError):
+                raise StopBrowsing("invalid_action") from None
+        except InvalidBrowserPlan:
+            raise StopBrowsing("invalid_action") from None
+        except StopBrowsing:
+            raise
+        except BudgetExceeded:
+            raise StopBrowsing("model_budget") from None
+        except BedrockQueueTimeout:
+            raise StopBrowsing("model_queue_timeout") from None
+        except (ReadTimeoutError, APITimeoutError, TimeoutError):
+            raise StopBrowsing("model_timeout") from None
+        except Exception as exc:
+            logger.warning("Browser planning stopped (%s)", type(exc).__name__)
+            failure = classify(exc)
+            if failure is Failure.ACCESS:
+                raise StopBrowsing("model_denied") from None
+            if failure.retryable:
+                raise StopBrowsing("model_busy") from None
+            raise StopBrowsing("model_error") from None
+        finally:
+            self._choosing = False
+
+    def _request(self, page: dict, pages: list[dict], previous: str, tried):
         controls = page.get("controls", [])
         if controls and not requested_search(page["url"], self.goal):
             for control in controls:
@@ -185,93 +229,33 @@ class Planner:
             data["task_skill"] = self.skill
         if guide := site_guide(page["url"], self.goal):
             data["site_guide"] = guide
-        try:
-            if self.model is None:
-                self.model = await asyncio.to_thread(self.factory)
-            multiple = can_plan(page)
-            spec = plan_tool(page) if multiple else step_tool(page)
-            bound = self.model.bind_tools([spec], tool_choice=spec["name"])
-            messages = [
-                SystemMessage((MULTIPLE if multiple else SINGLE) + " " + INSTRUCTIONS),
-                HumanMessage(
-                    self.goal
-                    + "\n\n조회 자료\n"
-                    + json.dumps(data, ensure_ascii=False, separators=(",", ":"))
-                    + f"\n{spec['name']}을 한 번 호출하세요. "
-                    "링크나 양식 조작은 대상의 index를 반드시 포함하세요."
-                ),
-            ]
-            reply = await self._ask(bound, messages)
-            try:
-                command = self._command(reply, spec, page, multiple)
-                # A repeated search is marked without its words, so a new one can insist.
-                if navigation(command) in tried:
-                    raise ValueError("already tried on this page without a new result")
-                return command
-            except ValueError as exc:
-                if self.calls >= MAX_BROWSER_MODEL_CALLS:
-                    raise StopBrowsing("invalid_action") from None
-                # Nothing was sent to the worker. Say what was wrong and ask once more.
-                chosen = json.dumps(
-                    [c["args"] for c in reply.tool_calls], ensure_ascii=False, default=str
-                )
-                messages.append(
-                    HumanMessage(
-                        f"방금 선택 {chosen[:600]}은 실행하지 않았습니다. 사유: {_rejection(exc)}. "
-                        f"허용된 action과 인자만으로 {spec['name']}을 다시 한 번 호출하세요."
-                    )
-                )
-            reply = await self._ask(bound, messages)
-            try:
-                return self._command(reply, spec, page, multiple)
-            except ValueError:
-                raise StopBrowsing("invalid_action") from None
-        except StopBrowsing:
-            raise
-        except BudgetExceeded:
-            raise StopBrowsing("model_budget") from None
-        except BedrockQueueTimeout:
-            raise StopBrowsing("model_queue_timeout") from None
-        except (ReadTimeoutError, APITimeoutError, TimeoutError):
-            raise StopBrowsing("model_timeout") from None
-        except Exception as exc:
-            logger.warning("Browser planning stopped (%s)", type(exc).__name__)
-            if classify(exc) is Failure.ACCESS:
-                raise StopBrowsing("model_denied") from None
-            raise StopBrowsing("model_error") from None
+        multiple = can_plan(page)
+        spec = plan_tool(page) if multiple else step_tool(page)
+        messages = [
+            SystemMessage((MULTIPLE if multiple else SINGLE) + " " + INSTRUCTIONS),
+            HumanMessage(
+                self.goal
+                + "\n\n조회 자료\n"
+                + json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+                + f"\n{spec['name']}을 한 번 호출하세요. "
+                "링크나 양식 조작은 대상의 index를 반드시 포함하세요."
+            ),
+        ]
+        return messages, spec, multiple
 
-    async def _ask(self, bound, messages):
-        # Only a rejected planning call can be retried here. Never resend an action.
-        with gateway.step(ModelRole.BROWSER_PLAN), wait_scope():
-            for attempt in range(2):
-                self.calls += 1
-                try:
-                    return await bound.ainvoke(messages)
-                except Exception as exc:
-                    if not classify(exc).retryable:
-                        raise
-                    if attempt or self.calls >= MAX_BROWSER_MODEL_CALLS:
-                        if isinstance(exc, (ReadTimeoutError, APITimeoutError)):
-                            raise
-                        raise StopBrowsing("model_busy") from None
-                    delay = max(0.5, retry_after(exc))
-                    await defer_retry(delay, jitter=random.random() * 0.5, fallback=asyncio.sleep)
-
-    def _command(self, reply, spec: dict, page: dict, multiple: bool) -> dict:
-        """Validate the whole reply. Raise ValueError before anything reaches the worker."""
-        if (
-            reply.invalid_tool_calls
-            or len(reply.tool_calls) != 1
-            or reply.tool_calls[0]["name"] != spec["name"]
-            or reply.response_metadata.get("status") in {"incomplete", "failed", "cancelled"}
-            or reply.response_metadata.get("stopReason") not in (None, "tool_use")
-        ):
-            raise ValueError("expected exactly one complete tool call")
-        args = reply.tool_calls[0]["args"]
+    def _command(self, args: dict, page: dict, multiple: bool, tried) -> dict:
+        """Validate all candidates before keeping even a single pending action."""
         if multiple:
             steps = NextPlan.model_validate(args).prepare(page, self.goal)
         else:
             steps = [NextStep.model_validate(args)]
+        allowed = available_actions(page)
+        for choice in steps:
+            if choice.action not in allowed:
+                raise ValueError("unavailable action")
+            proposed = choice.command(page, self.goal)
+            if navigation(proposed) in tried:
+                raise ValueError("already tried")
         step = steps[0]
         command = step.command(page, self.goal)
         # Finishing without a quote is allowed, but it is not a found answer.
@@ -280,13 +264,6 @@ class Planner:
         if multiple:
             self.pending = Pending.after(steps, page)
         return command
-
-
-def _rejection(exc: ValueError) -> str:
-    """Our own wording only. A Pydantic message would repeat the rejected input."""
-    if isinstance(exc, ValidationError):
-        return "invalid " + ", ".join(str(e["loc"][-1]) for e in exc.errors()[:3] if e["loc"])
-    return str(exc)
 
 
 class _BrowserInput(BaseModel):
@@ -353,10 +330,9 @@ async def run(
     *,
     browser_factory=build_browser_model,
 ) -> TaskResult:
-    preview = PreviewModel(model, report)
-
+    # The outer graph already owns the A01 call and its reservation.
     agent = AgentRuntime(
-        preview,
+        model,
         tools=[_browser_spec(browser_factory, task, report, directory, preview=True)],
         max_tool_calls=1,
         max_model_calls=2,

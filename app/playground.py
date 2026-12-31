@@ -78,7 +78,7 @@ from app.runtime.checkpoint import RuntimeStore
 from app.runtime.clarification import QUESTION_RULES, ask_user
 from app.runtime.demo import get_schedule
 from app.runtime.graph import ACTION_PROMPTS, READ_PROMPTS
-from app.runtime.router import check_router, lifespan, mobile_router, router
+from app.runtime.router import check_router, lifespan, mobile_router, router, start_read
 
 WEB = Path(__file__).with_name("web")
 SCOPES = UUID("7d0f5c1e-5a0b-4f0e-9b57-3c1d6d1f2a84")
@@ -210,7 +210,13 @@ def install_playground(
 
     @app.exception_handler(RequestValidationError)
     async def private_input(request: Request, exc: RequestValidationError):
-        if request.url.path in ("/api/answer-reports", "/api/account"):
+        if request.url.path in (
+            "/api/answer-reports",
+            "/api/account",
+            "/runs/read",
+            "/runs/status",
+            "/api/runs/status",
+        ):
             return JSONResponse({"detail": "요청 형식을 확인하세요."}, status_code=422)
         if request.url.path.startswith("/api/auth/"):
             return JSONResponse({"detail": "로그인 입력을 확인하세요."}, status_code=422)
@@ -535,6 +541,7 @@ def install_playground(
 
     routes = APIRouter(lifespan=playground_lifespan)
     routes.get("/config", response_model=WebConfig, tags=["설정"], summary="서버 설정 조회")(config)
+    routes.post("/runs/read", status_code=202, include_in_schema=False)(start_read)
     routes.include_router(endpoints)
     if not shared:
         install_openai_key(routes)

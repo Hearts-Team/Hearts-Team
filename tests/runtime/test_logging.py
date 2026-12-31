@@ -70,7 +70,7 @@ def test_concurrent_cancel_and_approval_restore(reopen, monkeypatch, caplog):
             await resumed.worker
             assert len(bank.sent) == 1 and resumed.result.status == "completed"
             assert resumed.summary.bedrock.total_requests == 2
-            assert "key_id" not in str(resumed.events) + str(resumed.view())
+            assert "key_id" not in "".join(resumed.events) + str(resumed.view())
         return str(a.id), str(b.id)
 
     cancelled, completed = asyncio.run(scenario())

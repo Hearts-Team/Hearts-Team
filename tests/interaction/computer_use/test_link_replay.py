@@ -103,12 +103,10 @@ def offline(monkeypatch):
     monkeypatch.setattr(socket.socket, "connect_ex", refuse)
 
 
-def choose(case: LinkCase, proposal: dict) -> tuple[dict, Script]:
-    # A rejected proposal is asked for once more. Repeat it to see the final refusal.
-    script = Script(*[tool("NextStep", **proposal)] * 2)
+def choose(case: LinkCase, script: Script) -> dict:
     planner = agent.Planner(lambda: script, GOAL)
     page = case.page()
-    return asyncio.run(planner.choose(page, [page], "open")), script
+    return asyncio.run(planner.choose(page, [page], "open"))
 
 
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case.name)
@@ -124,7 +122,8 @@ def test_rules_leave_the_link_choice_to_the_planner(case):
     ids=[f"{case.name}-{p['action']}-{p.get('index')}" for case, p, _ in REPLAYS],
 )
 def test_fixed_proposal_is_scored_by_destination(offline, case, proposal, expected):
-    command, script = choose(case, proposal)
+    script = Script(tool("NextStep", **proposal))
+    command = choose(case, script)
     # Validation accepts any listed link. Only the score knows which one meets the goal.
     assert command["action"] == proposal["action"]
     assert command.get("index") == proposal.get("index")
@@ -153,5 +152,34 @@ def test_fixed_proposal_is_scored_by_destination(offline, case, proposal, expect
     ids=["past-end", "no-index", "label-as-index", "url-as-value", "url-field"],
 )
 def test_link_that_is_not_on_the_page_is_rejected(offline, proposal):
+    spare = tool("NextStep", action="done")
+    script = Script(tool("NextStep", **proposal), spare)
     with pytest.raises(agent.StopBrowsing, match="invalid_action"):
-        choose(MISSING, proposal)
+        choose(MISSING, script)
+    assert script.replies == [spare]
+
+
+def test_openai_step_must_be_offered_on_the_current_page(offline):
+    def scroll():
+        reply = tool("NextStep", action="scroll")
+        reply.response_metadata = {"status": "completed"}
+        return reply
+
+    view = dict(ORIGINAL.page(), at_end=False)
+    spare = tool("NextStep", action="done")
+    model = Script(scroll(), scroll(), spare)
+    planner = agent.Planner(lambda: model, GOAL)
+
+    async def scenario():
+        assert await planner.choose(view, [view], "open") == {"action": "scroll"}
+        last = dict(view, revision=2, at_end=True)
+        with pytest.raises(agent.StopBrowsing, match="invalid_action"):
+            await planner.choose(last, [view, last], "scroll")
+
+    asyncio.run(scenario())
+    assert planner.calls == 2 and model.replies == [spare]
+    for (spec,), options in model.calls[::2]:
+        assert spec["name"] == options["tool_choice"] == "NextStep"
+    first, last = (tools[0]["parameters"] for tools, _ in model.calls[::2])
+    assert "scroll" in first["properties"]["action"]["enum"]
+    assert "scroll" not in last["properties"]["action"]["enum"]

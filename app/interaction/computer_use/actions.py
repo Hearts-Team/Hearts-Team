@@ -282,8 +282,8 @@ def _form_filter(form, controls, text, command):
     return None
 
 
-def step_tool(page: dict) -> dict:
-    """Offer Nova only current operations. NextStep still validates every response."""
+def available_actions(page: dict) -> list[str]:
+    """The model and the preflight check must use the same set of operations."""
     actions = ["wait"]
     if page.get("state") != "editing":
         actions.extend(["done", "find"])
@@ -296,6 +296,12 @@ def step_tool(page: dict) -> dict:
     for control in page.get("controls", []):
         if (action := control.get("action")) and action not in actions:
             actions.append(action)
+    return actions
+
+
+def step_tool(page: dict) -> dict:
+    """Offer only current operations. NextStep still validates every response."""
+    actions = available_actions(page)
     judged = {}
     if "done" in actions:
         judged["answer"] = {
