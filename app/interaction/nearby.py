@@ -8,7 +8,7 @@ from math import cos, hypot, radians
 from langchain_core.tools import tool
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.contracts import ToolOutcome
+from app.contracts import MapPlace, ToolOutcome
 from app.integration.connectors import kakao_local
 
 from .web_search import PRIVATE, SECRET
@@ -54,6 +54,12 @@ def _meters(a: Point, b: Point) -> int:
 
 def _link(url: str) -> str:
     return url.replace("http://", "https://", 1)
+
+
+class Found(BaseModel):
+    """지도에 그릴 후보. 답변이 정해지면 그 안에 나온 장소만 남긴다."""
+
+    places: list[MapPlace]
 
 
 def nearby_tool(locate: Callable[[], Awaitable[Point | None]] | None = None):
