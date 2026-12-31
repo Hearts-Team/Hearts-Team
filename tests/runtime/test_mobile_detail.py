@@ -10,6 +10,7 @@ from tools.phone_lab.mobile_detail import APP, GOAL, ROW, TITLE, DetailTrial
 
 from .api_helpers import issue, shared_client
 from .openai_helpers import call, response
+from .test_mobile_trace import answer as choice_answer
 
 
 def item(key, label, role="text", context=""):
@@ -30,17 +31,7 @@ def row(size):
 
 
 def answer(op, number=""):
-    return response(
-        call(
-            "Choice",
-            goal_status="met" if op == "done" else "pending",
-            op=op,
-            target=number,
-            direction="",
-            text="",
-            message="시험 안내" if op in ("done", "handoff") else "",
-        )
-    )
+    return choice_answer(op, number, "시험 안내" if op in ("done", "handoff") else "")
 
 
 @pytest.fixture
@@ -60,22 +51,27 @@ def lab(proxy, engine, api, monkeypatch):
         yield client, key, sent, replies
 
 
-def start(lab, *, goal=GOAL):
-    client, key, sent, replies = lab
+def request_route(lab, *, app="테스트 가게", goal=GOAL, quantity=None):
+    client, key, _, replies = lab
     replies.append(
         response(
             call(
                 "RouteChoice",
                 device_basis="current",
                 kind="device",
-                app="테스트 가게",
+                app=app,
                 goal=goal,
-                cart_quantity=None,
+                cart_quantity=quantity,
                 message="",
             )
         )
     )
-    route = client.post("/api/runs/mobile-route", headers=key, json={"message": GOAL})
+    return client.post("/api/runs/mobile-route", headers=key, json={"message": GOAL})
+
+
+def start(lab, *, goal=GOAL):
+    client, key, sent, _ = lab
+    route = request_route(lab, goal=goal)
     assert route.raise_for_status().json()["kind"] == "device"
     assert json.loads(sent[-1]["input"][-1]["content"]) == {"message": GOAL}
     headers = key | {"X-Mobile-Token": str(uuid4())}
@@ -266,21 +262,8 @@ def test_same_goal_is_delivered_unchanged(lab, goal, capsys):
     ],
 )
 def test_pre_run_rejection_distinguishes_each_gate(lab, app, goal, quantity, expected, capsys):
-    client, key, sent, replies = lab
-    replies.append(
-        response(
-            call(
-                "RouteChoice",
-                device_basis="current",
-                kind="device",
-                app=app,
-                goal=goal,
-                cart_quantity=quantity,
-                message="",
-            )
-        )
-    )
-    reply = client.post("/api/runs/mobile-route", headers=key, json={"message": GOAL})
+    _, _, sent, _ = lab
+    reply = request_route(lab, app=app, goal=goal, quantity=quantity)
     assert reply.status_code == 200 and len(sent) == 1
     assert reply.json()["kind"] == "clarify" and not reply.json()["app"]
     choice, route, blocked, http = events(capsys)[-4:]
@@ -293,21 +276,8 @@ def test_pre_run_rejection_distinguishes_each_gate(lab, app, goal, quantity, exp
 
 
 def test_failed_classification_cannot_start_a_paid_chat(lab, capsys):
-    client, key, sent, replies = lab
-    replies.append(
-        response(
-            call(
-                "RouteChoice",
-                device_basis="current",
-                kind="device",
-                app="",
-                goal=GOAL,
-                cart_quantity=None,
-                message="",
-            )
-        )
-    )
-    reply = client.post("/api/runs/mobile-route", headers=key, json={"message": GOAL})
+    client, key, sent, _ = lab
+    reply = request_route(lab, app="")
     assert reply.status_code == 503 and len(sent) == 1
     # Android는 분류 503 뒤에 동일한 요청으로 일반 채팅을 시도한다.
     fallback = client.post(
