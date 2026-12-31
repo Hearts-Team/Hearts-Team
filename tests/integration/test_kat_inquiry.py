@@ -52,6 +52,19 @@ def make_client(api):
     return KatClient(settings, httpx.MockTransport(api))
 
 
+@pytest.mark.parametrize("options", [{}, {"inquiry_only": True}, {"confirm": True}])
+def test_outbound_agents_introduce_themselves_as_iris_in_korean(options):
+    api = KatAPI()
+    asyncio.run(make_client(api).setup(**options))
+    (agent,) = api.agents
+    assert agent["language"] == "KO"
+    assert "아이리스 에이전트입니다" in agent["greeting"]
+    assert "AI" in agent["greeting"]
+    assert "아이리스 에이전트" in agent["prompt"]
+    assert "Hearts" not in agent["greeting"] + agent["prompt"]
+    assert not api.dials
+
+
 def test_inquiry_uses_separate_agent_and_only_structured_report():
     api = KatAPI()
     client = make_client(api)
