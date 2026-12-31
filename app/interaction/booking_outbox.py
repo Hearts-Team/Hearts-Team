@@ -139,6 +139,10 @@ class BookingOutbox:
     async def _flush(self):
         for item in await asyncio.to_thread(self.store.unsent_pushes):
             registered = await asyncio.to_thread(self.store.devices, item.scope)
+            # iOS 앱은 아직 메일 알림을 모른다. 보내면 눌러도 볼 내용이 없는 안내만 뜬다.
+            only = "android" if item.push.kind == "mail" else None
+            if only:
+                registered = [device for device in registered if device.platform == only]
             if not any(device.push_token for device in registered):
                 continue
             for device in registered:
@@ -150,15 +154,12 @@ class BookingOutbox:
                 except Exception as exc:
                     # 한 기기의 예상하지 못한 오류로 뒤의 전송까지 멈추지 않는다.
                     log.error("푸시 처리 실패 (%s)", type(exc).__name__)
-            await asyncio.to_thread(self.store.mark_delivered, item)
+            await asyncio.to_thread(self.store.mark_delivered, item, only)
 
     async def _deliver(self, item, device) -> bool:
         """알림을 보낼 때가 지났거나 원본을 읽을 수 없으면 False를 돌려준다."""
         sender = self.senders.get(device.platform)
         if not device.push_token or not sender:
-            return True
-        # iOS 앱은 아직 메일 알림을 모른다. 보내면 눌러도 볼 내용이 없는 안내만 뜬다.
-        if item.push.kind == "mail" and device.platform != "android":
             return True
         if monotonic() < self._paused.get(device.platform, 0):
             return True
