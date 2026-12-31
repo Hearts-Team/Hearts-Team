@@ -645,6 +645,8 @@ function questionNotice(view) {
   let destination;
   if (view.agent_loop === "7c") {
     destination = "선택한 범위에서만 가상 일정을 조회해요. 이전 대화에는 연결되지 않아요.";
+  } else if (view.agent_loop === "7c-tools") {
+    destination = "선택한 항목만 실제로 조회해요. 이전 대화에는 연결되지 않아요.";
   } else if (view.mode === "mock") {
     destination = "모의 실행에서는 외부 AI 서비스로 답변을 보내지 않아요.";
   } else if (view.task_preview?.source === "proactive") {

@@ -29,8 +29,8 @@ def _document(message: str) -> PublicDocument | None:
     ):
         raise ValueError
     parts = urlsplit(start)
-    # 브라우저가 루트에 붙이는 / 외에는 다른 경로나 리디렉션을 근거로 삼지 않는다.
-    destination = start if parts.path else start + "/"
+    # Chromium이 정규화하는 호스트·HTTPS 기본 포트·루트만 맞춘다. 경로는 그대로 대조한다.
+    destination = parts._replace(netloc=parts.hostname, path=parts.path or "/").geturl()
     # 이 등록은 요청에 고정된다. 화면별 순번과 관찰 철회는 문서 검증기가 대조한다.
     return PublicDocument(start, destination, revision=lambda: 0)
 
@@ -69,18 +69,20 @@ class PlaygroundRead:
             self._version += 1
 
     async def run(self, model, trace, routes, progress):
+        # 추가 질문은 같은 계획을 재개한다. 답변을 기다리는 동안에도 근거 변경을 놓치지 않는다.
         self._progress = progress
         self._listeners.append(self._changed)
-        try:
-            return await run_read_request(
-                self.task,
-                model,
-                trace=trace,
-                routes=routes,
-                tools=self.catalog.tools,
-                options=self.catalog.options,
-                coverage=self.catalog.coverage,
-            )
-        finally:
+        return await run_read_request(
+            self.task,
+            model,
+            trace=trace,
+            routes=routes,
+            tools=self.catalog.tools,
+            options=self.catalog.options,
+            coverage=self.catalog.coverage,
+        )
+
+    def close(self) -> None:
+        if self._progress is not None:
             self._progress = None
             self._listeners.remove(self._changed)

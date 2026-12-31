@@ -5,7 +5,7 @@ import json
 from datetime import datetime
 from threading import Event
 from unittest.mock import AsyncMock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -21,7 +21,7 @@ from app.playground import scope_for
 from app.runtime.checkpoint import RUNS
 from tests.interaction.computer_use.test_read_tools import DOCUMENT, Pages
 
-from .api_helpers import issue, login, shared_client, stream_result, wait_for_run
+from .api_helpers import issue, local_client, login, shared_client, stream_result, wait_for_run
 from .openai_helpers import call, response
 from .test_bedrock import aws_client as aws_client
 from .test_bedrock import response as bedrock_response
@@ -125,7 +125,17 @@ def test_cancel_during_planning_stops_before_opening_and_notifies_7b(client, mon
     assert len(sent) == 1 and not pages.commands
 
 
-def test_cancel_browser_clears_the_owners_preview_and_discards_the_turn(client, api, monkeypatch):
+def clarify(client, replies, body):
+    part = {"text": body["message"], "choices": [], "remainder": "unclear"}
+    replies.append(response(call("ReadPlan", parts=[part])))
+    path = begin(client, body)
+    question = wait_for_run(client, path, "waiting_clarification")["clarification"]
+    option = question["preview"]["options"][0]
+    assert option["label"] != "조회하지 않기"
+    return path, {"question_id": question["question_id"], "option_id": option["id"]}
+
+
+def test_cancel_after_clarification_clears_browser_preview(client, api, monkeypatch):
     started, stopped = Event(), Event()
     pages = Pages(monkeypatch, [{"links": []}], [])
 
@@ -138,10 +148,10 @@ def test_cancel_browser_clears_the_owners_preview_and_discards_the_turn(client, 
 
     pages.choose.side_effect = pause
     body = tools(f"{DOCUMENT} 설치 명령")
-    api[1].append(response(call("ReadPlan", **plan(body, "설치 명령"))))
     listeners = client.app_state["storage"].evidence_listeners
     before = list(listeners)
-    path = begin(client, body)
+    path, answer = clarify(client, api[1], body)
+    assert client.post(path + "/answer", json=answer).status_code == 200
     assert started.wait(5)
     preview = client.get(path + "?after=0").json()
     assert preview["jpeg"] == "private-frame" and preview["frame"] == 1
@@ -150,6 +160,50 @@ def test_cancel_browser_clears_the_owners_preview_and_discards_the_turn(client, 
     assert stopped.wait(5) and pages.commands == ["open"]
     assert client.get(path + "?after=0").json()["jpeg"] is None and listeners == before
     assert "private-frame" not in client.get(path + "/events").text
+
+
+@pytest.mark.runtime_db
+def test_calendar_changed_while_waiting_cannot_be_queried_with_stale_choice(reopen, api):
+    with local_client() as client:
+        storage = client.app_state["storage"]
+        before = list(storage.evidence_listeners)
+        path, answer = clarify(client, api[1], tools("내일 내 일정 알려줘"))
+        client.portal.call(storage.evidence_changed, scope_for("local", "local"))
+        assert client.post(path + "/answer", json=answer).status_code == 200
+        view = wait_for_run(client, path, "failed")
+        assert view["summary"]["tool_calls"] == 0 and len(api[0]) == 1
+        assert storage.evidence_listeners == before
+
+
+def test_expiring_a_question_releases_the_registration_without_running_tools(client, api):
+    storage = client.app_state["storage"]
+    before = list(storage.evidence_listeners)
+    path, _ = clarify(client, api[1], tools())
+    run = client.app_state["runs"][UUID(path.split("/")[-1])]
+    client.portal.call(run._expire_question)
+    view = wait_for_run(client, path, "cancelled")
+    assert view["summary"]["tool_calls"] == 0 and storage.evidence_listeners == before
+
+
+def test_normalized_public_root_has_no_frame_after_result_publication(client, api, monkeypatch):
+    pages = Pages(monkeypatch, [{"url": "https://example.com/"}], [])
+    publishing, resume = Event(), asyncio.Event()
+
+    async def delay(*args):
+        publishing.set()
+        await asyncio.wait_for(resume.wait(), timeout=10)
+
+    monkeypatch.setattr(client.app_state["storage"].activities, "record", delay)
+    body = tools("https://EXAMPLE.com:443 문서 제목 알려줘")
+    api[1].append(response(call("ReadPlan", **plan(body, "문서 제목"))))
+    path = begin(client, body)
+    try:
+        assert publishing.wait(5)
+        view = client.get(path + "?after=0").raise_for_status().json()
+        assert view["status"] == "completed" and view["frame"] == 1 and view["jpeg"] is None
+        assert pages.commands == ["open"] and "https://example.com/" in view["message"]
+    finally:
+        client.portal.call(resume.set)
 
 
 def test_redirected_page_cannot_prove_the_requested_title(client, api, monkeypatch):
@@ -251,6 +305,13 @@ def test_personal_calendar_uses_web_scope_without_exposing_titles_to_models(
         replies.append(response(call("ReadPlan", **plan(agenda, "2034-04-16 내 일정"))))
         second = wait_for_run(client, begin(client, agenda, SESSION), "completed")
         assert "타인 회의" in second["message"] and "비공개 회의" not in str(second)
-        assert len(sent) == 2
+        partial = tools(f"{DOCUMENT} 문서 제목과 내일 내 일정 알려줘")
+        replies.append(response(call("ReadPlan", **plan(partial, "내일 내 일정"))))
+        result_view = wait_for_run(client, begin(client, partial, SESSION), "partial_failed")
+        assert (
+            "타인 회의" in result_view["message"] and "Installation" not in result_view["message"]
+        )
+        assert result_view["summary"]["tool_calls"] == 1 and pages.commands == ["open"]
+        assert len(sent) == 3
         outside = str((sent, timeline["events"], run_logs()))
         assert all(title not in outside for title in ("비공개 회의", "타인 회의", "앱 전용 회의"))

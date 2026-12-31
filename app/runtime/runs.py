@@ -1427,6 +1427,10 @@ class Run:
         self.answer = None
         self._submitting = None
         self._saving_wait = False
+        if self.tool_read:
+            self.tool_read.close()
+            # 활동 기록이 늦어져도 종료 결과와 함께 마지막 화면을 보내지 않는다.
+            self.jpeg = None
         if self._pending_read is not None:
             self._pending_read.cancel()
             self._pending_read = None
