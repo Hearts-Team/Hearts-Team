@@ -81,6 +81,23 @@ class Peer:
             self.writing.clear()
 
 
+async def test_receive_limit_changes_only_between_frames():
+    peer = Peer()
+    transport = await peer.connect(max_receive_bytes=16)
+    peer.push(json.dumps(CANCEL))
+    with pytest.raises(InvalidMessage, match="invalid_size"):
+        await transport.receive()
+    transport.set_receive_limit(1024)
+    peer.reading.clear()
+    pending = asyncio.create_task(transport.receive())
+    await peer.reading.wait()
+    with pytest.raises(ValueError):
+        transport.set_receive_limit(16)
+    peer.push(json.dumps(CANCEL))
+    assert (await pending).command_id == COMMAND
+    await transport.close()
+
+
 async def test_receive_command_does_not_ack_or_consume_the_next_frame():
     peer = Peer()
     transport: MessageTransport = await peer.connect()

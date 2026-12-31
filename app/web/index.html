@@ -89,10 +89,11 @@
             </div>
           </div>
           <div class="loop-bar">
-            <span id="transportLabel">수신 방식</span>
+            <span id="transportLabel">전송 방식</span>
             <div class="loop-options" role="radiogroup" aria-labelledby="transportLabel">
               <label><input type="radio" name="transport" value="sse" id="sseTransport" autocomplete="off" checked><span>SSE</span></label>
               <label><input type="radio" name="transport" value="7b" id="wsTransport" autocomplete="off"><span>7b · WebSocket</span></label>
+              <label title="답변·승인·거절·취소도 WebSocket으로 전송"><input type="radio" name="transport" value="7b-commands" id="commandTransport" autocomplete="off"><span>7b · 양방향</span></label>
             </div>
           </div>
           <div class="loop-bar">
