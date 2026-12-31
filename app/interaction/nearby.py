@@ -67,7 +67,10 @@ class Found(BaseModel):
         """같은 기준으로 여러 업종을 찾으면 한 지도에 모으고, 기준이 바뀌면 나중 것만 쓴다."""
         if self.center != later.center:
             return later
-        return Found(center=self.center, places=self.places + later.places)
+        known = {place.url for place in self.places}
+        return Found(
+            center=self.center, places=self.places + [p for p in later.places if p.url not in known]
+        )
 
     def shown(self, answer: str) -> NearbyMap | None:
         named = [place for place in self.places if place.name in answer]
