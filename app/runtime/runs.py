@@ -1835,7 +1835,9 @@ class Run:
             rules.append(nearby.RULES + (nearby.HERE_RULES if self.location else nearby.ASK_RULES))
             tools.append(
                 ToolSpec(
-                    tool=nearby.nearby_tool(self._locate if self.location else None),
+                    tool=nearby.nearby_tool(
+                        self._locate if self.location else None, self._nearby_found
+                    ),
                     needs_approval=False,
                     display_name="주변 장소 찾기",
                 )
