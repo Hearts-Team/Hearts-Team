@@ -204,16 +204,13 @@ def test_last_refusal_is_counted_once_per_choice(phone):
     assert "읽기전용" not in str(device.records)
 
 
-def test_mobile_expiration_and_cancel_keep_the_first_cause(phone):
+def test_mobile_expiration_keeps_the_first_cause(phone):
     expired = phone(quantity=None)
     expired.run.deadline = 0
     asyncio.run_coroutine_threadsafe(expired.run.serve(), expired.loop).result(5)
     expired.run.end(mobile.TaskStatus.CANCELLED, "중지")
     assert expired.causes == [("system", "time_limit")]
     assert expired.run.trace.termination == expired.causes[0]
-    cancelled = phone(quantity=None)
-    cancelled.run.end(mobile.TaskStatus.CANCELLED, "중지")
-    assert cancelled.causes == [("user", "cancelled")]
 
 
 def test_a_malformed_number_is_asked_again(phone):

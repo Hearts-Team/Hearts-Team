@@ -9,8 +9,9 @@ from uuid import uuid4
 import pytest
 from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage
 
+from app.contracts.mobile_use import MobileOffer
 from app.interaction import account, mobile_use
-from app.runtime import mobile, run_records
+from app.runtime import mobile, run_records, runs
 from app.runtime.run_records import masked, snapshot
 from tools.run_records import listing, timeline
 
@@ -290,6 +291,41 @@ def saved(client, run_id):
             return found.json()
         client.portal.call(asyncio.sleep, 0.05)
     raise AssertionError(found.text)
+
+
+@pytest.mark.runtime_db
+@pytest.mark.parametrize("shutdown", [False, True])
+def test_cancel_while_mobile_run_is_waiting_for_its_first_slot(reopen, shutdown):
+    async def scenario():
+        async with reopen() as storage:
+            owner = new_scope()
+            await storage.records.decide(owner, True)
+            offer = MobileOffer(
+                version=1,
+                platform="android",
+                session_id=uuid4(),
+                capabilities=["elements", "tap"],
+                allowed_apps=["org.example.shop"],
+            )
+            session = mobile.MobileSession(offer, b"", "합성 요청")
+            run = runs.Run("합성 요청", "openai", owner, storage=storage, mobile=session)
+            # 아직 worker에 실행권을 넘기지 않았다.
+            assert run.trace is None
+            if shutdown:
+                await run.suspend()
+            else:
+                await run.cancel()
+            await run.worker
+            assert run.result.status.value == "cancelled"
+            events = await rows(storage, run.id)
+            assert [e["kind"] for e in events] == ["request", "end"]
+            end = events[-1]["data"]
+            assert (end["by"], end["reason"]) == (
+                ("server", "shutdown") if shutdown else ("user", "cancelled")
+            )
+            assert end["model_calls"] == 0
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.runtime_db

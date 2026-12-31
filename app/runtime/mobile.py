@@ -168,9 +168,7 @@ class MobileSession:
         if self.native:
             self.native = mobile_native.Notes(self.offer.platform)
         self.closed.set()
-        if status == TaskStatus.CANCELLED:
-            self.trace.termination = ("user", "cancelled")
-        elif status == TaskStatus.COMPLETED:
+        if status == TaskStatus.COMPLETED:
             self.trace.termination = ("model", "done")
         self.publish(status, message)
 

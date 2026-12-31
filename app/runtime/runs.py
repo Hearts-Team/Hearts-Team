@@ -1627,6 +1627,12 @@ class Run:
         trace = self.trace
         code = trace.model_failure_code if trace else None
         cause = trace.termination if trace else None
+        if result.status == TaskStatus.CANCELLED:
+            # 슬롯을 받기 전에는 trace가 없다. 서버 종료도 같은 cancel 경로를 쓴다.
+            if self.suspending:
+                cause = ("server", "shutdown")
+            elif self.mobile:
+                cause = ("user", "cancelled")
         if cause is None:
             if code:
                 cause = ("system", code.lower())
