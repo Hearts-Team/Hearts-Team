@@ -111,7 +111,7 @@ def nearby_tool(locate: Callable[[], Awaitable[Point | None]] | None = None):
                 "address": place.road_address_name or place.address_name,
                 "distance_m": distance,
                 "phone": place.phone,
-                "url": place.place_url.replace("http://", "https://", 1),
+                "url": _link(place.place_url),
             }
             for distance, place in ranked[:PLACE_LIMIT]
         ]
