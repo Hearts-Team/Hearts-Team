@@ -892,6 +892,16 @@ LangChain이 반환하는 `input_tokens`에는 캐시 토큰이 포함됩니다.
 
 SDK 응답 시간으로 제공자 내부의 추론 시간만 분리할 수는 없습니다. 병렬 호출은 각각 합산하고 도구 실행과 승인 대기는 제외하므로 네 항목의 합은 사용자가 답변을 받기까지 걸린 시간과 다를 수 있습니다.
 
+### Android QA 실시간 음성 대화
+
+[로컬 시험 서버](../tools/phone_lab/README.md#실시간-음성-대화)의 `--live-voice`에서만 `POST /api/live-voice`를 엽니다. `X-API-Key`로 인증합니다. 기존 `POST /api/runs`의 `voice` 옵션과 달리 Agent 실행을 만들지 않습니다. iPhone과 웹, 공용 API는 이 경로를 사용하지 않습니다.
+
+- 요청은 `request_id`(새 UUID), `consent`(불리언 `true`), `sdp`(영상이 없는 WebRTC 음성 제안)만 담은 JSON입니다. `Content-Length`가 필요하며 최대 64 KiB입니다. 같은 요청을 재전송하지 마세요.
+- `200`은 스트림을 열었다는 뜻입니다. 응답은 `application/x-ndjson`입니다. `answer`의 `sdp`를 적용하고 `ready`를 기다립니다. 연결 실패 시 `answer` 전에 `end`가 올 수 있습니다. 앱은 WebRTC의 원격 음성을 재생하지 않습니다.
+- `user.text`는 사용자 자막 조각입니다. `speech`는 서버 검사를 통과한 `text`, `pcm`(24 kHz 단일 채널 PCM16LE, Base64), `hold_ms`(확인 대기 시간)를 담습니다. `blocked`는 폐기한 구간입니다. `ping`은 연결 유지용입니다.
+- `end.reason`은 `stop`(그만), `budget`(시간 소진), `closed`(연결 종료), `error`(오류) 중 하나입니다. 기기에서 대화를 끝내거나 양쪽이 30초 동안 조용하면 앱이 스트림과 마이크를 닫습니다. 스트림이 끊기면 재접속하지 않습니다.
+- `401`은 앱 인증 실패, `403`은 동의나 접근 권한 누락, `409`는 중복 요청 또는 이전 세션 미정산, `429`는 남은 시간 부족입니다. `503`이면 사용 시간을 확인하지 못한 상태입니다.
+
 ### 음성 출력
 
 기기에서 음성 인식을 끝내고 `POST /api/runs` 또는 `POST /runs`에 텍스트를 보냅니다.
