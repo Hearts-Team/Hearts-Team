@@ -45,6 +45,13 @@ def snapshot(socket, run_id, status, **options):
     return ids, sync["view_id"]
 
 
+def unsubscribe(socket, ids):
+    # TestClient 종료 시 ASGI를 취소하기 전에 서버 쪽 구독 종료까지 확인한다.
+    socket.send_json({"type": "unsubscribe", **ids})
+    close = socket.receive()
+    assert close["type"] == "websocket.close" and close["code"] == 1000
+
+
 def result(socket, ids, status):
     for seq in range(1, 65):
         update = socket.receive_json()
@@ -90,6 +97,7 @@ def test_answer_stays_http_and_final_trace_agrees_with_sse(client, route):
         cursor = {"run_id": run_id, "view_id": view_id, "seq": 1}
         _, fresh = snapshot(socket, run_id, "completed", after=cursor)
         assert fresh != view_id
+        assert socket.receive()["type"] == "websocket.close"
     assert set(client.app_state["runs"]) == {UUID(run_id)}
 
 
@@ -101,8 +109,7 @@ def test_watchers_do_not_consume_each_others_notifications_or_cancel(client):
         second, _ = snapshot(b, run_id, "waiting_clarification")
         with connect(client) as c:
             third, _ = snapshot(c, run_id, "waiting_clarification")
-            c.send_json({"type": "unsubscribe", **third})
-            assert c.receive()["type"] == "websocket.close"
+            unsubscribe(c, third)
         assert client.get(path).json() == view
         assert client.post(path + "/cancel").status_code == 200
         result(a, first, "cancelled")
@@ -137,6 +144,7 @@ def test_wrong_frames_never_change_run(client, bad):
             "code": "subscription_unavailable",
             "retryable": False,
         }
+        assert socket.receive()["type"] == "websocket.close"
     assert client.get(path).json() == view
 
 
@@ -171,12 +179,11 @@ def test_shared_auth_scope_and_connection_limit(proxy):
         run_id = view["run_id"]
         assert client.get(path + "/timeline", headers=web("dev2")).status_code == 404
         with ExitStack() as stack:
+            watchers = []
             for _ in range(8):
-                snapshot(
-                    stack.enter_context(connect(client, SHARED, web())),
-                    run_id,
-                    "waiting_clarification",
-                )
+                socket = stack.enter_context(connect(client, SHARED, web()))
+                ids, _ = snapshot(socket, run_id, "waiting_clarification")
+                watchers.append((socket, ids))
             with pytest.raises(WebSocketDisconnect), connect(client, SHARED, web()):
                 pytest.fail("한 소유자의 연결 한도를 넘겼습니다.")
             with connect(client, SHARED, web("dev2")) as socket:
@@ -186,6 +193,14 @@ def test_shared_auth_scope_and_connection_limit(proxy):
                     "code": "subscription_unavailable",
                     "retryable": False,
                 }
+                assert socket.receive()["type"] == "websocket.close"
+            unsubscribe(*watchers.pop())
+            with connect(client, SHARED, web()) as replacement:
+                ids, _ = snapshot(replacement, run_id, "waiting_clarification")
+                unsubscribe(replacement, ids)
+            for socket, ids in watchers:
+                unsubscribe(socket, ids)
+        assert client.get(path, headers=web()).json() == view
 
 
 def test_unapplied_window_pauses_then_sends_latest_and_timeout_only_ends_watch(client, monkeypatch):
@@ -208,6 +223,7 @@ def test_unapplied_window_pauses_then_sends_latest_and_timeout_only_ends_watch(c
         assert last["seq"] == 2 and last["kind"] == "result"
         assert last["data"]["status"] == "cancelled"
         socket.send_json({"type": "applied", **ids, "seq": 2})
+        assert socket.receive()["type"] == "websocket.close"
 
     monkeypatch.setattr(playground, "APPLY_TIMEOUT", 0.1)
     path, view, _ = start(client)
