@@ -92,7 +92,7 @@ def _keys_template(tmp_path_factory):
 @pytest.fixture(scope="session")
 def _reuse_schema():
     """라우터 구성이 같은 앱은 처음 만든 API 명세를 함께 쓴다. 구성이 다르면 실제로 만든다."""
-    from fastapi.routing import iter_route_contexts
+    from fastapi.routing import APIRoute, iter_route_contexts
 
     from app.developer_openapi import developer_schema
 
@@ -118,9 +118,11 @@ def _reuse_schema():
         return id(code), id(route.response_model), depends, repr(shown)
 
     def schema(api):
+        # FastAPI의 OpenAPI 생성과 같은 대상만 비교한다. WebSocket에는 HTTP 메서드가 없다.
         key = tuple(
             (route.path_format, frozenset(route.methods), source(route))
             for route in iter_route_contexts(api.routes)
+            if isinstance(route.original_route, APIRoute)
         )
         if key not in built:
             # id가 다른 객체에 다시 쓰이지 않도록 라우터도 보관한다.
