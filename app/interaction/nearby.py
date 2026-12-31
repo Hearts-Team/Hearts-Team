@@ -131,22 +131,22 @@ class Found(BaseModel):
 
 
 def _candidates(ranked: list[tuple[int | None, kakao_local.Place]]) -> list[MapPlace]:
-    places = []
+    places: dict[str, MapPlace] = {}
     for distance, place in ranked:
         try:
-            places.append(
-                MapPlace(
-                    name=place.place_name,
-                    latitude=place.latitude,
-                    longitude=place.longitude,
-                    address=place.road_address_name or place.address_name,
-                    distance_m=distance,
-                    url=_link(place.place_url),
-                )
+            candidate = MapPlace(
+                name=place.place_name,
+                latitude=place.latitude,
+                longitude=place.longitude,
+                address=place.road_address_name or place.address_name,
+                distance_m=distance,
+                url=_link(place.place_url),
             )
         except ValidationError:
             continue  # 지도에 그릴 수 없는 장소도 글 답변에는 남는다.
-    return places
+        # 다른 이름으로 불러도 같은 곳이면 핀은 하나다.
+        places.setdefault(candidate.url, candidate)
+    return list(places.values())
 
 
 def map_tool(found: Callable[[Found], None] | None = None):

@@ -265,6 +265,13 @@ def test_one_failed_lookup_keeps_the_other_places(send):
     assert [p.name for p in maps[0].places] == ["가상역"]
 
 
+def test_two_names_of_one_place_make_one_pin(send):
+    maps = []
+    send.return_value = found(place("가상역 2호선", *HERE))
+    show("가상역", "가상역 2호선", found=maps.append)
+    assert [p.name for p in maps[0].places] == ["가상역 2호선"]
+
+
 def test_two_searches_share_one_location_request(send):
     locate = AsyncMock(return_value=HERE)
     send.return_value = found()
