@@ -18,6 +18,7 @@ SITE_NAMES = {
     "map.kakao.com": ("카카오맵", "카카오지도"),
     "www.korail.com": ("코레일", "ktx"),
     "etk.srail.kr": ("srt", "에스알티"),
+    "www.google.com/maps": ("구글지도", "구글맵", "googlemaps"),
 }
 # A GET request can still change something. A search never needs one of these words
 # in its path or in a field that a page adds.
@@ -159,6 +160,20 @@ class NextStep(BaseModel):
         return command
 
 
+def google_maps(url: str) -> bool:
+    """Google Maps shares its host with web search, so its path is part of its name."""
+    parts = urlsplit(url)
+    if parts.hostname == "maps.google.com":
+        return True
+    return parts.hostname in {"google.com", "www.google.com"} and (
+        parts.path == "/maps" or parts.path.startswith("/maps/")
+    )
+
+
+def site_names(url: str) -> tuple[str, ...]:
+    return SITE_NAMES.get("www.google.com/maps" if google_maps(url) else urlsplit(url).hostname, ())
+
+
 def requested_search(url: str, goal: str) -> bool:
     """A model or a linked page cannot choose a third-party recipient for typed text."""
     host = urlsplit(url).hostname
@@ -166,7 +181,8 @@ def requested_search(url: str, goal: str) -> bool:
         not host
         or re.search(r"검색하지|조회하지|입력하지|전송하지|do not search|don't search", goal, re.I)
         or not re.search(
-            r"검색|찾아|조회|정렬|필터|재고|길찾기|경로|시간표|달력|날짜|search|filter|sort|find|calendar",
+            r"검색|찾아|조회|정렬|필터|재고|길찾기|경로|시간표|달력|날짜|얼마나\s*걸|소요\s*시간|"
+            r"가는\s*(?:길|법|방법)|search|filter|sort|find|calendar|directions|how long",
             goal,
             re.I,
         )
@@ -174,7 +190,7 @@ def requested_search(url: str, goal: str) -> bool:
         return False
     return bool(
         re.search(rf"(?<![a-z0-9_.-]){re.escape(host)}(?![a-z0-9_.-])", goal, re.I)
-        or any(name in "".join(goal.casefold().split()) for name in SITE_NAMES.get(host, ()))
+        or any(name in "".join(goal.casefold().split()) for name in site_names(url))
     )
 
 
@@ -184,7 +200,7 @@ def explicit_filter(page: dict, goal: str, previous: dict | None = None) -> dict
     if state not in {"ready", "editing"} or not requested_search(page["url"], goal):
         return None
     host = urlsplit(page["url"]).hostname
-    term = intent.query(goal, host, SITE_NAMES.get(host, ()))
+    term = intent.query(goal, host, site_names(page["url"]))
     text = goal.split("검색", 1)[-1] if term else goal
     if intent.uncertain(text):
         return None
