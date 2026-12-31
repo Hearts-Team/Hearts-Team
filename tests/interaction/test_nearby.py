@@ -122,6 +122,8 @@ def test_map_keeps_only_places_in_the_answer(send):
     text, _ = call(AsyncMock(return_value=HERE), maps.append, query="카페")
     # 모델은 좌표를 받지 않고, 앱에 보내는 지도에도 사용자의 위치는 없다.
     assert "latitude" not in text and maps[0].center is None
+    shown = maps[0].shown("가상 카페 3과 가상 카페 1을 추천해요.")
+    assert [p.name for p in shown.places] == ["가상 카페 1", "가상 카페 3"]
 
 
 def test_two_searches_share_one_location_request(send):
