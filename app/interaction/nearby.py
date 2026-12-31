@@ -63,9 +63,9 @@ class Found(BaseModel):
     center: MapPoint | None
     places: list[MapPlace]
 
-    def shown(self) -> NearbyMap:
+    def shown(self) -> NearbyMap | None:
         places = self.places[:MAP_LIMIT]
-        return NearbyMap(center=self.center, places=tuple(places))
+        return NearbyMap(center=self.center, places=tuple(places)) if places else None
 
 
 def nearby_tool(locate: Callable[[], Awaitable[Point | None]] | None = None):
