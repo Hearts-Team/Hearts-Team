@@ -1,0 +1,283 @@
+"""GitHub API 대역으로 PR 검사부터 배포 요청까지의 쓰기 횟수와 대상을 확인한다."""
+
+from pathlib import Path
+
+import pytest
+import yaml
+
+from tools import auto_merge_dev as merge
+from tools.one_way import RESULTS
+
+HEAD, BASE, TESTED, MERGED = (char * 40 for char in "abcd")
+WORKFLOWS = Path(__file__).resolve().parents[1] / ".github/workflows"
+
+
+def run_info(filename, run_id):
+    return {
+        "id": run_id,
+        "run_attempt": 2,
+        "event": "pull_request",
+        "status": "completed",
+        "conclusion": "success",
+        "path": f".github/workflows/{filename}",
+        "head_repository": {"full_name": merge.REPO},
+        "head_branch": "feature/test",
+        "head_sha": HEAD,
+    }
+
+
+def passed(name, proof=""):
+    return {
+        "name": name,
+        "run_attempt": 2,
+        "conclusion": "success",
+        "steps": [{"name": proof, "conclusion": "success"}],
+    }
+
+
+class GitHub:
+    def __init__(self):
+        self.ci = run_info("ci.yml", 1)
+        self.body = run_info("pr-body.yml", 2)
+        self.jobs = {name: passed(name) for name in merge.CHECKS}
+        self.jobs["CI plan"] = passed("CI plan", f"PR #7 into dev at {TESTED}")
+        self.door = passed("Door", f"PR #7 into dev at {HEAD}")
+        self.commit = {
+            "oid": HEAD,
+            "status": {"context": {"state": "SUCCESS", "description": RESULTS["two-way"]}},
+            "statusCheckRollup": {"state": "SUCCESS"},
+        }
+        self.pr = {
+            "state": "OPEN",
+            "isDraft": False,
+            "author": {"databaseId": 164273330},
+            "baseRefName": "dev",
+            "baseRefOid": BASE,
+            "headRepository": {"nameWithOwner": merge.REPO},
+            "headRefName": "feature/test",
+            "headRefOid": HEAD,
+            "body": "**Door:** two-way",
+            "mergeStateStatus": "CLEAN",
+            "reviewDecision": None,
+            "reviewRequests": {"totalCount": 0},
+            "latestOpinionatedReviews": {"pageInfo": {"hasNextPage": False}, "nodes": []},
+            "reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": []},
+            "commits": {"nodes": [{"commit": self.commit}]},
+        }
+        self.writes = []
+        self.merged = {"merged": True, "sha": MERGED}
+        self.lost_reply = None
+
+    def api(self, path, *args):
+        if path == "graphql":
+            assert "number=7" in args
+            return {"data": {"repository": {"pullRequest": self.pr}}}
+        for run in (self.ci, self.body):
+            filename = run["path"].split("/")[-1]
+            if (
+                path
+                == f"actions/workflows/{filename}/runs?event=pull_request&head_sha={HEAD}&per_page=1"
+            ):
+                return {"workflow_runs": [run]}
+        if path == "actions/runs/1/attempts/2/jobs?per_page=100":
+            return {"jobs": list(self.jobs.values())}
+        if path == "actions/runs/2/attempts/2/jobs?per_page=100":
+            return {"jobs": [self.door]}
+        if path == f"git/commits/{TESTED}":
+            return {"parents": [{"sha": BASE}, {"sha": HEAD}]}
+        self.writes.append((path, *args))
+        if path == "pulls/7/merge":
+            self.pr["state"] = "MERGED"
+        if path == self.lost_reply:
+            raise TimeoutError
+        assert path in ("pulls/7/merge", "actions/workflows/ci.yml/dispatches")
+        return self.merged if path == "pulls/7/merge" else None
+
+
+@pytest.mark.parametrize("first", ["ci", "body"])
+def test_either_check_can_finish_last_and_duplicate_events_do_not_redeploy(first):
+    gh = GitHub()
+    merge.auto_merge(getattr(gh, first), gh.api)
+    merge.auto_merge(gh.body, gh.api)
+    assert gh.writes == [
+        ("pulls/7/merge", "-X", "PUT", "-f", f"sha={HEAD}", "-f", "merge_method=merge"),
+        (
+            "actions/workflows/ci.yml/dispatches",
+            "-X",
+            "POST",
+            "-f",
+            "ref=dev",
+            "-f",
+            f"inputs[auto_merge_sha]={MERGED}",
+        ),
+    ]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"author": {"databaseId": 1}},
+        {"author": None},
+        {"state": "CLOSED"},
+        {"isDraft": True},
+        {"baseRefName": "main"},
+        {"baseRefOid": MERGED},
+        {"headRefOid": MERGED},
+        {"headRepository": {"nameWithOwner": "fork/repo"}},
+        {"headRefName": "other"},
+        {"body": "**Door:** one-way"},
+        {"body": ""},
+        {"mergeStateStatus": "BEHIND"},
+        {"mergeStateStatus": "DIRTY"},
+        {"reviewDecision": "CHANGES_REQUESTED"},
+        {"reviewRequests": {"totalCount": 1}},
+        {
+            "latestOpinionatedReviews": {
+                "pageInfo": {"hasNextPage": False},
+                "nodes": [{"state": "CHANGES_REQUESTED"}],
+            }
+        },
+        {"reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": [{"isResolved": False}]}},
+    ],
+)
+def test_ineligible_pr_never_writes_even_if_author_of_event_is_allowed(change):
+    gh = GitHub()
+    gh.pr.update(change)
+    merge.auto_merge({**gh.ci, "actor": {"id": 164273330}}, gh.api)
+    assert not gh.writes
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"event": "push"},
+        {"path": ".github/workflows/other.yml"},
+        {"run_attempt": 1},
+        {"id": 99},
+        {"conclusion": "failure"},
+        {"head_repository": {"full_name": "fork/repo"}},
+    ],
+)
+def test_wrong_source_or_old_attempt_cannot_merge(change):
+    gh = GitHub()
+    merge.auto_merge({**gh.ci, **change}, gh.api)
+    assert not gh.writes
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["CI plan", "check", "Docker", "Gitleaks", "Memory DB", "Runtime DB", "Playground UI", "Door"],
+)
+def test_every_required_job_must_pass_in_the_same_attempt(name):
+    gh = GitHub()
+    job = gh.door if name == "Door" else gh.jobs[name]
+    for outcome in ("failure", "skipped", "cancelled", None):
+        job["conclusion"] = outcome
+        merge.auto_merge(gh.ci, gh.api)
+    job.update(conclusion="success", run_attempt=1)
+    merge.auto_merge(gh.ci, gh.api)
+    assert not gh.writes
+
+
+def test_same_head_different_pr_or_base_and_other_failed_checks_are_not_reused():
+    gh = GitHub()
+    gh.door["steps"][0]["name"] = f"PR #8 into dev at {HEAD}"
+    merge.auto_merge(gh.ci, gh.api)
+    gh.door = passed("Door", f"PR #7 into dev at {HEAD}")
+    gh.jobs["CI plan"]["steps"][0]["name"] = f"PR #7 into main at {TESTED}"
+    merge.auto_merge(gh.ci, gh.api)
+    gh.jobs["CI plan"] = passed("CI plan", f"PR #7 into dev at {TESTED}")
+    gh.commit["statusCheckRollup"]["state"] = "FAILURE"
+    merge.auto_merge(gh.ci, gh.api)
+    assert not gh.writes
+
+
+@pytest.mark.parametrize("verdict", ["one-way", "unknown", None])
+def test_advisory_success_is_not_enough_for_auto_merge(monkeypatch, verdict):
+    gh = GitHub()
+    monkeypatch.setattr(merge.time, "sleep", lambda _: None)
+    if verdict:
+        gh.commit["status"]["context"]["description"] = RESULTS[verdict]
+    else:
+        gh.commit["status"] = None
+    merge.auto_merge(gh.ci, gh.api)
+    assert not gh.writes
+
+
+def test_recheck_the_pr_and_the_ci_after_waiting(monkeypatch):
+    gh = GitHub()
+    gh.commit["statusCheckRollup"]["state"] = "PENDING"
+
+    def finish(_):
+        gh.commit["statusCheckRollup"]["state"] = "SUCCESS"
+        gh.body["status"] = "in_progress"
+
+    monkeypatch.setattr(merge.time, "sleep", finish)
+    merge.auto_merge(gh.ci, gh.api)
+    assert not gh.writes
+
+
+@pytest.mark.parametrize("new_review", [True, False])
+def test_late_verdict_rechecks_reviews_after_the_last_ci_read(monkeypatch, new_review):
+    gh = GitHub()
+    verdict = gh.commit.pop("status")
+    gh.commit["status"] = None
+    waited = 0
+
+    def wait(seconds):
+        nonlocal waited
+        waited += seconds
+        if waited >= 600:
+            gh.commit["status"] = verdict
+
+    def api(path, *args):
+        if path == f"git/commits/{TESTED}" and waited and new_review:
+            gh.pr["reviewRequests"]["totalCount"] = 1
+        return gh.api(path, *args)
+
+    monkeypatch.setattr(merge.time, "sleep", wait)
+    merge.auto_merge(gh.ci, api)
+    assert waited >= 600
+    assert len(gh.writes) == (0 if new_review else 2)
+
+
+def test_rejected_merge_never_dispatches():
+    gh = GitHub()
+    gh.merged = {"merged": False}
+    with pytest.raises(RuntimeError):
+        merge.auto_merge(gh.ci, gh.api)
+    assert len(gh.writes) == 1
+
+
+@pytest.mark.parametrize("path", ["pulls/7/merge", "actions/workflows/ci.yml/dispatches"])
+def test_ambiguous_write_is_not_repeated_after_restart(path):
+    gh = GitHub()
+    gh.lost_reply = path
+    with pytest.raises(TimeoutError):
+        merge.auto_merge(gh.ci, gh.api)
+    merge.auto_merge(gh.ci, gh.api)
+    assert [call[0] for call in gh.writes].count(path) == 1
+    assert gh.writes[-1][0] == path
+
+
+def test_automation_uses_default_branch_and_stale_dispatch_stops_before_deploy():
+    def workflow(name):
+        return yaml.safe_load((WORKFLOWS / name).read_text(encoding="utf-8"))
+
+    auto = workflow("auto-merge-dev.yml")
+    # PyYAML의 YAML 1.1 해석에서 on 키는 True이다.
+    assert auto[True] == {
+        "workflow_run": {"workflows": ["Backend CI", "PR body"], "types": ["completed"]}
+    }
+    job = auto["jobs"]["merge"]
+    assert job["concurrency"]["cancel-in-progress"] is False
+    assert job["steps"][0]["with"] == {"ref": "${{ github.sha }}", "persist-credentials": False}
+    assert job["permissions"]["actions"] == job["permissions"]["contents"] == "write"
+    assert "ready_for_review" in workflow("pr-body.yml")[True]["pull_request"]["types"]
+    ci = workflow("ci.yml")
+    assert not ci[True]["workflow_dispatch"]["inputs"]["auto_merge_sha"]["required"]
+    guard = ci["jobs"]["plan"]["steps"][0]
+    assert guard["if"] == "github.event_name == 'workflow_dispatch' && inputs.auto_merge_sha != ''"
+    assert guard["env"]["EXPECTED_SHA"] == "${{ inputs.auto_merge_sha }}"
+    assert guard["run"] == 'test "$GITHUB_SHA" = "$EXPECTED_SHA"'
+    assert "needs.plan.result == 'success'" in ci["jobs"]["deploy"]["if"]

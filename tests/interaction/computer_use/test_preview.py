@@ -242,9 +242,21 @@ def test_only_the_approved_search_endpoint_can_be_generated():
         == expected
     )
     with pytest.raises(ValueError):
-        agent.initial_action("https://example.com/change?confirm=1", "찾아줘")
-    with pytest.raises(ValueError):
         agent.initial_action("https://search.naver.com/search.naver?query=a&query=b", "찾아줘")
+
+
+@pytest.mark.parametrize(
+    "target, question, opened",
+    [
+        ("https://example.com/change?confirm=1", "찾아줘", "https://example.com/"),
+        ("https://example.com/?q=memo", "찾아줘", "https://example.com/"),
+        ("https://EXAMPLE.com:443/a#b", "찾아줘", "https://example.com/"),
+        ("https://example.com/a", "https://example.com/a 열어줘", "https://example.com/a"),
+        ("https://example.com/a/b", "https://example.com/a 열어줘", "https://example.com/"),
+    ],
+)
+def test_an_address_the_user_did_not_give_opens_only_the_site_home(target, question, opened):
+    assert agent.initial_action(target, question) == {"action": "open", "url": opened}
 
 
 def test_named_navigation_requires_one_unambiguous_label():

@@ -188,6 +188,7 @@ def install_playground(
     app.state.person_of = KeyPeople(engine) if engine is not None else None
     admin = os.getenv("DEVELOPER_KEYS_ADMIN", "").strip() if engine is not None else ""
     team_usage_key_id = os.getenv("HEARTS_TEAM_USAGE_KEY_ID", "").strip().lower()
+    android_queue_user = os.getenv("HEARTS_ANDROID_7A_USER_ID", "").strip().lower()
     if engine is not None:
         install_team_usage(app, engine)
         if admin:
@@ -354,6 +355,10 @@ def install_playground(
             and str(session_key_id) == team_usage_key_id
         )
         request.state.scope = scope_for(*identity)
+        # 플랫폼 표시는 클라이언트 구분용이다. 실험 계정은 인증한 API 범위로만 판정한다.
+        request.state.android_queue = (
+            identity[0] == "api" and str(request.state.scope.user_id) == android_queue_user
+        )
         # 앱에서 연결한 Gmail은 API 소유 범위에 있다. 같은 키로 로그인한 웹 화면은 조회에만 쓴다.
         request.state.app_scope = (
             scope_for("api", identity[1]) if request.state.web_session else None

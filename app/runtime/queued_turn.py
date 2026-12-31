@@ -1,4 +1,4 @@
-"""웹에서 선택한 실행 턴만 7a의 사용자 대기열에 맡긴다.
+"""웹에서 선택한 실행과 Android 시험 계정의 일반 채팅을 7a 대기열에 맡긴다.
 
 큐의 작업 단위는 최초 실행 또는 승인·답변을 받은 뒤 다음 대기까지의 한 턴이다.
 입력·질문·승인·체크포인트와 도구 실행권은 모두 원래 Run이 관리한다.
@@ -111,7 +111,7 @@ class _Jobs(JobQueue):
 
 
 async def erase_turns(conn, scope: Scope) -> bool:
-    """계정 삭제 거래에서 웹 전용 턴만 정리한다. 처리 중이면 거래를 보류한다."""
+    """계정 삭제 거래에서 해당 범위의 7a 턴만 정리한다. 처리 중이면 거래를 보류한다."""
     if not await (
         await conn.execute("SELECT 1 WHERE to_regclass('runtime.rt_task') IS NOT NULL")
     ).fetchone():
