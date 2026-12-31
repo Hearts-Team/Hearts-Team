@@ -154,7 +154,7 @@ CREATE SCHEMA runtime AUTHORIZATION hearts_runtime;
 3. 공용 서버는 [DB 변경 순서](../migrations/README.md)에 따라 `0005_device_claims`까지 적용하고 `public.proactivity_*` 6개 표에 실행 계정의 읽기와 쓰기를 허용합니다.
 4. 서버를 시작하면 LangGraph가 `runtime` 스키마에 테이블을 만들고 갱신합니다. 일정 변경의 중복을 막는 [`runtime.operation_store`](runtime-actions.md#memory)도 같은 계정이 이때 만듭니다. Alembic으로 관리하지 않으며 직접 만들거나 권한을 줄 필요가 없습니다.
 
-- Playground에서 [7a · 큐 + Worker](interfaces.md#playground에서-runtime-고르기)를 처음 선택해 보내면 같은 DB 계정으로 `runtime.rt_*` 표를 준비합니다. API 프로세스 안에서 전용 연결을 최대 3개(LISTEN 포함) 열고 Worker 8개를 시작합니다. 별도의 서버나 환경 변수를 추가하지 않습니다. PostgreSQL이 없으면 선택할 수 없습니다. 서버 교체 전에 7a 실행도 마쳐 주세요. 처리 도중 중단된 요청을 자동으로 재실행하지 않습니다. 강제 종료 후 미반납 티켓은 작업 프로세스 종료를 직접 확인한 감독자가 [confirm_exit](../app/runtime/queue/jobs.py)에 종료 근거를 남기고 임대까지 만료돼야 회수됩니다. 현재 API는 이 근거를 자동으로 만들지 않습니다. 근거 없이 남은 티켓은 사용자당 4개, 전체 8개 한도에 계속 포함됩니다.
+- Playground 또는 [Android 시험 계정](#android-채팅의-7a-배정)에서 [7a · 큐 + Worker](interfaces.md#playground에서-runtime-고르기)로 처음 보내면 같은 DB 계정으로 `runtime.rt_*` 표를 준비합니다. API 프로세스 안에서 전용 연결을 최대 3개(LISTEN 포함) 열고 Worker 8개를 시작합니다. 별도 Worker 서버는 필요하지 않습니다. PostgreSQL이 없으면 웹에서 선택할 수 없고 대상 앱의 새 7a 요청은 503으로 중단됩니다. 서버 교체 전에 7a 실행도 마쳐 주세요. 처리 도중 중단된 요청을 자동으로 재실행하지 않습니다. 강제 종료 후 미반납 티켓은 작업 프로세스 종료를 직접 확인한 감독자가 [confirm_exit](../app/runtime/queue/jobs.py)에 종료 근거를 남기고 임대까지 만료돼야 회수됩니다. 현재 API는 이 근거를 자동으로 만들지 않습니다. 근거 없이 남은 티켓은 사용자당 4개, 전체 8개 한도에 계속 포함됩니다.
 - 저장하는 값에는 대화, 도구 결과, 전화번호와 통화 요약이 포함됩니다. 실행 상태는 실행이 끝나면 지우고, 통화 기록은 마지막 변경 후 2시간이 지나면 조회할 수 없고 다음 정리 때 삭제합니다. `HEARTS_MEMORY=1`이면 사용자가 말한 기억도 저장하며, 사용자가 잊어 달라고 하거나 [목록에서 지우거나](interfaces.md#저장된-기억-보기-고치기-지우기) 유효 기간이 끝날 때까지 남습니다. 개별 삭제 시에는 [삭제 표시](privacy.md#기억)가 남습니다. 기간이 끝난 기억은 즉시 조회에서 제외하고 아래 주기에 따라 삭제합니다.
 - [RuntimeStore](../app/runtime/checkpoint.py)는 마지막 쓰기부터 2시간이 지난 실행·통화를 조회와 복원에서 제외합니다. 읽어도 기한은 연장되지 않습니다. 복원 대기 중 만료될 수 있으므로 실행 자리를 받은 뒤 다시 확인합니다. 통화는 별도 기록의 만료 시각을 따릅니다. 서버를 시작할 때 기존 실행과 통화 기록도 마지막 저장 후 2시간 이내로 기한을 줄입니다. 이미 만료된 기록은 되살리지 않습니다.
 - PostgreSQL 16 이상에서 기본 5분 간격으로 만료 항목을 정리합니다. 일반 항목, 기억, 실행을 각각 100건씩 최대 10묶음 처리합니다. 잠긴 행은 건너뛰고 한 종류의 실패가 다른 종류의 정리를 막지 않게 합니다. 남은 행은 다음 주기에 다시 확인합니다. 형식이나 시간대가 잘못된 기억의 만료 시각은 추측해 지우지 않습니다. 실행은 묶음마다 같은 DB 연결에서 `adelete_thread`로 대화·블롭·쓰기 기록을 지운 뒤 해당 실행 행을 삭제합니다. 실패하면 그 묶음은 롤백합니다. 실행 ID를 대조할 수 없는 구버전의 잔여 그래프는 일괄 삭제하지 않습니다. 통화와 활동은 각각의 만료 시각에 따라 별도로 정리합니다.
@@ -368,6 +368,14 @@ uv run --locked python -m tools.phone_lab up --scripted
 - `127.0.0.1:18081`에서 [Nginx 예시](../deploy/playground.nginx.conf.example)와 같은 경로만 엽니다. Android `qa` 빌드를 연결하는 방법은 [휴대폰 시험 서버](../tools/phone_lab/README.md)에 있습니다.
 - `--scripted`를 빼면 `OPENAI_API_KEY`로 실제 모델을 호출하고 요금이 듭니다. 가상 정보만 입력합니다.
 - 프록시의 인증 헤더와 스트리밍은 `uv run --locked pytest -q tests/test_phone_lab.py`로 확인합니다.
+
+#### Android 채팅의 7a 배정
+
+기본은 꺼짐입니다. 공용 API의 `HEARTS_ANDROID_7A_USER_ID`에 시험 계정으로 조회한 `GET /api/config`의 `user_id` UUID 한 개를 지정합니다. 이메일, API 키, 키 발급 ID, 웹의 사용자 ID는 사용하지 않습니다. 공란, 잘못된 형식, 일치하지 않는 값은 어떤 계정도 선택하지 않습니다. [적용 조건](interfaces.md#android-일반-채팅에서-7a-시험하기)을 확인하세요.
+
+1. 먼저 PostgreSQL 연결과 [실행 상태 저장](#실행-상태-저장)을 확인합니다. 로컬에서는 [휴대폰 시험 서버](../tools/phone_lab/README.md)에 `--scripted --android-7a`를 함께 사용합니다.
+2. 진행 중인 턴을 마치고 설정을 적용해 API를 새로 기동합니다. 대상과 비대상에서 일반 채팅을 한 번씩 보냅니다. 대상 실행의 응답에만 `runtime`이 `7a`로 표시됩니다. 추가 질문에 답하면 같은 실행 ID에 대해 `runtime.rt_run.result_id`가 일치하는 두 턴과 각 턴의 `runtime.rt_ticket.released`를 확인합니다.
+3. 중단할 때는 설정을 비우고 같은 절차로 API를 교체합니다. 새 요청은 기본 경로를 사용하며 저장된 7a 질문과 승인은 원 경로에서 재개합니다. API가 실행 도중 종료된 건은 처리 여부를 확인하기 전 다시 보내지 않습니다.
 
 #### 공용 서버에서 Android 시연 준비하기
 
