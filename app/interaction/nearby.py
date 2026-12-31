@@ -6,7 +6,7 @@ from collections.abc import Awaitable, Callable
 from math import cos, hypot, radians
 
 from langchain_core.tools import tool
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.contracts import MapPlace, MapPoint, NearbyMap, ToolOutcome
 from app.integration.connectors import kakao_local
@@ -81,16 +81,19 @@ class Found(BaseModel):
 def _candidates(ranked: list[tuple[int, kakao_local.Place]]) -> list[MapPlace]:
     places = []
     for distance, place in ranked:
-        places.append(
-            MapPlace(
-                name=place.place_name,
-                latitude=place.latitude,
-                longitude=place.longitude,
-                address=place.road_address_name or place.address_name,
-                distance_m=distance,
-                url=_link(place.place_url),
+        try:
+            places.append(
+                MapPlace(
+                    name=place.place_name,
+                    latitude=place.latitude,
+                    longitude=place.longitude,
+                    address=place.road_address_name or place.address_name,
+                    distance_m=distance,
+                    url=_link(place.place_url),
+                )
             )
-        )
+        except ValidationError:
+            continue  # 지도에 그릴 수 없는 장소도 글 답변에는 남는다.
     return places
 
 
