@@ -8,7 +8,7 @@ from uuid import UUID
 
 from pydantic import AwareDatetime, Field, model_validator
 
-from ._base import Contract
+from ._base import Contract, NonBlank
 
 
 class LocationRequest(Contract, frozen=True):
@@ -32,3 +32,7 @@ class LocationReply(Contract, frozen=True):
     @property
     def point(self) -> tuple[float, float] | None:
         return None if self.latitude is None else (self.latitude, self.longitude)
+
+
+class MapPoint(Contract, frozen=True):
+    name: NonBlank
