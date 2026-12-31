@@ -4,19 +4,24 @@ import asyncio
 import hashlib
 import json
 import socket
+import sqlite3
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from uuid import uuid4
 
+import httpx2
 import pytest
 from botocore.exceptions import ClientError
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage, ToolMessage
 
 from app.contracts import Scope, Task
+from app.core import llm
 from app.interaction.computer_use import agent, api, transport
+from tests.runtime.openai_helpers import call, message, response
+from tests.runtime.test_bedrock import aws_client as aws_client
 
 
 class Script:
@@ -41,7 +46,11 @@ class Script:
 
 
 def tool(name, **args):
-    return AIMessage(content="", tool_calls=[{"name": name, "args": args, "id": str(uuid4())}])
+    return AIMessage(
+        content="",
+        tool_calls=[{"name": name, "args": args, "id": str(uuid4())}],
+        response_metadata={"stopReason": "tool_use"},
+    )
 
 
 def task():
@@ -82,15 +91,15 @@ def test_dns_uses_only_public_answers(monkeypatch, record):
 
 
 @pytest.mark.parametrize(
-    "finish_step",
+    "finish_step, reason",
     [
-        tool("NextStep", action="done"),
-        tool("NextStep", action="done", index=-1),
-        tool("NextStep", action="follow", index=20),
-        AIMessage(content="no further action"),
+        (tool("NextStep", action="done"), None),
+        (tool("NextStep", action="done", index=-1), "invalid_action"),
+        (tool("NextStep", action="follow", index=20), "invalid_action"),
+        (AIMessage(content="no further action"), "invalid_action"),
     ],
 )
-def test_inner_actions_and_images_stay_inside_browser_budget(finish_step):
+def test_inner_actions_and_images_stay_inside_browser_budget(finish_step, reason):
     async def scenario(directory):
         actions, frames = [], []
 
@@ -127,8 +136,12 @@ def test_inner_actions_and_images_stay_inside_browser_budget(finish_step):
         ]
         assert len([item for item in frames if item[1]]) == 2
         assert model.calls[0][0] == ["browser_use"]
+        assert len(model.calls) == 3 and len(inner.calls) == 4
         last = model.calls[-1][-1]
         assert isinstance(last, ToolMessage)
+        evidence = json.loads(last.text)
+        assert evidence["status"] == ("partial" if reason else "observed")
+        assert evidence.get("reason") == reason
         assert "다음 페이지" in last.text
         assert "test-image" not in str(model.calls)
         assert "test-image" not in str(inner.calls)
@@ -242,28 +255,127 @@ def test_named_navigation_requires_one_unambiguous_label():
     assert agent.named_link("Get started 링크를 열지 말고 요약해줘", ["Get started"]) is None
 
 
-def test_only_explicit_bedrock_rejections_retry_the_failed_call(monkeypatch):
-    waits = []
+@pytest.fixture
+def browser_budget(tmp_path, monkeypatch):
+    path = tmp_path / "browser.sqlite"
+    monkeypatch.setenv("HEARTS_LLM_BUDGET_PATH", str(path))
+    monkeypatch.setenv("HEARTS_LLM_RUN_USD", "1")
+    monkeypatch.delenv("HEARTS_LLM_MODELS", raising=False)
+    return path
 
-    async def simulate_delay(seconds):
-        waits.append(seconds)
 
-    monkeypatch.setattr(agent.asyncio, "sleep", simulate_delay)
+@pytest.fixture
+def browser_http(browser_budget, monkeypatch):
+    """Exercise the SDK and the real per-run ledger, replacing only HTTP."""
+    monkeypatch.setenv("HEARTS_MAIN_MODEL", "openai")
+    sent, replies = [], []
 
-    def rejected(code):
-        return ClientError({"Error": {"Code": code, "Message": "test only"}}, "Converse")
+    async def send(transport, request):
+        sent.append(json.loads(request.content))
+        reply = replies.pop(0)
+        if reply == "timeout":
+            raise httpx2.ReadTimeout("offline", request=request)
+        return httpx2.Response(**reply)
 
-    model = Script(
-        rejected("ThrottlingException"),
-        rejected("ServiceUnavailableException"),
-        AIMessage(content="ok"),
+    monkeypatch.setattr(httpx2.AsyncHTTPTransport, "handle_async_request", send)
+    model = llm.create_openai_model(api_key="offline-test")
+    try:
+        yield model, sent, replies, browser_budget
+    finally:
+        asyncio.run(model.root_async_client.close())
+
+
+def assert_browser_cost(path, completed, *, pending):
+    with closing(sqlite3.connect(path)) as db:
+        holds = db.execute("SELECT amount, pending FROM open_reservations").fetchall()
+        ((total,),) = db.execute("SELECT amount FROM spend WHERE bucket LIKE 'run:%'")
+    if pending:
+        ((amount, status),) = holds
+        assert status == 1 and amount > 0
+    else:
+        assert not holds
+        amount = 0
+    # Each successful Responses fixture reports 12 input and 4 output tokens.
+    assert total == completed * 32_000 + amount
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "ThrottlingException",
+        "ServiceUnavailableException",
+        "ValidationException",
+        "AccessDeniedException",
+    ],
+)
+def test_preview_bedrock_rejection_stops_the_outer_call(aws_client, browser_budget, run_logs, code):
+    converse = aws_client.return_value.converse
+    converse.side_effect = ClientError({"Error": {"Code": code}}, "Converse")
+    frames = []
+    result = asyncio.run(agent.run(llm.create_bedrock_model(), task(), lambda *a: frames.append(a)))
+    assert result.status == "failed" and not frames
+    assert converse.call_count == 1
+    (attempt,) = [event for event in run_logs() if event["stage"] == "llm"]
+    assert (attempt["role"], attempt["attempt"]) == ("agent", 1)
+    assert not {"input_tokens", "output_tokens", "cost_nano_usd"} & attempt.keys()
+    assert_browser_cost(browser_budget, 0, pending=True)
+
+
+@pytest.mark.parametrize("failure", [None, "plan", "answer"])
+def test_preview_charges_each_outer_and_browser_decision_once(browser_http, run_logs, failure):
+    model, sent, replies, path = browser_http
+    url = "https://example.com"
+    unavailable = {"status_code": 503, "json": {"error": {"message": "offline"}}}
+    replies.extend(
+        [
+            response(call("browser_use", target=url)),
+            unavailable if failure == "plan" else response(call("NextStep", action="done")),
+            unavailable if failure == "answer" else response(message("확인한 내용")),
+        ]
     )
-    request = agent.PreviewModel(model, lambda *_: None).bind_tools([])
-    assert asyncio.run(request.ainvoke(["sample"])).text == "ok"
-    assert len(waits) == 2 and 2 <= waits[0] < 3 and 4 <= waits[1] < 5
-    for code in ("ValidationException", "AccessDeniedException"):
-        model = Script(rejected(code))
-        request = agent.PreviewModel(model, lambda *_: None).bind_tools([])
-        with pytest.raises(ClientError):
-            asyncio.run(request.ainvoke(["sample"]))
-    assert len(waits) == 2
+    actions = []
+
+    async def worker(reader, writer):
+        page = dict(title="문서", text="확인한 내용", links=["다음"], url=url, jpeg="", revision=1)
+        while line := await reader.readline():
+            actions.append(json.loads(line))
+            writer.write(json.dumps(page).encode() + b"\n")
+            await writer.drain()
+        writer.close()
+
+    async def scenario(directory):
+        async with await asyncio.start_unix_server(worker, directory / "worker.sock"):
+            return await agent.run(
+                model, task(), lambda *_: None, directory, browser_factory=lambda: model
+            )
+
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+        result = asyncio.run(scenario(Path(tmp)))
+    assert result.status == ("failed" if failure == "answer" else "completed")
+    assert actions == [{"action": "open", "url": url}]
+    opening, plan, answer = sent
+    assert [body["tools"][0]["name"] for body in sent] == ["browser_use", "NextStep", "browser_use"]
+    assert opening["input"] != answer["input"] and plan["tool_choice"]["name"] == "NextStep"
+    (output,) = [item for item in answer["input"] if item["type"] == "function_call_output"]
+    evidence = json.loads(output["output"])
+    assert evidence["pages"][0]["text"] == "확인한 내용"
+    if failure == "plan":
+        assert evidence["status"] == "partial" and evidence["reason"] == "model_busy"
+    else:
+        assert evidence["status"] == "observed"
+
+    attempts = [event for event in run_logs() if event["stage"] == "llm"]
+    assert [event["role"] for event in attempts] == ["agent", "browser_plan", "agent"]
+    assert len({event["call_id"] for event in attempts}) == 3
+    for stage, event in zip(("opening", "plan", "answer"), attempts, strict=True):
+        assert event["attempt"] == 1
+        if stage == failure:
+            assert event["status"] == "failed" and event["error_code"] == "MODEL_UNAVAILABLE"
+            assert not {"input_tokens", "output_tokens", "cost_nano_usd"} & event.keys()
+        else:
+            assert (event["input_tokens"], event["output_tokens"], event["cost_nano_usd"]) == (
+                12,
+                4,
+                32_000,
+            )
+    assert_browser_cost(path, 2 if failure else 3, pending=bool(failure))

@@ -6,6 +6,7 @@ import re
 import secrets
 import time
 from contextlib import asynccontextmanager, suppress
+from copy import copy
 from datetime import datetime, timedelta
 from uuid import uuid4
 
@@ -324,7 +325,10 @@ def _notice(schema, text: str) -> dict:
         answer = Reading(steering=False, mine=mine, minutes=None, events=[])
     else:
         raise ValueError("실험용 알림에 없는 요청이에요.")
-    return {"raw": AIMessage(content=""), "parsed": answer}
+    return {
+        "raw": AIMessage(content="", response_metadata={"stopReason": "tool_use"}),
+        "parsed": answer,
+    }
 
 
 class ScriptedModel:
@@ -333,6 +337,13 @@ class ScriptedModel:
     def __init__(self, *, schema=None, tools=()):
         self.schema = schema
         self.tools = {tool.name for tool in tools}
+        self.max_tokens = None
+
+    def model_copy(self, *, update):
+        # Gateway는 알림 역할의 출력 한도를 클라이언트 복사본에만 적용한다.
+        model = copy(self)
+        model.max_tokens = update["max_tokens"]
+        return model
 
     def bind_tools(self, tools):
         return ScriptedModel(tools=tools)

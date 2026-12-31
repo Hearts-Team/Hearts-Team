@@ -1,11 +1,13 @@
 """찾은 충돌과 마감 가운데 알릴 것만 남기기. 모두 가상 자료이고 실제 모델을 부르지 않는다."""
 
 import asyncio
+from contextlib import nullcontext
 
 import pytest
 
 from app.contracts import CalendarEvent, NotificationFacts
 from app.contracts.proactivity import ConflictRef
+from app.core.usage import track_request
 from app.proactivity import reasoning
 from app.proactivity.detection import UnknownReason
 from app.proactivity.reasoning import (
@@ -140,11 +142,11 @@ HANGUP = aws_error("ModelErrorException")
 @pytest.mark.parametrize(
     ("results", "unknown"),
     [
-        ([TIMEOUT] * 8, "NO_RESPONSE"),
-        ([HANGUP] * 4 + [reading()], "NO_RESPONSE"),
-        ([HTTP_429] * 4, "NO_RESPONSE"),
-        ([aws_error("ExpiredTokenException")], "NO_RESPONSE"),
-        ([BROKEN] * 2, "BAD_FORMAT"),
+        ([TIMEOUT], "NO_RESPONSE"),
+        ([HANGUP], "NO_RESPONSE"),
+        ([HTTP_429], "UNAVAILABLE"),
+        ([aws_error("ExpiredTokenException")], "UNAVAILABLE"),
+        ([BROKEN], "BAD_FORMAT"),
         ([(None, "max_tokens")], "CUT_OFF"),
         ([REJECTED, reading()], "REJECTED"),
         ([reading("unsure", 180, [("no", "yes")])], "UNSURE"),
@@ -155,23 +157,27 @@ HANGUP = aws_error("ModelErrorException")
 def test_without_a_usable_answer_only_what_is_certain_is_told(results, unknown):
     facts = due("가상공연 관람", starts="9 15:00")
     snapshot = calendar(MEETING, event("저녁 약속", "9 17:00", "9 18:00"))
-    decision, _ = choose(facts, snapshot, *results)
+    decision, prompts = choose(facts, snapshot, *results)
+    assert len(prompts) == 1
     assert (titles(decision.overlaps), decision.deadline) == (["팀 회의"], facts.deadline)
     # 확실하지 않은 충돌은 알리지 않지만, 무엇을 왜 알리지 않았는지 남는다.
     assert titles(decision.held) == ["저녁 약속"]
     assert decision.unknown is UnknownReason[unknown]
 
 
-def test_a_slow_model_does_not_hold_back_what_is_certain(monkeypatch):
+@pytest.mark.parametrize("sent", [False, True])
+def test_a_slow_model_does_not_hold_back_what_is_certain(monkeypatch, sent):
     class Slow(ScriptedModel):
         async def ainvoke(self, prompt):
-            await asyncio.sleep(60)
+            with track_request("openai", "gpt-6.1-terra") if sent else nullcontext():
+                await asyncio.sleep(60)
 
     monkeypatch.setattr(reasoning, "ANSWER_TIMEOUT", 0.01)
     facts = due("도서 반납")
     slow = decide(facts, assess(facts, None, NOW), Slow(schema=Reading), no_wait)
     decision = asyncio.run(asyncio.wait_for(slow, 2))
-    assert decision == Decision(deadline=facts.deadline, unknown=UnknownReason.NO_RESPONSE)
+    reason = UnknownReason.NO_RESPONSE if sent else UnknownReason.DEFERRED
+    assert decision == Decision(deadline=facts.deadline, unknown=reason)
 
 
 @pytest.mark.parametrize(
@@ -295,6 +301,6 @@ def test_text_from_others_stays_inside_the_data():
 
 
 def test_the_log_does_not_keep_the_text(caplog):
-    for results in ([BROKEN] * 2, [aws_error("ExpiredTokenException")]):
+    for results in ([BROKEN], [aws_error("ExpiredTokenException")]):
         choose(due("비밀 상담 예약"), None, *results)
     assert "ExpiredTokenException" in caplog.text and "비밀" not in caplog.text

@@ -6,11 +6,11 @@ import pytest
 from pydantic import ValidationError
 
 from app.contracts import Scope
+from app.core.bedrock_limiter import BedrockQueueTimeout
 from app.proactivity import inbox as inbox_module
 from app.proactivity.grouping import MAX_ENTRIES, Match
 from app.proactivity.inbox import (
     ENDED_FOR,
-    MAX_ATTEMPTS,
     OPEN_FOR,
     PAYLOAD_RETENTION,
     STALE_AFTER,
@@ -21,17 +21,13 @@ from .conftest import NOW
 from .test_detection import (
     BROKEN,
     MODEL_ERROR,
-    OUTAGES,
-    PROBE,
-    REJECTED,
     TIMEOUT,
     ScriptedModel,
-    aws_error,
     http_error,
     no_wait,
     openai_error,
 )
-from .test_inbox import SCOPE, Clock, Stopped, judge, make_event, rows, says
+from .test_inbox import SCOPE, STOPPING_FAILURES, Clock, Stopped, judge, make_event, rows, says
 
 
 def answer(verdict="new", case=None, ended=False, reason="이유", **found):
@@ -205,27 +201,18 @@ def test_only_understood_notices_are_grouped(open_inbox):
     assert summary(inbox) == [["예정대로 진행"]]
 
 
-def test_failed_grouping_leaves_the_notice_as_its_own_case(open_inbox, url):
+@pytest.mark.parametrize(
+    "result", [BROKEN, answer("same", 0), answer("same", 2), answer("same", -1)]
+)
+def test_malformed_match_leaves_the_notice_as_its_own_case(open_inbox, url, result):
     inbox = open_inbox()
     add(inbox, "앞의 일", NEW)
-    inbox.receive([make_event("새 일", at="2030-04-08T12:00:00+09:00")])
-    judge(inbox, says("새 일"))
-    for _ in range(MAX_ATTEMPTS):
-        assert summary(inbox) == [["앞의 일"]]
-        group(inbox, BROKEN, BROKEN)
+    assert len(add(inbox, "새 일", result, at=NOW)) == 1
     assert summary(inbox) == [["새 일"], ["앞의 일"]]
-    assert rows(url)[1]["case_reason"] == "묶지 못함: 답의 형식이 틀림"
-    assert rows(url)[1]["outcome"] == Outcome.NEEDED
-
-
-@pytest.mark.parametrize("number", [0, 2, -1])
-def test_case_that_does_not_exist_is_not_used(open_inbox, number):
-    inbox = open_inbox()
-    add(inbox, "앞의 일", NEW)
-    add(inbox, "새 일", answer("same", number), at="2030-04-08T12:00:00+09:00")
-    assert summary(inbox) == [["앞의 일"]]
-    group(inbox, answer("same", 1))
-    assert summary(inbox) == [["앞의 일", "새 일"]]
+    latest = rows(url)[1]
+    assert latest["case_reason"] == "묶지 못함: 답의 형식이 틀림"
+    assert (latest["outcome"], latest["group_attempts"]) == (Outcome.NEEDED, 1)
+    assert group(open_inbox()) == []
 
 
 def test_new_case_does_not_need_a_number():
@@ -238,27 +225,34 @@ def test_answer_without_a_case_number_is_a_wrong_format(verdict):
         answer(verdict)
 
 
-def test_unavailable_model_leaves_notices_for_later(open_inbox, url, caplog):
+@pytest.mark.parametrize("error,reason", STOPPING_FAILURES)
+def test_stopped_batch_defers_only_unstarted_grouping(open_inbox, url, caplog, error, reason):
     inbox = open_inbox()
-    inbox.receive([make_event("비밀"), make_event("비밀", "2030-04-08T12:00:00+09:00")])
-    judge(inbox, says("비밀"), says("비밀"))
-    for _ in range(MAX_ATTEMPTS + 1):
-        group(inbox, aws_error("ExpiredTokenException"))
-    assert [(row["case_id"], row["group_attempts"]) for row in rows(url)] == [(None, 0)] * 2
-    assert "묶을 소식 2개를 남겨 둠: ExpiredTokenException" in caplog.text
-    assert "비밀" not in caplog.text
+    inbox.receive([make_event("비밀"), make_event("다음", at=NOW)])
+    judge(inbox, says("비밀"), says("다음"))
+    assert len(group(inbox, error)) == 1
+    first, waiting = rows(url)
+    assert first["case_id"] and first["group_attempts"] == 1
+    assert first["case_reason"] == f"묶지 못함: {reason}"
+    assert (waiting["case_id"], waiting["group_attempts"]) == (None, 0)
+    if reason == "모델 서비스 사용 불가":
+        assert "묶을 소식 1개를 남겨 둠" in caplog.text
+    assert "비밀" not in caplog.text and "synthetic-private" not in caplog.text
+
+    restarted = open_inbox()
+    assert judge(restarted) == 0
+    [prompt] = group(restarted, NEW)
+    assert "다음" in prompt and "비밀" in shown(prompt)
+    assert summary(restarted) == [["다음"], ["비밀"]]
+    assert group(restarted) == []
 
 
-@pytest.mark.parametrize(
-    "errors", [[REJECTED] * 2, [TIMEOUT] * 8, [http_error(500)] * 8] + [[e] * 4 for e in OUTAGES]
-)
-def test_unusable_model_leaves_notices_to_be_grouped_after_the_fix(open_inbox, url, errors):
+def test_queue_timeout_keeps_the_unsent_grouping_for_later(open_inbox, url):
     inbox = open_inbox()
     add(inbox, "진료 예약", NEW, at="2030-04-08T09:00:00+09:00")
     inbox.receive([make_event("진료 시각 변경", at="2030-04-08T10:00:00+09:00")])
     judge(inbox, says("진료 시각 변경"))
-    for _ in range(MAX_ATTEMPTS + 1):
-        assert len(group(inbox, *errors)) == len(errors)
+    assert len(group(inbox, BedrockQueueTimeout())) == 1
     assert (rows(url)[1]["case_id"], rows(url)[1]["group_attempts"]) == (None, 0)
 
     restarted = open_inbox()
@@ -269,34 +263,30 @@ def test_unusable_model_leaves_notices_to_be_grouped_after_the_fix(open_inbox, u
 
 
 @pytest.mark.parametrize(
-    "errors,reason,attempts",
+    "error,reason",
     [
-        ([REJECTED], "모델이 입력을 거절함", 1),
-        ([http_error(413)], "모델이 입력을 거절함", 1),
-        ([http_error(413, wrapped=True)], "모델이 입력을 거절함", 1),
-        ([openai_error(413)], "모델이 입력을 거절함", 1),
-        ([MODEL_ERROR] * 4, "모델이 응답하지 않음", MAX_ATTEMPTS),
-        ([http_error(500, wrapped=True)] * 4, "모델이 응답하지 않음", MAX_ATTEMPTS),
+        (http_error(413), "요청 크기 한도 초과"),
+        (http_error(413, wrapped=True), "요청 크기 한도 초과"),
+        (openai_error(413), "요청 크기 한도 초과"),
+        (MODEL_ERROR, "모델이 응답하지 않음"),
+        (TIMEOUT, "모델이 응답하지 않음"),
+        (http_error(500), "모델이 응답하지 않음"),
+        (http_error(500, wrapped=True), "모델이 응답하지 않음"),
     ],
 )
-def test_one_bad_notice_does_not_block_grouping_the_next(open_inbox, url, errors, reason, attempts):
+def test_grouping_continues_after_size_limit_or_no_response(open_inbox, url, error, reason):
     inbox = open_inbox()
     inbox.receive([make_event("첫째"), make_event("둘째", at="2030-04-08T12:00:00+09:00")])
     judge(inbox, says("첫째"), says("둘째"))
 
-    prompts = group(inbox, *errors, NEW, NEW)
-    assert prompts[-2] == PROBE[1][1]
-    assert "둘째" in prompts[-1]
+    before, after = group(inbox, error, NEW)
+    assert "첫째" in before and "둘째" in after
     first, second = rows(url)
-    assert second["case_id"] and second["group_attempts"] == 1
-    assert (first["case_id"] is None) == (attempts > 1)
-    for _ in range(attempts - 1):
-        group(open_inbox(), *errors, NEW)
-    first, last = rows(url)
-    assert first["case_id"] and first["group_attempts"] == attempts
+    assert first["case_id"] and second["case_id"] and first["case_id"] != second["case_id"]
+    assert first["group_attempts"] == second["group_attempts"] == 1
     assert first["case_reason"] == f"묶지 못함: {reason}"
-    assert first["case_id"] != second["case_id"] == last["case_id"]
-    assert first["outcome"] == last["outcome"] == Outcome.NEEDED
+    assert first["outcome"] == second["outcome"] == Outcome.NEEDED
+    assert group(open_inbox()) == []
 
 
 def test_restart_continues_with_what_was_not_grouped(open_inbox):
