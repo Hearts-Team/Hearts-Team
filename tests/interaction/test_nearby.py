@@ -210,6 +210,14 @@ def test_shows_named_places_without_the_device_location(send):
     assert [(p.name, p.distance_m) for p in shown.places] == [("가상역 2호선", None)]
 
 
+def test_asking_for_a_place_replaces_the_earlier_search(send):
+    around, chosen = [], []
+    send.return_value = found(place("가상 카페", *HERE, place_url="https://place.map.kakao.com/1"))
+    call(AsyncMock(return_value=HERE), around.append, query="카페")
+    show("가상역", found=chosen.append)
+    assert around[0].merged(chosen[0]) is chosen[0]
+
+
 def test_two_searches_share_one_location_request(send):
     locate = AsyncMock(return_value=HERE)
     send.return_value = found()
