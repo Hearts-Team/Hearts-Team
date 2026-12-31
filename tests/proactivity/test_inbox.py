@@ -228,6 +228,26 @@ def test_cancel_only_allows_a_later_first_send(open_inbox, url, sent):
     assert judge(open_inbox(), OK) == (0 if sent else 1)
 
 
+def test_failed_write_after_send_only_closes_the_previous_attempt(open_inbox, url):
+    inbox = open_inbox()
+    inbox.receive([make_event()])
+
+    def fail_update(conn, cursor, statement, params, context, many):
+        if context.isupdate:
+            raise sa.exc.OperationalError("write", {}, Exception())
+
+    sa.event.listen(inbox._engine, "before_cursor_execute", fail_update)
+    try:
+        with pytest.raises(sa.exc.OperationalError):
+            judge(inbox, http_error(429))
+    finally:
+        sa.event.remove(inbox._engine, "before_cursor_execute", fail_update)
+    assert rows(url)[0]["outcome"] is None
+    assert judge(inbox, OK) == 0
+    (row,) = rows(url)
+    assert row["outcome"] == Outcome.UNKNOWN and row["attempts"] == 1
+
+
 def test_attempts_left_by_an_older_version_are_not_sent_again(open_inbox, url):
     previous = make_event()
     open_inbox().receive([previous, make_event("새 소식", at=NOW)])

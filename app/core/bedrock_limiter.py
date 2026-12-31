@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 
+from .budget import BudgetExceeded
 from .config import (
     BEDROCK_CONCURRENCY,
     BEDROCK_IDLE_RESET,
@@ -375,7 +376,11 @@ def shared_limiter() -> BedrockLimiter:
     loop = asyncio.get_running_loop()
     limiter = getattr(loop, "_hearts_bedrock_limiter", None)
     if limiter is None:
-        mode = Allocation(os.getenv("HEARTS_LLM_ALLOCATION", "shared"))
+        try:
+            mode = Allocation(os.getenv("HEARTS_LLM_ALLOCATION", "shared"))
+        except ValueError:
+            # 잘못된 배정 설정은 모델 요청을 만들기 전의 정책 보류다.
+            raise BudgetExceeded("policy_unavailable") from None
         limiter = BedrockLimiter(policy=Policy(mode))
         setattr(loop, "_hearts_bedrock_limiter", limiter)
     return limiter

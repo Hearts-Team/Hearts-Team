@@ -302,6 +302,23 @@ def test_queue_timeout_leaves_unsent_mail_pending(open_inbox, converse, monkeypa
     assert converse.call_count == 1 and rows(url)[0]["outcome"] == Outcome.NEEDED
 
 
+def test_invalid_allocation_keeps_the_first_mail_send_available(
+    open_inbox, converse, monkeypatch, url
+):
+    inbox = inbox_with(open_inbox, 1)
+
+    async def scenario():
+        monkeypatch.setenv("HEARTS_LLM_ALLOCATION", "unknown")
+        usage = await inbox.judge(create_bedrock_model())
+        assert usage.summary() is None and not converse.called
+        assert rows(url)[0]["outcome"] is None
+        monkeypatch.setenv("HEARTS_LLM_ALLOCATION", "shared")
+        await inbox.judge(create_bedrock_model())
+
+    asyncio.run(scenario())
+    assert converse.call_count == 1 and rows(url)[0]["outcome"] == Outcome.NEEDED
+
+
 def test_usage_goes_to_the_run_that_is_already_counting(open_inbox, converse):
     inbox = inbox_with(open_inbox, 1)
 

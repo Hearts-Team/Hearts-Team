@@ -455,6 +455,9 @@ class Booking:
         self._reading_locks: WeakValueDictionary[tuple[Scope, UUID], asyncio.Lock] = (
             WeakValueDictionary()
         )
+        # 전송한 판단의 종료 기록만 쓰지 못한 경우에 한한다. 발췌나 모델 답은 담지 않는다.
+        self._unsaved_reads: dict[UUID, tuple[str, int, datetime]] = {}
+        self._unsaved_reviews: dict[tuple[UUID, UUID, UUID], datetime] = {}
         # 일정을 고친 사용자. 기다리던 접수를 언제 다시 볼지 고친 내용으로 새로 정한다.
         self._edited: set[Scope] = set()
         self.providers = CheckProviders(
@@ -1075,6 +1078,16 @@ class Booking:
             # 같은 접수의 동시 재요청만 기다린다. 다른 알림의 모델 대기는 서로 독립이다.
             async with self._reading_locks.setdefault((owner, nid), asyncio.Lock()):
                 receipts = await asyncio.to_thread(self.store.receive, owner, nid)
+                pending = self._unsaved_reads.get(nid)
+                if pending and not receipts and pending[2] > now():
+                    prior_digest, status, expires = pending
+                    if prior_digest != digest:
+                        raise HTTPException(409, "같은 요청 ID에 다른 알림을 보낼 수 없습니다.")
+                    failed = _reading(nid, digest, notice.occurred_at, None).model_copy(
+                        update={"revision": _failed_read(nid, status), "expires_at": expires}
+                    )
+                    receipts = await asyncio.to_thread(self.store.receive, owner, nid, (failed,))
+                self._unsaved_reads.pop(nid, None)
                 try:
                     with observe_submission() as submitted:
                         new = () if receipts else await self._accept(owner, notice, nid, digest)
@@ -1100,7 +1113,14 @@ class Booking:
                     )
                     failed = _reading(nid, digest, notice.occurred_at, None)
                     failed = failed.model_copy(update={"revision": _failed_read(nid, status)})
-                    await asyncio.to_thread(self.store.receive, owner, nid, (failed,))
+                    self._unsaved_reads[nid] = (digest, status, failed.expires_at)
+                    try:
+                        await asyncio.to_thread(self.store.receive, owner, nid, (failed,))
+                    except _REVIEW_ERRORS:
+                        if isinstance(error, asyncio.CancelledError):
+                            raise error from None
+                        raise UnconfirmedRead from None
+                    self._unsaved_reads.pop(nid, None)
                     if isinstance(error, (asyncio.CancelledError, HTTPException)):
                         raise
                     raise UnconfirmedRead from None
@@ -1125,6 +1145,11 @@ class Booking:
     async def _review_once(
         self, owner: Scope, receipt: Receipt, timeout: float | None = None, *, announce: bool = True
     ) -> None:
+        key = (account_id(owner), receipt.event_id, receipt.revision)
+        if key in self._unsaved_reviews:
+            await asyncio.to_thread(self.store.reviewed, owner, receipt, None)
+            self._unsaved_reviews.pop(key, None)
+            return
         try:
             with observe_submission() as submitted:
                 async with asyncio.timeout(timeout):
@@ -1133,7 +1158,14 @@ class Booking:
             # 모델 대기 중 취소나 응답 뒤 저장 실패를 다음 모델 판단으로 넘기지 않는다.
             if not submitted.attempted and not isinstance(error, Unanswered):
                 raise
-            await asyncio.to_thread(self.store.reviewed, owner, receipt, None)
+            self._unsaved_reviews[key] = receipt.expires_at
+            try:
+                await asyncio.to_thread(self.store.reviewed, owner, receipt, None)
+            except _REVIEW_ERRORS:
+                if isinstance(error, asyncio.CancelledError):
+                    raise error from None
+                raise
+            self._unsaved_reviews.pop(key, None)
             if isinstance(error, asyncio.CancelledError) or not announce:
                 raise
             logger.warning("전송한 예약 판단을 확인하지 못해 같은 입력의 재질문을 중단했습니다.")
@@ -1146,6 +1178,9 @@ class Booking:
             logger.warning("접수한 알림의 판단을 뒤로 미뤘습니다.")
 
     async def review_due(self):
+        at = now()
+        self._unsaved_reads = {k: v for k, v in self._unsaved_reads.items() if v[2] > at}
+        self._unsaved_reviews = {k: v for k, v in self._unsaved_reviews.items() if v > at}
         # 조회하는 사이 또 고친 것은 다음 차례에 본다.
         edited, self._edited = self._edited, set()
         try:
@@ -1165,6 +1200,9 @@ class Booking:
                     with using(self._usage()):
                         await self._review_once(owner, receipt)
             except _REVIEW_ERRORS:
+                if (account_id(owner), receipt.event_id, receipt.revision) in self._unsaved_reviews:
+                    logger.warning("예약 판단의 종료 기록만 다시 시도합니다.")
+                    continue
                 logger.warning("예약 제안 재확인을 연기했습니다.")
                 wait = timedelta(minutes=1 if receipt.periods.windows else 10)
                 await asyncio.to_thread(self.store.reviewed, owner, receipt, now() + wait)

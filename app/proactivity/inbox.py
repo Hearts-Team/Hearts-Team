@@ -197,6 +197,8 @@ class Case:
 
 # 뜻을 파악한 소식만 묶는다. 필요 없는 소식도 넣어야 그 일이 어디까지 진행됐고 끝났는지 알 수 있다.
 GROUPED = (Outcome.NEEDED, Outcome.NOT_NEEDED)
+# 모델의 설명(case_reason)은 보관 기한이 짧다. 이 표시는 서버가 정한 상태만 담는다.
+GROUP_UNCONFIRMED = "사건 연결 미확인"
 
 
 def _record(row) -> Record:
@@ -297,6 +299,7 @@ def _apart(reason: UnknownReason, attempts: int) -> dict[str, object]:
     return {
         "case_id": uuid4(),
         "group_attempts": attempts,
+        "reason": GROUP_UNCONFIRMED,
         "case_reason": f"묶지 못함: {reason.value}",
         "ended": False,
     }
@@ -308,6 +311,9 @@ class Inbox:
         self._now = now
         self._judging = asyncio.Lock()
         self._grouping = asyncio.Lock()
+        # 전송 후 쓰기 실패 시 다음 주기는 미확인 처리만 한다. 원문이나 답은 보관하지 않는다.
+        self._unsaved_judgments: set[UUID] = set()
+        self._unsaved_groups: set[UUID] = set()
 
     def receive(self, events: Iterable[Event]) -> int:
         """처음 받은 소식만 저장하고 그 수를 돌려준다.
@@ -407,12 +413,15 @@ class Inbox:
                 .where(notices.c.outcome.is_(None))
                 .order_by(notices.c.received_at, notices.c.occurred_at)
             ).all()
+        self._unsaved_judgments.intersection_update(pending)
         with track_usage() as usage:
             for index, event_id in enumerate(pending):
                 # 모델의 답을 기다리는 동안 DB 연결을 붙잡지 않도록 읽기와 저장을 따로 한다.
                 if (loaded := self._load(event_id)) is None:
                     continue
                 event, attempts = loaded
+                if event_id in self._unsaved_judgments:
+                    attempts = 1
                 cancelled = None
                 try:
                     with observe_submission() as submitted:
@@ -444,12 +453,15 @@ class Inbox:
                         "reason": UnknownReason.UNAVAILABLE.value,
                     }
                     stop = True
+                if submitted.attempted:
+                    self._unsaved_judgments.add(event_id)
                 with self._engine.begin() as conn:
                     conn.execute(
                         notices.update()
                         .where(notices.c.event_id == event_id, notices.c.outcome.is_(None))
                         .values(**result)
                     )
+                self._unsaved_judgments.discard(event_id)
                 if cancelled is not None:
                     raise cancelled
                 if stop:
@@ -474,6 +486,7 @@ class Inbox:
         # 이전 버전에서 이미 시도하고 결과를 확정하지 못한 판단도 다시 보내지 않는다.
         if attempts:
             return {
+                "attempts": attempts,
                 "judged_at": self._now(),
                 "outcome": Outcome.UNKNOWN,
                 "reason": UnknownReason.NO_RESPONSE.value,
@@ -519,6 +532,7 @@ class Inbox:
                 .where(notices.c.outcome.in_(GROUPED), notices.c.case_id.is_(None))
                 .order_by(notices.c.occurred_at, notices.c.received_at)
             ).all()
+        self._unsaved_groups.intersection_update(pending)
         with track_usage() as usage:
             for index, event_id in enumerate(pending):
                 with self._engine.connect() as conn:
@@ -532,7 +546,10 @@ class Inbox:
                 cancelled = None
                 try:
                     with observe_submission() as submitted:
-                        result = await self._group_one(row, candidates, model, sleep)
+                        if event_id in self._unsaved_groups:
+                            result = _apart(UnknownReason.NO_RESPONSE, 1)
+                        else:
+                            result = await self._group_one(row, candidates, model, sleep)
                     stop = submitted.rejected
                 except asyncio.CancelledError as error:
                     if not submitted.attempted:
@@ -550,9 +567,12 @@ class Inbox:
                         break
                     result = _apart(UnknownReason.UNAVAILABLE, 1)
                     stop = True
+                if submitted.attempted:
+                    self._unsaved_groups.add(event_id)
                 with self._engine.begin() as conn:
                     if not stop and self._open_cases(conn, row) != candidates:
                         # 기다리는 동안 지운 계정의 내용이 답의 이유에 남아 있을 수 있다.
+                        self._unsaved_groups.discard(event_id)
                         continue
                     if case_id := result.get("case_id"):
                         last = sa.select(sa.func.max(notices.c.case_order))
@@ -563,6 +583,7 @@ class Inbox:
                         .where(notices.c.event_id == event_id, notices.c.case_id.is_(None))
                         .values(**result)
                     )
+                self._unsaved_groups.discard(event_id)
                 if cancelled is not None:
                     raise cancelled
                 if stop:

@@ -79,11 +79,47 @@ def _format_problem(error: Exception | None, schema: type[BaseModel]) -> str:
     return "형식 확인 불가"
 
 
+def _conflicting_output(raw, schema: type[BaseModel]) -> bool:
+    """SDK가 첫 호출만 파싱해도 미완료·거절·복수 호출을 정상 판단으로 쓰지 않는다."""
+    meta = raw.response_metadata
+    if (
+        meta.get("incomplete_details") is not None
+        or meta.get("normalized_finish_reason") == "refusal"
+        or getattr(raw, "additional_kwargs", {}).get("refusal") is not None
+        or getattr(raw, "invalid_tool_calls", None)
+    ):
+        return True
+    calls = getattr(raw, "tool_calls", ())
+    if calls and (len(calls) != 1 or calls[0].get("name") != schema.__name__):
+        return True
+    content = getattr(raw, "content", None)
+    if not isinstance(content, list):
+        return False
+    blocks = [
+        block
+        for block in content
+        if isinstance(block, dict)
+        and block.get("type") not in ("text", "reasoning", "reasoning_content")
+    ]
+    if len(blocks) != 1 or blocks[0].get("name") != schema.__name__:
+        return True
+    block = blocks[0]
+    if meta.get("status") == "completed":
+        return (
+            block.get("type") != "function_call"
+            or block.get("status") != "completed"
+            or not calls
+            or block.get("call_id") != calls[0].get("id")
+        )
+    return block.get("type") != "tool_use" or not calls or block.get("id") != calls[0].get("id")
+
+
 def _checked[T: BaseModel](reply, schema: type[T]) -> T | StructuredFailure:
     # SDK가 일부를 파싱했다 해도 종료 근거를 먼저 확인한다.
     if not isinstance(reply, dict):
         return StructuredFailure.NO_RESPONSE
-    meta = getattr(reply.get("raw"), "response_metadata", None)
+    raw = reply.get("raw")
+    meta = getattr(raw, "response_metadata", None)
     if not isinstance(meta, dict):
         return StructuredFailure.NO_RESPONSE
     stop, status = meta.get("stopReason"), meta.get("status")
@@ -93,6 +129,8 @@ def _checked[T: BaseModel](reply, schema: type[T]) -> T | StructuredFailure:
         (stop in ("tool_use", "end_turn", "stop_sequence") and status is None)
         or (status == "completed" and stop is None)
     ):
+        return StructuredFailure.NO_RESPONSE
+    if _conflicting_output(raw, schema):
         return StructuredFailure.NO_RESPONSE
     value, error = reply.get("parsed"), reply.get("parsing_error")
     if isinstance(value, schema) and error is None:

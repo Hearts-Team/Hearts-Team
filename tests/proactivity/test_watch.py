@@ -30,7 +30,7 @@ from app.proactivity.watch import (
 
 from .conftest import NOW
 from .test_detection import BROKEN, REJECTED, THROTTLED, TIMEOUT, ScriptedModel, http_error, no_wait
-from .test_grouping import NEW, add, answer, shown
+from .test_grouping import NEW, add, answer, group, shown
 from .test_inbox import SCOPE, Clock, judge, make_event, says
 
 HOUR = timedelta(hours=1)
@@ -299,6 +299,39 @@ def test_queue_timeout_leaves_the_unsent_comparison_for_later(inbox, watcher):
     assert compare(watcher) == []
 
 
+def test_compare_write_failure_does_not_repeat_the_judgment(inbox, watcher, monkeypatch):
+    plan("가", TOMORROW)(inbox)
+    plan("나", TOMORROW, NEW)(inbox)
+
+    def fail(*args, **kwargs):
+        raise sa.exc.OperationalError("write", {}, Exception())
+
+    with monkeypatch.context() as blocked:
+        blocked.setattr(watcher, "_save", fail)
+        with pytest.raises(sa.exc.OperationalError):
+            compare(watcher, THROTTLED)
+    assert not found(watcher) and not compare(watcher)
+    assert [verdict for _, verdict, *_ in found(watcher)] == [Verdict.UNSURE]
+
+
+def test_group_write_failure_keeps_a_separate_case_without_resending(inbox):
+    inbox.receive([make_event()])
+    assert judge(inbox, says("견적서")) == 1
+
+    def fail_update(conn, cursor, statement, params, context, many):
+        if context.isupdate:
+            raise sa.exc.OperationalError("write", {}, Exception())
+
+    sa.event.listen(inbox._engine, "before_cursor_execute", fail_update)
+    try:
+        with pytest.raises(sa.exc.OperationalError):
+            group(inbox, THROTTLED)
+    finally:
+        sa.event.remove(inbox._engine, "before_cursor_execute", fail_update)
+    assert group(inbox) == []
+    assert len(inbox.cases(SCOPE.user_id, SCOPE.assistant_id)) == 1
+
+
 def test_account_removed_while_waiting_leaves_nothing(inbox, watcher, url):
     plan("가", TOMORROW)(inbox)
     plan("나", TOMORROW, NEW)(inbox)
@@ -474,6 +507,26 @@ def test_nothing_is_missing_until_every_notice_is_read(inbox, watcher, clock):
     judge(inbox, says("견적서"))
     check_time(watcher)
     assert found(watcher) == []
+
+
+@pytest.mark.parametrize("stage", ["judge", "group"])
+def test_unconfirmed_reply_does_not_prove_it_was_missing(inbox, watcher, clock, stage):
+    add(inbox, "견적 부탁", at=NOW, facts=WAITING)
+    inbox.receive([make_event("견적서", at=NOW + DAY)])
+    if stage == "judge":
+        assert judge(inbox, THROTTLED) == 1
+    else:
+        assert judge(inbox, says("견적서")) == 1
+        assert len(group(inbox, THROTTLED)) == 1
+    assert judge(inbox) == 0 and not group(inbox)
+    clock.now = NOW + 3 * DAY
+    check_time(watcher)
+    assert found(watcher) == []
+
+    # 이후에 시작한 다른 대기는 과거의 미확인 소식과 무관하다.
+    add(inbox, "서류 요청", NEW, at=NOW + DAY + HOUR, facts=WAITING)
+    check_time(watcher)
+    assert found(watcher) == [(Kind.MISSING, Verdict.RAISED, "서류 요청", None)]
 
 
 # 저장

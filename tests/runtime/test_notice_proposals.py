@@ -148,7 +148,10 @@ def test_nothing_to_help_with_stays_silent(proxy, live, api, reason):
         assert not live[0].messages
 
 
-def test_an_unconfirmed_read_keeps_the_failure_without_resending(proxy, live, api):
+@pytest.mark.parametrize("fail_write", [False, True])
+def test_an_unconfirmed_read_keeps_the_failure_without_resending(
+    proxy, live, api, monkeypatch, fail_write
+):
     sent, replies = api
     at = soon(3)
     with shared_client(proxy) as client:
@@ -157,10 +160,22 @@ def test_an_unconfirmed_read_keeps_the_failure_without_resending(proxy, live, ap
         text = f"{spoken(at)} 도예 수업"
         body = _notice(_device(client, owner), text)
         replies.append({"status_code": 401, "json": {"error": {"message": "expired"}}})
-        failed = submit(client, owner, body)
+        with monkeypatch.context() as blocked:
+            if fail_write:
+                store = client.app_state["booking"].store
+                receive = store.receive
+
+                def refuse_write(scope, nid, items=()):
+                    if items:
+                        raise sa.exc.OperationalError("write", {}, Exception())
+                    return receive(scope, nid)
+
+                blocked.setattr(store, "receive", refuse_write)
+            failed = submit(client, owner, body)
         assert failed.status_code == 503 and "도예" not in failed.text
         # 같은 ID로 재접수해도 실패 결과만 돌려준다. 다른 본문으로 바꾸면 거부한다.
         replies.extend([reads("도예 수업", starts=at), judges()])
+        assert submit(client, owner, body | {"excerpt": text + " 변경"}).status_code == 409
         assert submit(client, owner, body).status_code == 503
         assert submit(client, owner, body | {"excerpt": text + " 안내"}).status_code == 409
         assert len(sent) == 1 and not offered(client, owner)
@@ -218,7 +233,10 @@ def test_calendar_error_before_read_leaves_first_send_available(
         assert len(sent) == 1 and not replies
 
 
-def test_failed_offer_after_background_judgment_ends_the_review(proxy, live, api, monkeypatch):
+@pytest.mark.parametrize("fail_close", [False, True])
+def test_failed_offer_after_background_judgment_ends_the_review(
+    proxy, live, api, monkeypatch, fail_close
+):
     sent, replies = api
     at = soon(3)
     with shared_client(proxy) as client:
@@ -237,8 +255,18 @@ def test_failed_offer_after_background_judgment_ends_the_review(proxy, live, api
         write = Mock(side_effect=sa.exc.OperationalError("stop", {}, Exception()))
         with monkeypatch.context() as blocked:
             blocked.setattr(store, "offer", write)
+            if fail_close:
+                blocked.setattr(
+                    store,
+                    "reviewed",
+                    Mock(side_effect=sa.exc.OperationalError("close", {}, Exception())),
+                )
             review(client)
         write.assert_called_once()
+        if fail_close:
+            (pending,) = store.receive(scope, event_id)
+            assert pending.review_at == waiting.review_at
+            review(client)
         (closed,) = store.receive(scope, event_id)
         assert closed.review_at is None and len(sent) == 2 and not replies
 

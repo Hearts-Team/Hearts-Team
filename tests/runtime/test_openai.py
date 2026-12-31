@@ -299,23 +299,37 @@ def test_openai_mail_outage_does_not_repeat_or_change_the_next_request(client, a
     assert summary.estimated_cost_usd is None
 
 
-def test_incomplete_mail_rejects_a_parseable_answer_but_counts_usage(client, api, monkeypatch):
+@pytest.mark.parametrize(
+    "fault", ["envelope", "incomplete", "in_progress", "details", "refusal", "duplicate", "invalid"]
+)
+def test_incomplete_mail_rejects_a_parseable_answer_but_counts_usage(
+    client, api, monkeypatch, fault
+):
     from app.proactivity.detection import Meaning, UnknownReason, ask, track_usage
 
     monkeypatch.setenv("HEARTS_LLM_MODELS", '{"mail_classify":"openai"}')
     sent, responses = api
-    responses.append(
-        response(
-            call("Meaning", steering=False, needed=True, what="일정", clues="", deadline=None),
-            status="incomplete",
-            incomplete_details={"reason": "max_output_tokens"},
-        )
-    )
+    choice = call("Meaning", steering=False, needed=True, what="일정", clues="", deadline=None)
+    if fault in ("envelope", "details"):
+        status = "incomplete" if fault == "envelope" else "completed"
+        reply = response(choice, status=status, incomplete_details={"reason": "max_output_tokens"})
+    elif fault == "refusal":
+        refused = message("") | {"content": [{"type": "refusal", "refusal": "offline"}]}
+        reply = response(refused, choice)
+    elif fault in ("duplicate", "invalid"):
+        other = choice | {"id": "fc_2", "call_id": "call_2"}
+        if fault == "invalid":
+            other["arguments"] = "{"
+        reply = response(choice, other)
+    else:
+        reply = response(choice | {"status": fault})
+    responses.append(reply)
 
     async def classify():
         with track_usage() as usage:
             result = await ask(None, Meaning, [("human", "일정")])
-            assert result is UnknownReason.CUT_OFF
+            expected = UnknownReason.CUT_OFF if fault == "envelope" else UnknownReason.NO_RESPONSE
+            assert result is expected
         return usage.summary()
 
     summary = asyncio.run(classify())

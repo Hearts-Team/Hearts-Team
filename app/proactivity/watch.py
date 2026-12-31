@@ -35,10 +35,12 @@ from .detection import (
     track_usage,
 )
 from .inbox import (
+    GROUP_UNCONFIRMED,
     GROUPED,
     STALE_AFTER,
     Case,
     Inbox,
+    Outcome,
     Record,
     notices,
     signals,
@@ -84,6 +86,7 @@ class Problem:
     detail: str
     at: datetime | None = None
     sure: bool = True
+    waiting_since: datetime | None = None
 
     @property
     def basis(self) -> str:
@@ -181,7 +184,16 @@ def _find(
             things = ", ".join(wait.awaiting for wait in waits)
             key = _key(Kind.MISSING, case.case_id, until)
             detail = f"{local(until)}까지 와야 함: {things}"
-            yield Problem(key, Kind.MISSING, own, waits[-1], None, detail, until)
+            yield Problem(
+                key,
+                Kind.MISSING,
+                own,
+                waits[-1],
+                None,
+                detail,
+                until,
+                waiting_since=min(w.occurred_at for w in waits),
+            )
     if not planned:
         return
     planned.sort(key=lambda plan: (plan[0], plan[1].starts))
@@ -229,6 +241,7 @@ class Watcher:
         self._now = now
         self._inbox = Inbox(engine, now)
         self._comparing = asyncio.Lock()
+        self._unsaved_comparisons: set[tuple[str, str]] = set()
 
     def _people(self, *conditions) -> Sequence[tuple[UUID, UUID]]:
         query = sa.select(notices.c.user_id, notices.c.assistant_id).distinct()
@@ -293,12 +306,17 @@ class Watcher:
                     verdict = Verdict.RAISED if problem.sure else Verdict.UNSURE
                     self._save(problem, verdict=verdict, reason=problem.detail, attempts=0)
         # 모델을 부를 수 없어도 위의 문제는 모두 남도록 LLM이 필요한 것은 나중에 한다.
+        self._unsaved_comparisons.intersection_update((p.key, p.basis) for _, p, _ in clashes)
         with track_usage() as usage:
             for person, problem, row in clashes:
+                identity = (problem.key, problem.basis)
                 cancelled = None
                 try:
                     with observe_submission() as submitted:
-                        result = await self._judge(problem, row, model, sleep)
+                        if identity in self._unsaved_comparisons:
+                            result = self._unsure(problem, UnknownReason.NO_RESPONSE)
+                        else:
+                            result = await self._judge(problem, row, model, sleep)
                     stop = submitted.rejected
                 except asyncio.CancelledError as error:
                     if not submitted.attempted:
@@ -312,6 +330,8 @@ class Watcher:
                         break
                     result = self._unsure(problem, UnknownReason.UNAVAILABLE)
                     stop = True
+                if submitted.attempted:
+                    self._unsaved_comparisons.add(identity)
                 left = _find(self._inbox.cases(*person), now, mode="untimed")
                 # 분 단위 키가 겹치면 open과 같이 마지막 문제를 쓴다.
                 current = None
@@ -321,6 +341,7 @@ class Watcher:
                 # 기다리는 동안 계정 연결을 끊었거나 일정이 바뀌었으면 저장하지 않는다.
                 if current is not None and current.basis == problem.basis:
                     self._save(problem, **result)
+                self._unsaved_comparisons.discard(identity)
                 if cancelled is not None:
                     raise cancelled
                 if stop:
@@ -372,14 +393,31 @@ class Watcher:
             problems = [p for p in timed if p.at and p.at <= now]
             saved = self._saved(problems)
             collected = None
+            last_unknown = None
             if any(p.kind is Kind.MISSING and p.key not in saved for p in problems):
                 collected = collected_until(*person)
                 if self.unfinished(person):
                     collected = None
+                elif collected is not None:
+                    # 전송 후 미확인으로 닫힌 소식도 기다리던 답장일 수 있다.
+                    with self._engine.connect() as conn:
+                        last_unknown = conn.scalar(
+                            sa.select(sa.func.max(notices.c.occurred_at)).where(
+                                notices.c.user_id == person[0],
+                                notices.c.assistant_id == person[1],
+                                notices.c.occurred_at <= now,
+                                (notices.c.outcome == Outcome.UNKNOWN)
+                                | (notices.c.reason == GROUP_UNCONFIRMED),
+                            )
+                        )
             for problem in problems:
                 if problem.key in saved:
                     continue
-                if problem.kind is Kind.MISSING and (collected is None or collected < problem.at):
+                if problem.kind is Kind.MISSING and (
+                    collected is None
+                    or collected < problem.at
+                    or (last_unknown is not None and last_unknown >= problem.waiting_since)
+                ):
                     logger.info("소식을 모두 확인하지 못해 오지 않았다는 판단을 미룸")
                     continue
                 self._save(problem, verdict=Verdict.RAISED, reason=problem.detail, attempts=0)
