@@ -417,6 +417,14 @@ def test_device_without_permission_is_never_asked(client, send, monkeypatch):
     assert "location_request" not in client.get(path).json()
 
 
+def test_chat_that_needs_no_map_gets_none(client, send, monkeypatch):
+    _, path = begin(client, monkeypatch, AIMessage(content="푹 쉬세요."), location=True)
+    result = wait_for_run(client, path, "completed")
+    assert "nearby_map" not in result
+    assert "event: location_request\n" not in client.get(path + "/events").text
+    send.assert_not_awaited()
+
+
 def test_kakao_categories_are_known_codes():
     assert kakao_local.CATEGORIES["카페"] == "CE7"
     assert all(len(code) == 3 for code in kakao_local.CATEGORIES.values())
