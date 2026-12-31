@@ -173,7 +173,7 @@ async def choose(
     prompt = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
     message = HumanMessage(content=prompt)
     if screen.image_jpeg is not None:
-        if not tracker.routes or not tracker.routes.uses_openai(ModelRole.TOOL_SELECT):
+        if not tracker.routes or not tracker.routes.uses_openai(ModelRole.MOBILE_PLAN):
             raise ValueError("이 모델에서 화면 이미지를 사용할 수 없습니다.")
         rules += VISION_RULES
         message = HumanMessage(
@@ -186,7 +186,7 @@ async def choose(
             ]
         )
     choice = await gateway.structured(
-        role=ModelRole.TOOL_SELECT,
+        role=ModelRole.MOBILE_PLAN,
         context=tracker,
         schema=VisualChoice if screen.image_jpeg is not None else Choice,
         messages=[

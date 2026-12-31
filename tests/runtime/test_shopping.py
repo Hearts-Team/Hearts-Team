@@ -6,6 +6,7 @@ import logging
 
 import pytest
 
+from app.core.config import OPENAI_MODEL_ID
 from app.interaction import shopping
 from app.runtime import router, runs
 
@@ -69,7 +70,11 @@ def shop(proxy, engine, api, monkeypatch):
         yield lambda body: client.post(PATH, headers=headers, json=body), client, headers
 
 
-def test_model_sees_the_request_and_page_but_only_current_numbers_identify_products(shop, api):
+def test_model_sees_the_request_and_page_but_only_current_numbers_identify_products(
+    shop, api, monkeypatch, run_logs
+):
+    monkeypatch.setenv("HEARTS_MAIN_MODEL", "auto")
+    monkeypatch.setenv("HEARTS_LLM_MODELS", '{"tool_select":"luna"}')
     step, client, headers = shop
     sent, replies = api
     goal = "쓱닷컴에서 만 원 이하 300mL 이상 바디워시를 찾아 줘"
@@ -97,6 +102,8 @@ def test_model_sees_the_request_and_page_but_only_current_numbers_identify_produ
         assert result.json() == choice
 
     assert len(sent) == len(steps)
+    assert [req["model"] for req in sent] == [OPENAI_MODEL_ID] * len(steps)
+    assert [e["role"] for e in run_logs() if e["stage"] == "llm"] == ["mobile_plan"] * len(steps)
     for request, (body, _) in zip(sent, steps, strict=True):
         seen = evidence(request)
         units = [r.pop("won_per_100ml") for r in seen["rows"]]

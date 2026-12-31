@@ -136,6 +136,7 @@ class ModelRole(StrEnum):
     MEMORY_SELECT = "memory_select"
     MEMORY_EXTRACT = "memory_extract"
     BROWSER_PLAN = "browser_plan"
+    MOBILE_PLAN = "mobile_plan"
     MAIL_CLASSIFY = "mail_classify"
     MAIL_GROUP = "mail_group"
     MAIL_COMPARE = "mail_compare"
@@ -206,13 +207,14 @@ class ModelRoutes(BaseModel):
             else mode == "openai" and not legacy and automatic_routing()
         )
         if automatic:
-            # 상위 대화는 OpenAI 안에서만 전환한다. 기억과 전화는 별도 검증 전까지 Terra.
+            # 상위 대화의 추론·종합은 고정하고, 나머지 전문 역할은 명시한 모델을 우선한다.
             for role in (ModelRole.REASON, ModelRole.SYNTHESIZE):
                 if overrides.setdefault(role, "openai") != "openai":
                     raise ValueError(f"auto의 {role} 모델은 openai로 고정됩니다.")
             for role in (
                 ModelRole.MEMORY_SELECT,
                 ModelRole.MEMORY_EXTRACT,
+                ModelRole.MOBILE_PLAN,
                 ModelRole.PHONE_DRAFT,
                 ModelRole.PROPOSE,
                 ModelRole.NOTICE_READ,
