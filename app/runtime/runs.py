@@ -72,7 +72,7 @@ from app.memory import conversation
 from app.memory.evidence import Evidence, MemoryChanged, MemoryInput
 from app.memory.store import MemoryStore
 
-from . import chat_preferences, file_tools, planner
+from . import chat_preferences, file_tools, mail_notices, planner
 from .check_end import build_closed_check, confirmed_close
 from .check_execution import (
     CheckExecution,
@@ -578,6 +578,7 @@ class Run:
         record_start: datetime | None = None,
         previous_visit: tuple[UUID, str] | None = None,
         chat_round: UUID | None = None,
+        read_mail_notices: mail_notices.Read | None = None,
     ):
         task = (
             tool_read.task
@@ -589,6 +590,7 @@ class Run:
         run_id = prior.run_id if prior else uuid4()
         self._setup(run_id, task, mode, voice_character if voice else None, phone, storage)
         self.read_loop = read_loop
+        self.read_mail_notices = read_mail_notices
         self.tool_read = tool_read
         self.queued = queued
         self.decision_7c = decision_7c
@@ -648,6 +650,7 @@ class Run:
         storage: Storage | None,
     ) -> None:
         self.read_loop = False
+        self.read_mail_notices: mail_notices.Read | None = None
         self.tool_read: PlaygroundRead | None = None
         self.recorder: Callable[..., None] | None = None
         self.queued = False
@@ -1942,6 +1945,9 @@ class Run:
                     tools.extend(preferences)
                     rules.append(chat_preferences.RULES)
             return tools, rules
+        if self.mode != "mock" and self.read_mail_notices:
+            rules.append(mail_notices.RULES)
+            tools.append(mail_notices.mail_notices_tool(self.read_mail_notices))
         if self._file_input:
             rules.append(file_tools.RULES)
             tools.extend(self._file_input.specs(self.task, self.trace.stop_requested.is_set))
@@ -3499,7 +3505,11 @@ async def _restore_proposal(run: Run, checks: "CheckRequests", read_by: float) -
 
 
 async def restore_runs(
-    storage: Storage, phone: PhoneService | None, *, checks: "CheckRequests | None" = None
+    storage: Storage,
+    phone: PhoneService | None,
+    *,
+    checks: "CheckRequests | None" = None,
+    mail_notices_for: Callable[[Scope], mail_notices.Read | None] = lambda scope: None,
 ) -> dict[UUID, Run]:
     runs = checks.runs if checks else {}
     # 정리로 조회 순서가 바뀌기 전에 전부 수집한다. 같은 행이 겹쳐도 한 번만 예약한다.
@@ -3560,6 +3570,7 @@ async def restore_runs(
         except (ValueError, CheckConflict):
             isolate(run_id, item.value)
             continue
+        run.read_mail_notices = mail_notices_for(run.task.scope)
         ready.append(run)
 
     # 모든 표식을 소진한 다음에만 최초 실행 자리와 대기 타이머를 만든다.

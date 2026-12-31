@@ -6,6 +6,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import Annotated, Literal, Self
 from uuid import UUID, uuid4
 
@@ -77,7 +78,7 @@ from app.interaction.voice import VoiceCharacter
 from app.memory import conversation
 from app.memory.conversation import own_words
 
-from . import mobile
+from . import mail_notices, mobile
 from .activity import ActivityPage
 from .check_decision import DecisionBusy, InvalidChoice
 from .check_openapi import (
@@ -143,7 +144,9 @@ async def lifespan(app: FastAPI):
             if booking:
                 providers = booking.providers
         checks = CheckRequests(storage, providers, require_room) if providers is not None else None
-        runs = await restore_runs(storage, phone, checks=checks)
+        runs = await restore_runs(
+            storage, phone, checks=checks, mail_notices_for=partial(_mail_notices, app)
+        )
         try:
             if checks:
                 checks.start()
@@ -386,6 +389,13 @@ def check_capacity() -> None:
             "실행 중인 요청이 많습니다. 잠시 후 다시 시도하세요.",
             headers={"X-Error-Code": "AGENT_BUSY"},
         )
+
+
+def _mail_notices(app: FastAPI, scope: Scope) -> mail_notices.Read | None:
+    """메일 판단 시험의 대상에게만 알림을 대화에서 다시 보여 준다."""
+    mail = getattr(app.state, "gmail_mail", None)
+    owner = getattr(app.state, "mail_notices_owner", None)
+    return partial(mail.notices.recent, scope) if mail and owner and scope == owner else None
 
 
 def require_room(runs: dict[UUID, Run], pending: int) -> None:
@@ -917,6 +927,7 @@ async def begin_run(
         previous_run_id=body.previous_run_id,
         previous_visit=previous_visit,
         chat_round=chat_round,
+        read_mail_notices=_mail_notices(request.app, request.state.scope),
     )
     if chat_round and body.request_id and chat_reply_hash is not None:
         # 제안 수락 기록을 저장하기 전에 연결이 끊겨도 재전송을 새 질문에 적용하지 않는다.

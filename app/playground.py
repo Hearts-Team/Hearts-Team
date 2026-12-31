@@ -228,6 +228,8 @@ def install_playground(
     mail_trial = gmail_mail.trial_settings()
     app.state.gmail = gmail_connection.from_env() if engine is not None else None
     app.state.gmail_mail = None
+    # 대화에서 메일 알림을 볼 수 있는 소유자. 메일 판단 시험의 대상과 같다.
+    app.state.mail_notices_owner = scope_for("api", mail_trial[0]) if mail_trial else None
     if engine is not None:
         app.state.gmail_mail = gmail_mail.from_env(
             app.state.gmail, google_login.google_signing_key()
@@ -557,7 +559,7 @@ def install_playground(
                         announce = None
                         if state["booking"]:
                             outbox = state["booking"].outbox
-                            outbox.mail_notice = app.state.gmail_mail.notice
+                            outbox.mail_notice = app.state.gmail_mail.notices.valid
                             announce = outbox.announce
                         mail_runs = MailRuns(
                             storage, app.state.gmail_mail, scope_for("api", owner), mark, announce

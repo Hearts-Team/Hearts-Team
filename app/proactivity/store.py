@@ -489,13 +489,23 @@ class Store:
         if result_version is not None and result_version < 1:
             raise ValueError("결과 버전은 1부터입니다.")
         with self._engine.begin() as conn:
-            added = conn.scalar(
-                _insert(conn, pushes)
-                .values(self._push_row(scope, push, result_version))
-                .on_conflict_do_nothing()
-                .returning(pushes.c.reference_id)
-            )
-            return added is not None
+            return self.queue_push(conn, scope, push, result_version)
+
+    def queue_push(
+        self,
+        conn: sa.Connection,
+        scope: Scope,
+        push: PushNotification,
+        result_version: int | None = None,
+    ) -> bool:
+        """다른 표와 함께 저장할 때 쓴다. 부른 쪽의 트랜잭션에 넣는다."""
+        added = conn.scalar(
+            _insert(conn, pushes)
+            .values(self._push_row(scope, push, result_version))
+            .on_conflict_do_nothing()
+            .returning(pushes.c.reference_id)
+        )
+        return added is not None
 
     def unsent_pushes(self) -> list[StoredPush]:
         """아직 보내지 않았고 유효기간이 남은 모든 사용자의 알림. 먼저 맡은 것부터 돌려준다."""
