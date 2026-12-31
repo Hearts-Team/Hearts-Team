@@ -499,6 +499,7 @@ def test_websocket_unconfirmed_stop_offers_manual_http_stop_only(websocket, caus
             ids,
         )
     expect(page.locator("#transportNotice")).to_contain_text("다시 중지")
+    page.evaluate("() => { EventSource.OPEN = 1; stream.readyState = 1; stream.onopen(); }")
     expect(page.locator("#hint")).to_contain_text("실행 중지 여부를 확인하지 못했습니다")
     expect(page.locator("#send")).to_be_enabled()
     assert len(held) == int(cause == "stalled_lookup")
@@ -510,6 +511,10 @@ def test_websocket_unconfirmed_stop_offers_manual_http_stop_only(websocket, caus
         page.locator("#send").click()
     assert [p for method, p in requests if method == "POST"] == ["/runs", "/runs/r1/cancel"]
     assert page.evaluate("socket.sent.filter(f => f.type === 'command').length") == 1
+    emit(page, "result", view)
+    expect(page.locator(".answer")).to_have_text("중지 확인")
+    expect(page.locator("#hint")).not_to_contain_text("실행 중지 여부")
+    expect(page.locator("#transportNotice")).to_be_empty()
 
 
 def test_websocket_manual_retry_keeps_finished_post_without_reconnecting(websocket):

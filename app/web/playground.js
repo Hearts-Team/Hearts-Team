@@ -1047,6 +1047,7 @@ function finish(run, result, applied) {
   if (result.status === "completed" && !run.read) answered = run.id;
   clearTimeout(run.refreshTimer);
   clearTimeout(run.endTimer);
+  if (run.stopHint) transportNotice.textContent = "";
   if (run.confirmed) {
     if (run.pendingCard) run.pendingCard.inert = false;
     transportNotice.textContent = applied ? "" : "최종 결과를 표시했습니다. 마지막 실행 기록은 일부 누락될 수 있습니다.";
@@ -1307,7 +1308,11 @@ function subscribe(run) {
   stream.addEventListener("approval", onWaiting);
   stream.addEventListener("clarification", onWaiting);
   stream.addEventListener("result", event => finish(run, JSON.parse(event.data)));
-  stream.onopen = () => { run.retries = 0; showHint(); };
+  stream.onopen = () => {
+    if (current !== run || !busy || run.stream !== stream) return;
+    run.retries = 0;
+    showHint(run.stopHint);
+  };
   stream.onerror = async () => {
     if (current !== run || !busy || run.stream !== stream) return;
     // 서버가 재시작되는 동안에는 연결이 거절된다. 이벤트를 처음부터 다시 받고 POST는 반복하지 않는다.
@@ -1493,9 +1498,11 @@ form.onsubmit = async event => {
         commandStream.switchToSse();
         transportNotice.textContent = "같은 실행을 SSE로 이어봅니다. 다시 중지를 누르면 HTTP로 요청합니다.";
       }
-      showHint(commandStream || err.status === 503
+      const notice = commandStream || err.status === 503
         ? "실행 중지 여부를 확인하지 못했습니다. 실행 상태를 확인한 뒤 필요하면 다시 중지해 주세요."
-        : "중지하지 못했습니다. 다시 시도하세요.");
+        : "중지하지 못했습니다. 다시 시도하세요.";
+      if (commandStream || run.stopHint) run.stopHint = notice;
+      showHint(notice);
       updateControls();
     }
   }
