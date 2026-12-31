@@ -14,7 +14,7 @@ from app.integration.connectors.gmail import GmailChanges
 from app.proactivity import scheduler as scheduler_module
 from app.proactivity.detection import Meaning
 from app.proactivity.grouping import Match
-from app.proactivity.inbox import MAX_ATTEMPTS, PAYLOAD_RETENTION, STALE_AFTER, Inbox, Outcome
+from app.proactivity.inbox import PAYLOAD_RETENTION, STALE_AFTER, Inbox, Outcome
 from app.proactivity.inbox import metadata as tables
 from app.proactivity.scheduler import Connection, Scheduler
 from app.proactivity.watch import Kind, Watcher
@@ -208,18 +208,21 @@ def test_failing_service_does_not_stop_the_others_and_catches_up(start, url, cap
     assert sorted(what for what, _ in saved(url)) == ["배송 지연", "요금 미납"]
 
 
-def test_notices_keep_coming_while_the_model_is_down(start, url):
-    source, model = FakeSource(), ScriptedModel(*[THROTTLED] * 50)
+def test_ticks_collect_new_notices_without_resending_a_failed_one(start, url):
+    source, model = FakeSource(), ScriptedModel(THROTTLED)
     scheduler = start(model, connect(source))
     tick(scheduler)
-    for what in ("가", "나"):
-        source.happen(what)
-        tick(scheduler)
-    assert saved(url) == [("가", None), ("나", None)]
-    # 장애는 소식의 잘못이 아니므로 오래 이어져도 포기하지 않는다.
-    tick(scheduler, times=MAX_ATTEMPTS)
-    tick(start(AnyModel(), connect(source)))
-    assert saved(url) == [("가", Outcome.NEEDED), ("나", Outcome.NEEDED)]
+    source.happen("가")
+    source.happen("나", NOW + MINUTE)
+    tick(scheduler)
+    assert len(model.prompts) == 1
+    assert saved(url) == [("가", Outcome.UNKNOWN), ("나", None)]
+
+    source.happen("다", NOW + 2 * MINUTE)
+    restored = AnyModel()
+    tick(start(restored, connect(source)), times=2)
+    assert restored.judged == ["나", "다"]
+    assert saved(url) == [("가", Outcome.UNKNOWN), ("나", Outcome.NEEDED), ("다", Outcome.NEEDED)]
 
 
 def test_disconnecting_while_reading_keeps_nothing(start, url, open_inbox):

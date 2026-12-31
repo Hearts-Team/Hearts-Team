@@ -3,6 +3,29 @@ const form = $("form");
 const base = location.pathname === "/admin/" ? "/admin" : "";
 const input = $("#question");
 const mode = $("#mode");
+const readLoop = $("#readLoop");
+const defaultLoop = $("#defaultLoop");
+const originalPlaceholder = input.placeholder;
+const intro = $("#welcome p");
+const defaultIntro = intro.textContent;
+const promptButtons = [...document.querySelectorAll(".prompts button")];
+const originalPrompts = promptButtons.map(button => button.textContent.trim());
+const readPrompts = [
+  "월요일 일정과 그 장소의 날씨 알려줘",
+  "화요일 일정을 먼저 보여주고 월요일 일정도 알려줘",
+  "화요일 일정과 그 장소의 날씨를 확인하고 흐리면 근처 카페도 찾아줘",
+  "일정 알려줘",
+];
+
+function showLoop() {
+  const read = readLoop.checked;
+  const labels = read ? readPrompts : originalPrompts;
+  promptButtons.forEach((button, i) => {
+    button.querySelector("svg").nextSibling.textContent = labels[i];
+  });
+  intro.textContent = read ? "가상 일정과 날씨를 조회하고 조건에 따라 카페를 찾아보세요." : defaultIntro;
+  input.placeholder = read ? "예) 월요일 일정과 그 장소의 날씨 알려줘" : originalPlaceholder;
+}
 const send = $("#send");
 const hint = $("#hint");
 const defaultHint = hint.textContent;
@@ -66,12 +89,20 @@ function showHint(error = "") {
     hint.textContent = "화면을 닫아도 이미 연결된 통화는 계속됩니다.";
     return;
   }
+  if (!error && readLoop.checked) {
+    hint.className = "";
+    const model = mode.value === "mock" ? "오프라인" : modelHint();
+    hint.textContent = "가상 조회만 가능 · 이전 대화와 분리 · 서버 재시작 시 종료 · " + model;
+    return;
+  }
   hint.className = error ? "error" : "";
   hint.textContent = error || (mode.value === "mock" ? defaultHint : modelHint());
 }
 
 function updateControls() {
   mode.disabled = busy;
+  defaultLoop.disabled = readLoop.disabled = busy || phoneActive;
+  $("#phone").hidden = readLoop.checked || !config?.phone_enabled;
   $("#reset").disabled = busy || phoneActive;
   $("#phone").disabled = busy || phoneActive;
   input.disabled = busy || phoneActive;
@@ -545,7 +576,9 @@ function questionNotice(view) {
   const provider = view.mode === "openai" ? "OpenAI" :
     view.mode === "bedrock" ? "AWS Bedrock" : "선택한 AI 서비스";
   let destination;
-  if (view.mode === "mock") {
+  if (view.agent_loop === "7c") {
+    destination = "선택한 범위에서만 가상 일정을 조회해요. 이전 대화에는 연결되지 않아요.";
+  } else if (view.mode === "mock") {
     destination = "모의 실행에서는 외부 AI 서비스로 답변을 보내지 않아요.";
   } else if (view.task_preview?.source === "proactive") {
     destination = provider + "에는 답변을 받았다는 사실만 알려요.";
@@ -955,7 +988,7 @@ $("#phone").onclick = () => {
 function finish(run, result) {
   if (current !== run || !busy) return;
   if (result.run_id) forgetRun(result.run_id);
-  if (result.status === "completed") answered = run.id;
+  if (result.status === "completed" && !run.read) answered = run.id;
   run.stream?.close();
   clearTimeout(run.refreshTimer);
   run.result = result;
@@ -1062,6 +1095,9 @@ function modelHint() {
     return openai ? "위의 'OpenAI 키 입력'을 눌러 키를 넣으세요."
       : ".env에서 BEDROCK_PROJECT_ID와 모델 설정을 확인하고 서버를 다시 시작하세요.";
   }
+  if (readLoop.checked) {
+    return "질문을 " + provider + "에 전송하며 요금이 발생합니다. 개인 정보와 비공개 링크는 입력하지 마세요.";
+  }
   const memory = config.memory_enabled ? "기억을 다음 대화에도 씁니다. '잊어 줘'라고 하면 지웁니다. " : "";
   const browser = config.browser ? "브라우저 판단에는 AWS를 사용합니다. " : "";
   return memory + "질문과 도구 결과" + (config.memory_enabled ? ", 기억이 " : "가 ") + provider +
@@ -1078,7 +1114,9 @@ function beginRun(message) {
   if (message) append($("#history"), "div", message, "question");
   const overview = append($("#history"), "div", "", "run-previews");
   const answer = append($("#history"), "div", "실행 중…", "answer");
+  answer.classList.toggle("read-loop", readLoop.checked);
   const run = {
+    read:readLoop.checked,
     overview, viewVersion:0, waitVersion:0, answered:new Set(),
     answer, mode:mode.value, rows:new Map(), events:[], retries:0, approvals:new Set(), calls:new Set(),
   };
@@ -1110,13 +1148,13 @@ async function start(message) {
   }
   // 접수 응답이 끊긴 뒤 사용자가 같은 요청을 다시 보낼 때만 ID를 유지한다.
   const retry = current?.retryStart;
-  const body = retry?.message === message && retry.mode === mode.value
+  const body = retry?.message === message && retry.mode === mode.value && current.read === readLoop.checked
     ? retry : {
-      message, mode:mode.value, request_id:crypto.randomUUID?.(), previous_run_id:answered,
+      message, mode:mode.value, request_id:crypto.randomUUID?.(), previous_run_id:readLoop.checked ? undefined : answered,
     };
   const run = beginRun(message);
   try {
-    const data = await api("/runs", {
+    const data = await api(run.read ? "/runs/read" : "/runs", {
       method:"POST", headers:{"Content-Type":"application/json"},
       body:JSON.stringify(body),
     });
@@ -1165,6 +1203,12 @@ for (const button of document.querySelectorAll(".prompts button")) {
   button.onclick = () => start(button.textContent.trim());
 }
 mode.onchange = () => { showHint(); updateControls(); };
+defaultLoop.onchange = readLoop.onchange = () => {
+  answered = undefined;
+  showLoop();
+  showHint();
+  updateControls();
+};
 $("#reset").onclick = () => {
   forgetRun(current?.id ?? previousRun);
   current = null;
@@ -2256,6 +2300,8 @@ async function restoreRun(id) {
   }
   if (busy || phoneActive) return;
   mode.value = state.mode;
+  (state.agent_loop === "7c" ? readLoop : defaultLoop).checked = true;
+  showLoop();
   attachRun(beginRun(), state);
 }
 

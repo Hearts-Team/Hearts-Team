@@ -941,14 +941,15 @@ def test_missing_usage_never_shows_partial_total_or_cost():
     assert usage.standard_cost_usd is None
 
 
-def test_run_reports_only_the_browser_retry_in_sse_and_result(aws_client, monkeypatch, caplog):
+def test_run_reports_a_single_throttled_browser_call_in_sse_and_result(
+    aws_client, monkeypatch, caplog
+):
     from app.interaction.computer_use import transport
     from tools.log_usage import aggregate
 
     caplog.set_level("INFO", logger="uvicorn.error.hearts")
 
-    # 브라우저가 자체적으로 재시도할 때도 앞선 429의 사용량은 확인되지 않은 채 남는다.
-    monkeypatch.setattr("app.core.bedrock_limiter.BEDROCK_THROTTLE_DELAYS", (0.1,))
+    # 429는 재전송하지 않는다. 이미 읽은 자료로 상위 모델이 답해도 미결 비용이 남는다.
 
     def tool(name, **args):
         block = {"toolUse": {"toolUseId": name, "name": name, "input": args}}
@@ -976,7 +977,6 @@ def test_run_reports_only_the_browser_retry_in_sse_and_result(aws_client, monkey
     client.converse.side_effect = [
         tool("browser_use", target="https://example.com"),
         ClientError({"ResponseMetadata": {"HTTPStatusCode": 429}}, "Converse"),
-        tool("NextStep", action="done"),
         response({"text": "ok"}, "end_turn"),
     ]
     monkeypatch.setenv("HEARTS_BROWSER", "1")
@@ -1001,15 +1001,14 @@ def test_run_reports_only_the_browser_retry_in_sse_and_result(aws_client, monkey
     assert streamed["bedrock"] == usage
     timing = summary["bedrock_timing"]
     assert streamed["bedrock_timing"] == timing
-    assert timing["shared_wait_ms"] > 0
-    assert timing["retry_wait_ms"] > 0
+    assert timing["retry_wait_ms"] == 0
     assert timing["sdk_response_ms"] > 0
     assert sum(timing.values()) <= summary["duration_ms"] + 0.01
-    assert (usage["agent_calls"], usage["browser_calls"], usage["retries"]) == (2, 1, 1)
-    assert usage["total_requests"] == client.converse.call_count == 4
+    assert (usage["agent_calls"], usage["browser_calls"], usage["retries"]) == (2, 1, 0)
+    assert usage["total_requests"] == client.converse.call_count == 3
     assert [(row["role"], row["requests"], row["retries"]) for row in usage["roles"]] == [
         ("agent", 2, 0),
-        ("browser_plan", 2, 1),
+        ("browser_plan", 1, 0),
     ]
     assert usage["input_tokens"] is usage["output_tokens"] is usage["estimated_cost_usd"] is None
     assert (usage["roles"][0]["input_tokens"], usage["roles"][0]["output_tokens"]) == (20, 10)
@@ -1021,13 +1020,12 @@ def test_run_reports_only_the_browser_retry_in_sse_and_result(aws_client, monkey
         "plan",
         "action",
         "verify",
-        "plan",
     ]
+    assert [(e["stage"], e["step"]) for e in phases if e["status"] == "stopped"] == [("plan", 2)]
     assert all(e["parent_call_id"] == tool_id for e in phases)
     browser = [e for e in events if e.get("role") == "browser_plan"]
-    assert [e["attempt"] for e in browser] == [1, 2]
-    assert browser[0]["call_id"] == browser[1]["call_id"]
-    assert "cost_nano_usd" not in browser[0] and browser[1]["cost_nano_usd"] == 18_400
+    assert [e["attempt"] for e in browser] == [1]
+    assert "cost_nano_usd" not in browser[0]
     plans = {e["call_id"] for e in phases if e["stage"] == "plan"}
     assert {e["parent_call_id"] for e in browser} <= plans
     (metrics,) = [
@@ -1036,16 +1034,17 @@ def test_run_reports_only_the_browser_retry_in_sse_and_result(aws_client, monkey
         if r.name == "uvicorn.error.hearts.browser"
     ]
     assert metrics["parent_call_id"] == tool_id and metrics["run_id"] == run["run_id"]
+    assert metrics["reason"] == "model_busy" and metrics["model_calls"] == 1
     assert "example.com" not in "".join(lines)
     (totals,) = aggregate(lines)
-    assert totals["requests_by_role"] == {"agent": 2, "browser_plan": 2}
+    assert totals["requests_by_role"] == {"agent": 2, "browser_plan": 1}
     assert totals["requests"] == client.converse.call_count
     assert totals["missing_usage"] == totals["missing_cost"] == 1
     for field in ("retries", "input_tokens", "output_tokens", "estimated_cost_usd"):
         assert totals[field] == usage[field]
     assert [(m["model_id"], m["requests"], m["estimated_cost_usd"]) for m in usage["models"]] == [
         ("global.amazon.ergo-1.0", 2, 0.00005),
-        ("global.amazon.nova-2-lite-v1:0", 2, None),
+        ("global.amazon.nova-2-lite-v1:0", 1, None),
     ]
 
 

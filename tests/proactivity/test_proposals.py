@@ -237,7 +237,7 @@ def test_a_differently_worded_message_is_compared_by_meaning(service):
     [
         [same("new")],
         [same("maybe")],
-        [BROKEN, BROKEN],
+        [BROKEN],
         [aws_error("ExpiredTokenException")],
     ],
 )
@@ -246,6 +246,21 @@ def test_a_visit_that_may_be_different_is_offered(service, answers):
     proposal = receive(service(*answers), message("가상미용실 예약", "9 15:00"))
     assert "가상미용실" in proposal.message
     assert len({row["problem_id"] for row in saved(service())}) == 2
+
+
+def test_offer_write_conflict_does_not_repeat_the_same_match(service, monkeypatch):
+    receive(service(), message("가상치과 예약", "9 15:00"))
+    judge = service(BROKEN)
+    save = judge._store.offer
+    writes = []
+
+    def conflict(*args, **kwargs):
+        writes.append(True)
+        return len(writes) > 1 and save(*args, **kwargs)
+
+    monkeypatch.setattr(judge._store, "offer", conflict)
+    assert receive(judge, message("가상미용실 예약", "9 15:00"))
+    assert len(writes) == 2 and len(judge._model.prompts) == 1
 
 
 def test_the_model_chooses_which_of_several_is_the_same(service):
@@ -743,7 +758,7 @@ def test_only_the_all_day_entry_the_user_answered_is_not_asked_again(service, ch
     assert (proposal is None) is changed
 
 
-def test_an_all_day_entry_is_asked_again_after_an_outage(service):
+def test_an_all_day_entry_is_unconfirmed_after_an_outage(service):
     judge = service(aws_error("ExpiredTokenException"))
     one = message("치과 예약", "9 15:00", resource_id="own", revision="r1")
     birthday = event("엄마 생일", "9 00:00", "10 00:00")
@@ -836,7 +851,7 @@ def test_an_offer_made_on_the_screen_is_saved_without_a_push(service):
 
 
 def test_a_question_left_unanswered_is_not_silence(service):
-    """겹치는지 묻지 못했으면 나중에 다시 부르게 한다. 모델이 모른다고 답한 것은 다시 물어도 같다."""
+    """답을 받지 못한 판단은 미확인으로 구분한다. 모델이 모른다고 답한 것은 다시 물어도 같다."""
     dinner = event("저녁 약속", "9 16:30", "9 18:00")
     movie = message("영화 관람", "9 15:00")
     with pytest.raises(ResourceReadError) as failed:

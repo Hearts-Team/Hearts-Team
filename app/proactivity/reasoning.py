@@ -38,6 +38,7 @@ from app.contracts.proactivity import (
     StaleProblem,
 )
 from app.core.config import ModelRole
+from app.core.structured_gateway import observe_submission
 
 from .detection import (
     AD_LABEL,
@@ -383,13 +384,15 @@ async def _read(
 
 async def _in_time[Answer](asking: Awaitable[Answer]) -> Answer | UnknownReason:
     try:
-        async with asyncio.timeout(ANSWER_TIMEOUT):
-            return await asking
+        with observe_submission() as submitted:
+            async with asyncio.timeout(ANSWER_TIMEOUT):
+                return await asking
     except TimeoutError:
         logger.warning("%s초 안에 답을 받지 못함", ANSWER_TIMEOUT)
     except ModelUnavailable as error:
         logger.error("모델을 부를 수 없어 LLM 없이 정함: %s", error)
-    return UnknownReason.NO_RESPONSE
+        return UnknownReason.DEFERRED if error.unsent else UnknownReason.UNAVAILABLE
+    return UnknownReason.NO_RESPONSE if submitted.attempted else UnknownReason.DEFERRED
 
 
 def _reading_messages(
@@ -432,10 +435,23 @@ def _clashes(
 
 
 class Unanswered(ResourceReadError):
-    """겹치는지 모델에 물었지만 답을 받지 못했다. 다시 부르면 또 묻는다."""
+    """겹치는지 모델에 물었지만 확인하지 못했다. 같은 판단을 다시 보내지 않는다."""
 
     def __init__(self):
         super().__init__("unavailable")
+
+
+def _check_held(decision: Decision) -> None:
+    if not decision.held:
+        return
+    if decision.unknown is UnknownReason.DEFERRED:
+        raise ResourceReadError("unavailable")
+    if decision.unknown in (
+        UnknownReason.NO_RESPONSE,
+        UnknownReason.UNAVAILABLE,
+        UnknownReason.REJECTED,
+    ):
+        raise Unanswered
 
 
 class Proposals:
@@ -462,7 +478,7 @@ class Proposals:
         """새로 알릴 일이면 제안을 저장하고 돌려준다. 알릴 일이 없거나 이미 알렸으면 None이다.
 
         일정을 믿을 수 없거나 모델이 답하지 않아 겹치는지 모르면 ResourceReadError를 낸다. 알릴 일이
-        없는 것과 다르므로 나중에 다시 부른다.
+        없는 것과 다르다. 일정 조회 실패와 모델 전송 후 미확인을 구분한다.
         """
         facts = NotificationFacts.model_validate(event.payload)
         if await asyncio.to_thread(self._store.offered, event.scope, event.event_id):
@@ -472,9 +488,7 @@ class Proposals:
         if not decision.tell:
             if findings.gap and decision.silence is None:
                 raise ResourceReadError("incomplete")
-            if decision.held and decision.unknown is UnknownReason.NO_RESPONSE:
-                # 겹치는지 묻지 못했을 뿐이다. 알릴 것이 없는 것과 다르다.
-                raise Unanswered
+            _check_held(decision)
             return None
         if decision.own and decision.overlaps:
             # 문자마다 부르는 이름이 달라도 한 예약으로 잇게, 사용자가 적어 둔 이름으로 제안한다. 마감만 알릴
@@ -532,8 +546,7 @@ class Proposals:
                 findings = Findings(tuple(overlaps), in_calendar=True)
                 decision = await decide(facts, findings, self._model, self._sleep)
             if not decision.tell:
-                if decision.held and decision.unknown is UnknownReason.NO_RESPONSE:
-                    raise Unanswered
+                _check_held(decision)
                 return None
         else:
             if not facts.deadline or facts.deadline <= now or self.review_at(facts, until):
@@ -551,6 +564,7 @@ class Proposals:
         until: datetime | None = None,
         announce: bool = True,
     ) -> Proposal | None:
+        comparisons = {}
         while True:
             # 비교하는 동안 LLM을 기다릴 수 있어 사용자의 다른 소식을 막지 않는다. 대신 저장할 때
             # 그사이 바뀐 것이 있으면 다시 비교한다.
@@ -598,7 +612,7 @@ class Proposals:
                 # 같은 시간의 다른 업무를 합치거나 제목을 외부로 보낼 필요가 없다.
                 earlier = [r for r in related if _same_plan(r, draft)]
             else:
-                earlier = await self._same_problem(draft, related)
+                earlier = await self._same_problem(draft, related, comparisons)
             if not all(_may_offer_again(record, now) for record in earlier):
                 return None
             # 번호를 잇는 것은 그 일의 제안이 모두 이것과 같은 일일 때만이다. 고치기 전의 일정으로 만든
@@ -705,7 +719,7 @@ class Proposals:
             raise ResourceReadError("unavailable") from None
 
     async def _same_problem(
-        self, draft: ProposalRecord, related: list[ProposalRecord]
+        self, draft: ProposalRecord, related: list[ProposalRecord], comparisons: dict
     ) -> list[ProposalRecord]:
         """related 가운데 같은 일의 제안 모두. 시각은 코드가 비교하고, 이름이 다를 때만 LLM에 묻는다.
 
@@ -736,13 +750,16 @@ class Proposals:
             if len(_entry_ids(sum(joined, records))) > 1:
                 joined = [c for c in joined if _entry_ids(c) == _entry_ids(records)]
             cases = [c for c in cases if c not in joined] + [sum(joined, []) + records]
-        candidates = [
-            Candidate(case[0].problem_id, [_entry(record) for record in case]) for case in cases
-        ]
-        asking = match(
-            _entry(draft), candidates, self._model, self._sleep, role=ModelRole.NOTICE_READ
+        # 저장 경쟁으로 다시 읽어도 같은 입력이면 첫 판단(미확인 포함)만 쓴다.
+        candidates = tuple(
+            Candidate(case[0].problem_id, tuple(_entry(record) for record in case))
+            for case in cases
         )
-        answer = await _in_time(asking)
+        key = (_entry(draft), candidates)
+        if key not in comparisons:
+            asking = match(key[0], candidates, self._model, self._sleep, role=ModelRole.NOTICE_READ)
+            comparisons[key] = await _in_time(asking)
+        answer = comparisons[key]
         if isinstance(answer, UnknownReason) or answer.verdict != "same":
             return []
         return cases[answer.case - 1]

@@ -29,7 +29,9 @@ _WORDS = (
     r"log ?(?:in|out)|register|join|book|reserve|send|share|post|publish|submit|delete|remove|erase|discard|"
     r"(?:clear|empty|reset|replace)(?= ?(?:all|everything|items?|cart|basket|your|the|my|them|it)(?![a-z])|$)|"
     r"install|uninstall|download|update|agree|accept|allow|approve|authori[sz]e|consent|transfer|donate|"
-    r"withdraw|deposit|renew|call|save|follow|gift|refund|notify|favou?rites|wish ?list"
+    r"withdraw|deposit|renew|call|save|follow|gift|refund|notify|wish ?list|"
+    # 상품 칸의 "Customer favorite"은 설명일 뿐이다.
+    r"favou?rites|add to favou?rite|(?<!.)(?:un)?favou?rite(?= ?button|$)"
 )
 _WORD = re.compile(rf"(?<![a-z])(?:{_WORDS})(?![a-z])", re.I)
 _HARMLESS = re.compile(
@@ -120,7 +122,10 @@ def commits(element: Element) -> bool:
     label, context = element.label, element.context or ""
     parts = _parts(label)
     if STATE.fullmatch(context):
-        return any(_CONSENT.search(part) or _asks(part, option=True) for part in parts)
+        # 숫자만 읽히면 무엇을 켜는지 모른다. 찜 버튼은 찜한 사람 수만 읽히기도 한다.
+        return not any(c.isalpha() for c in label) or any(
+            _CONSENT.search(part) or _asks(part, option=True) for part in parts
+        )
     if _cut(label):
         parts = _parts(label + context)
     elif len(parts) >= 3:

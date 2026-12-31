@@ -38,7 +38,11 @@ def step(role: ModelRole, context: UsageTracker | None = None, *, answer: type |
 
 
 async def resolve(role: ModelRole, model=None):
-    """기존 모듈이 주입한 모델을 기본으로 유지한다. 별도 설정이 있을 때만 교체한다."""
+    """일반 모델은 역할 설정으로 교체한다. 브라우저 전용으로 이미 선택한 모델은 유지한다."""
+    # BrowserGateway requests automatic routing with model=None. An explicit
+    # browser client is dedicated to this role, never a fallback conversation model.
+    if role == ModelRole.BROWSER_PLAN and model is not None:
+        return model
     tracker = active_usage.get()
     routes = tracker.routes if tracker else None
     if model is not None and (not routes or role not in routes.overrides):

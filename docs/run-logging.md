@@ -93,7 +93,7 @@ uv run --locked pytest -q -m 'not runtime_db' tests/runtime/test_logging.py --lo
 
 `llm` 로그의 `attempt`는 같은 모델 판단 안의 전송 순번입니다. 예를 들어 첫 전송이 일시적인 429로 끝나면 `attempt=1`, `status=throttled`와 `OPENAI_THROTTLED` 또는 `BEDROCK_THROTTLED`가 남습니다. 상위 대화와 기억 판단은 이 요청을 자동으로 다시 보내지 않습니다. OpenAI의 결제 한도는 `OPENAI_QUOTA`로 구분합니다. 두 경우 모두 조각의 임시 사용량이나 0원을 기록하지 않고 토큰과 비용을 미확인으로 둡니다.
 
-503은 `MODEL_UNAVAILABLE`입니다. 브라우저 내부 판단이나 [메일 배치](development.md#모델-장애-후-메일-처리)처럼 별도 재시도가 허용된 경우에만 다음 `attempt`가 이어집니다. [공통 분류](../app/core/throttling.py)에 대응하는 코드가 없는 실패는 `unknown`으로 기록합니다. 제공자의 오류 원문은 저장하지 않습니다.
+503은 `MODEL_UNAVAILABLE`입니다. [메일·예약 알림](development.md#모델-장애-후-메일-처리)과 [브라우저 행동 계획·미리보기](development.md#브라우저-실행과-진단)에서는 같은 판단의 다음 `attempt`가 없습니다. 새 화면에서 계획하면 별도 `call_id`를 씁니다. [공통 분류](../app/core/throttling.py)에 대응하는 코드가 없는 실패는 `unknown`으로 기록합니다. 제공자의 오류 원문은 저장하지 않습니다.
 
 종료 후 그래프나 종료 표시 삭제에 실패하면 `stage=cleanup`, `status=failed`, `error_code=CLEANUP_FAILED`가 남습니다. 예를 들어 `task.completed → cleanup.failed`는 답변이 완료됐지만 저장소 정리가 남았다는 뜻입니다. 다음 기동 때 종료 표시가 남아 있으면 정리만 다시 시도합니다. 이때도 실패하면 새 `segment_id`로 기록합니다. 종료 표시에는 업무 ID가 없어 재기동 후 정리 로그는 `task_id`에도 `run_id`를 사용합니다. 원래 실행은 `run_id`로 찾으세요.
 
