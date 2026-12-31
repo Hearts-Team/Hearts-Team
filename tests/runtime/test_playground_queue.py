@@ -11,10 +11,10 @@ from psycopg.rows import dict_row
 from app.core.config import LUNA_MODEL_ID, OPENAI_MODEL_ID
 from app.developer_openapi import SCHEMA_PATH
 from app.playground import scope_for
-from app.runtime import runs
+from app.runtime import queued_turn, runs
 from app.runtime.checkpoint import RUNS
 from app.runtime.demo import DemoModel
-from app.runtime.queue.commands import Handler, Producer, Registry, Request
+from app.runtime.queue.commands import Handler, Producer, Registry, Rejected, Request
 from app.runtime.queue.jobs import JobQueue
 from app.runtime.queue.pool import WorkerPool
 from app.runtime.queued_turn import _Jobs, erase_turns
@@ -226,6 +226,15 @@ def test_queue_preserves_pending_approval_over_restart(postgres, monkeypatch):
         assert pending["runtime"] == "7a" and pending["approval"] == approval
         assert begin(client, body) == path and not bank.sent
         decision = {"approval_id": approval["approval_id"], "approve": True}
+
+        async def full(*args, **kwargs):
+            raise Rejected(503, "QUEUE_FULL")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(queued_turn, "capacity", full)
+            assert client.post(path + "/decision", json=decision).status_code == 429
+            assert client.get(path).json()["approval"] == approval
+            assert not bank.sent
         assert client.post(path + "/decision", json=decision).status_code == 200
         assert client.post(path + "/decision", json=decision).status_code == 409
         final = wait_for_run(client, path, "completed", timeout=10)
@@ -481,3 +490,63 @@ def test_web_sweep_requires_confirmed_exit_and_expired_lease(reopen):
             assert not await jobs.sweep()
 
     asyncio.run(check())
+
+
+@pytest.mark.runtime_db
+def test_full_queue_does_not_consume_question_or_duplicate_answer(postgres, monkeypatch):
+    with local_client() as client:
+        body = request("일정 알려줘")
+        path = begin(client, body)
+        question = wait_for_run(client, path, "waiting_clarification", timeout=10)["clarification"]
+        choice = next(o for o in question["preview"]["options"] if "화요일" in o["label"])
+        answer = {"question_id": question["question_id"], "option_id": choice["id"]}
+
+        async def full(*args, **kwargs):
+            raise Rejected(429, "USER_LIMIT")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(queued_turn, "capacity", full)
+            assert client.post(path + "/answer", json=answer).status_code == 429
+            assert client.get(path).json()["clarification"] == question
+            assert begin(client, body) == path
+
+        direct = JobQueue.direct
+        attempts = []
+
+        async def race(self, scope, item, key):
+            attempts.append((item.input_id, key))
+            if len(attempts) == 1:
+                raise Rejected(429, "USER_LIMIT")
+            return await direct(self, scope, item, key)
+
+        monkeypatch.setattr(JobQueue, "direct", race)
+        assert client.post(path + "/answer", json=answer).status_code == 200
+        final = wait_for_run(client, path, "completed", timeout=10)
+        assert "팀 회의" in final["message"]
+        assert len(attempts) == 2 and attempts[0] == attempts[1]
+    assert_completed_turns(postgres, body, 2)
+
+
+@pytest.mark.runtime_db
+def test_lost_queue_receipt_never_repeats_work(postgres, monkeypatch):
+    direct = JobQueue.direct
+    issued = []
+    invoked = []
+
+    async def lose(self, *args, **kwargs):
+        issued.append(await direct(self, *args, **kwargs))
+        raise Rejected(503, "SUBMIT_UNCONFIRMED")
+
+    async def model(*args, **kwargs):
+        invoked.append(1)
+        raise AssertionError
+
+    monkeypatch.setattr(JobQueue, "direct", lose)
+    monkeypatch.setattr(DemoModel, "ainvoke", model)
+    with local_client() as client:
+        body = request()
+        path = begin(client, body)
+        failed = wait_for_run(client, path, "failed")
+        assert "7a" in failed["message"] and begin(client, body) == path
+    assert not invoked and len(issued) == 1
+    assert len(turns(postgres)) == 1

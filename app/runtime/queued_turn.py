@@ -24,20 +24,27 @@ from .queue.commands import (
     Handler,
     Producer,
     Registry,
+    Rejected,
     Request,
     Work,
 )
 from .queue.jobs import JobQueue
 from .queue.pool import WorkerPool
+from .queue.store import capacity
 
 logger = logging.getLogger(__name__)
 _NAME = "playground.turn"
 _VERSION = 1
 _KEY = f"{_NAME}@{_VERSION}"
+_FULL = {"USER_LIMIT", "QUEUE_FULL"}
 
 
 class QueueUnavailable(RuntimeError):
     """미확정 접수나 실행을 기존 경로로 보내지 않는다."""
+
+
+class QueueFull(QueueUnavailable):
+    """접수 전에 확정된 포화. 대기 중인 질문이나 승인은 소비하지 않는다."""
 
 
 @dataclass
@@ -199,6 +206,19 @@ class TurnQueue:
             finally:
                 ready.cancel()
 
+    async def prepare(self, scope: Scope):
+        await self.start()
+        try:
+            async with self._jobs.transaction() as cur:
+                await capacity(cur, scope, background=False)
+        except Rejected as exc:
+            if exc.code in _FULL:
+                raise QueueFull from None
+            raise QueueUnavailable from None
+        except Exception as exc:
+            logger.warning("7a 대기열 확인 실패 (%s)", type(exc).__name__)
+            raise QueueUnavailable from None
+
     async def close(self):
         self._closed = True
         if self._driver is not None:
@@ -242,6 +262,20 @@ class TurnQueue:
         finally:
             turn.finished.set()
 
+    async def _submit(self, scope: Scope, ref: UUID, key: UUID):
+        # 사전 검사와 저장 사이에 포화된 경우에만 동일한 턴으로 기다린다.
+        # 저장 응답 유실 등 접수 여부가 불명인 경우는 다시 제출하지 않는다.
+        request = Request(name=_NAME, input_id=ref)
+        deadline = asyncio.get_running_loop().time() + 120
+        while self.available:
+            try:
+                return await self._jobs.direct(scope, request, key)
+            except Rejected as exc:
+                if exc.code not in _FULL or asyncio.get_running_loop().time() >= deadline:
+                    raise
+                await asyncio.sleep(0.5)
+        raise QueueUnavailable
+
     async def dispatch(
         self, scope: Scope, run_id: UUID, key: UUID, perform: Callable[[], Awaitable[None]]
     ):
@@ -251,7 +285,7 @@ class TurnQueue:
         turn = self._turns[ref] = _Turn(scope, run_id, perform)
         try:
             try:
-                receipt = await self._jobs.direct(scope, Request(name=_NAME, input_id=ref), key)
+                receipt = await self._submit(scope, ref, key)
                 turn.queue_id = receipt.run_id
                 turn.admitted.set()
                 await self._wait(turn)

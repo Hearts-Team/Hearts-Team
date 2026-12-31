@@ -32,6 +32,7 @@ from app.contracts import (
     BookingDecision,
     ClarificationAnswer,
     ProposalCheck,
+    Scope,
 )
 from app.contracts.files import MAX_FILES, FileProblem
 from app.contracts.mobile_use import (
@@ -93,7 +94,7 @@ from .checkpoint import (
 from .file_tools import NO_TEXT
 from .queue.commands import Rejected
 from .queue.receipts import Intake, Status
-from .queued_turn import QueueUnavailable
+from .queued_turn import QueueFull, QueueUnavailable, TurnQueue
 from .runs import AnswerSaveError, Mode, Run, RunView, restore_runs, run_capacity
 
 MAX_RUNS = 50
@@ -594,6 +595,17 @@ async def _send_files(body: StartRun, request: Request) -> dict[UUID, str] | HTT
     return {file.file_id: file.revision for file in sent}
 
 
+async def _prepare_queue(turns: TurnQueue | None, scope: Scope) -> None:
+    if turns is None:
+        raise HTTPException(503, "7a 실행에는 Runtime PostgreSQL이 필요합니다.")
+    try:
+        await turns.prepare(scope)
+    except QueueFull:
+        raise HTTPException(429, "7a 큐가 가득 찼습니다. 잠시 후 다시 시도하세요.") from None
+    except QueueUnavailable:
+        raise HTTPException(503, "7a 큐를 준비하지 못했습니다.") from None
+
+
 async def begin_run(
     body: StartRun,
     request: Request,
@@ -695,13 +707,12 @@ async def begin_run(
     # 재전송이면 그사이 파일이 지워졌어도 처음 접수한 실행을 돌려준다.
     run = accepted_before()
     if run is None and queued:
-        turns = request.state.storage.turns
-        if turns is None:
-            raise HTTPException(503, "7a 실행에는 Runtime PostgreSQL이 필요합니다.")
         try:
-            await turns.start()
-        except QueueUnavailable:
-            raise HTTPException(503, "7a 큐를 준비하지 못했습니다.") from None
+            await _prepare_queue(request.state.storage.turns, request.state.scope)
+        except HTTPException:
+            if run := accepted_before():
+                return await accepted_view(await get_run(request, run.id))
+            raise
         # 최초 스키마 준비·Worker 기동 중 다른 요청이 먼저 등록될 수 있다.
         run = accepted_before()
     file_revisions = {}
@@ -1174,6 +1185,8 @@ async def decide_run(
         body = DecideRun.model_validate(raw)
     except ValidationError:
         raise HTTPException(422, "일반 도구 승인 형식을 확인하세요.") from None
+    if run.queued and run.waiting and not run.pending_question:
+        await _prepare_queue(run.storage.turns, run.task.scope)
     approval = run.approval
     if (
         not run.waiting
@@ -1213,6 +1226,8 @@ async def answer_run(
     run: ConversationRun,
     v2: BookingV2,
 ) -> RunView:
+    if run.queued and run.pending_question and not run.submitting_answer:
+        await _prepare_queue(run.storage.turns, run.task.scope)
     if run.answer_unconfirmed:
         raise HTTPException(503, ANSWER_UNCONFIRMED)
     question = run.pending_question
