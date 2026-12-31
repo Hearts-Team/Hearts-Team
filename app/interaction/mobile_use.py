@@ -199,6 +199,9 @@ async def choose(
             message,
         ],
     )
+    if choice.op == "scroll":
+        # 스크롤은 화면 전체를 움직인다. 함께 적힌 번호는 쓰이지 않으므로 방향까지 버리지 않는다.
+        return choice.model_copy(update={"target": ""})
     if choice.target:
         if choice.target not in targets:
             raise UnknownTarget("target에는 현재 화면 항목의 id를 하나만 넣어야 합니다.")

@@ -140,6 +140,15 @@ def test_a_malformed_number_is_asked_again(phone):
     assert phone(quantity=None).sees(*names, choose=wrong).kind == "handoff"
 
 
+def test_a_number_beside_a_scroll_does_not_waste_the_choice(phone):
+    """스크롤은 화면 전체를 움직이므로 함께 적힌 번호를 쓰지 않는다."""
+    for number in ("치즈버거", "1,2"):
+        device = phone(quantity=None)
+        reply = device.sees(text("치즈버거"), text("6,900원"), choose=[("scroll", number, "")])
+        assert (reply.op, reply.direction) == ("scroll", "down")
+        assert len(device.asked) == 1
+
+
 def test_the_add_guide_follows_what_the_model_may_tap(phone, monkeypatch):
     monkeypatch.setattr(sys.modules[__name__], "APP", "com.sampleapp")
     page = (text("치즈버거 · 6,900원"), button("담기", "치즈버거 · 6,900원"), button("닫기"))
