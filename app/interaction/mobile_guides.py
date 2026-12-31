@@ -1,27 +1,33 @@
 """실기기에서 대조한 화면의 해석만 안내한다. 근거: docs/mobile-use-v2.md."""
 
 import re
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 
 from app.contracts.mobile_use import Screen
 
 from . import mobile_android
 from .mobile_android_buttons import control
 
-_SKILLS = {"shopping/cart", "food/order", "shopping/compare", "search/lookup", "shopping/review"}
+_ADDING = {"shopping/cart", "food/order", "shopping/review"}
+_SKILLS = _ADDING | {"shopping/compare", "search/lookup"}
 _MINIMUM = re.compile(r"최소\s*주문|최소\s*금액|\bminimum order\b", re.I)
 _COUNTER = re.compile(r"\d+ items? in cart", re.I)
 _SEARCH = re.compile(r"검색|search\b", re.I)
-_ADDING = {"shopping/cart", "food/order", "shopping/review"}
 
 
-def app_guide(screen: Screen, skill_id: str) -> dict[str, str] | None:
+def app_guide(
+    screen: Screen, skill_id: str, blocked: Collection[str] = (), may_add: bool = True
+) -> dict[str, str] | None:
     """현재 화면과 업무에 해당하는 설명 한 가지만 고른다."""
-    return next(candidates(screen, skill_id), None)
+    return next(candidates(screen, skill_id, blocked, may_add), None)
 
 
-def candidates(screen: Screen, skill_id: str) -> Iterator[dict[str, str]]:
-    """현재 화면과 업무에 맞는 설명. 앞에 있을수록 이 화면에 더 구체적이다."""
+def candidates(
+    screen: Screen, skill_id: str, blocked: Collection[str] = (), may_add: bool = True
+) -> Iterator[dict[str, str]]:
+    """현재 화면과 업무에 맞는 설명. 앞에 있을수록 이 화면에 더 구체적이다.
+
+    blocked는 모델이 고를 수 없는 항목의 ID, may_add는 담기를 허락받았는지다."""
     if screen.app_key != "com.sampleapp" or skill_id not in _SKILLS:
         return
 
@@ -62,8 +68,13 @@ def candidates(screen: Screen, skill_id: str) -> Iterator[dict[str, str]]:
             "있을 수 있다. 담기가 거절됐을 때는 같은 번호를 반복하지 말고 새 화면의 미선택 묶음과 "
             "현재 가능한 동작을 확인한다.",
         }
-    if skill_id in _ADDING and any(
-        e.role == "button" and e.actions and control(e.label) == "add" for e in screen.elements
+    if (
+        may_add
+        and skill_id in _ADDING
+        and any(
+            e.role == "button" and e.actions and e.id not in blocked and control(e.label) == "add"
+            for e in screen.elements
+        )
     ):
         yield {
             "id": "product/add",

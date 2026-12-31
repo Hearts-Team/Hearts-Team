@@ -36,6 +36,10 @@ def answer(op, number="", message="", direction=""):
     )
 
 
+def events(text):
+    return [json.loads(line) for line in text.splitlines() if line.startswith('{"t"')]
+
+
 @pytest.fixture
 def lab(proxy, engine, api, monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "offline-test")
@@ -98,7 +102,7 @@ def test_trace_links_one_run_without_screen_text(lab, capsys):
 
     text = capsys.readouterr().out
     assert "비밀" not in text and "보기" not in text and GOAL not in text
-    log = [json.loads(line) for line in text.splitlines() if line.startswith('{"t"')]
+    log = events(text)
     by = {}
     for event in log:
         by.setdefault(event["stage"], []).append(event)
@@ -156,8 +160,7 @@ def test_screen_text_in_the_number_or_direction_is_not_printed(lab, capsys):
     client.post(f"/api/runs/{run}/mobile", headers=headers, json=data).raise_for_status()
     text = capsys.readouterr().out
     assert "비밀" not in text
-    log = [json.loads(line) for line in text.splitlines() if line.startswith('{"t"')]
-    assert [(e["number"], e["direction"]) for e in log if e["stage"] == "choice"] == [
+    assert [(e["number"], e["direction"]) for e in events(text) if e["stage"] == "choice"] == [
         ("invalid", None),
         (None, "invalid"),
         (None, "down"),
