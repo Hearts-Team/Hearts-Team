@@ -218,6 +218,12 @@ def test_asking_for_a_place_replaces_the_earlier_search(send):
     assert around[0].merged(chosen[0]) is chosen[0]
 
 
+@pytest.mark.parametrize("name", ["010-1234-5678", "a@b.kr", " "])
+def test_private_text_is_not_shown_on_a_map(send, name):
+    assert show("가상역", name)[1] == ToolOutcome.FAILED
+    send.assert_not_awaited()
+
+
 def test_two_searches_share_one_location_request(send):
     locate = AsyncMock(return_value=HERE)
     send.return_value = found()
