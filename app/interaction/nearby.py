@@ -42,7 +42,12 @@ class _NearbyInput(BaseModel):
     near: str | None = Field(
         default=None, description="사용자가 말한 기준 장소. 예: 강남역. 말하지 않았으면 null"
     )
-    radius_m: int = Field(default=1000, ge=100, le=5000, description="기준 지점부터의 반경(m)")
+    radius_m: int | None = Field(
+        default=None,
+        ge=100,
+        le=10_000,
+        description="사용자가 말한 반경(m). 거리를 말하지 않았으면 null",
+    )
 
 
 def _public(text: str) -> bool:
@@ -119,7 +124,7 @@ def nearby_tool(
 
     @tool(args_schema=_NearbyInput, description=DESCRIPTION, response_format="content_and_artifact")
     async def find_nearby_places(
-        query: str, near: str | None = None, radius_m: int = 1000
+        query: str, near: str | None = None, radius_m: int | None = None
     ) -> tuple[str, ToolOutcome]:
         query, near = query.strip(), (near or "").strip()
         if not _public(query) or (near and not _public(near)):
@@ -147,9 +152,12 @@ def nearby_tool(
         elif (point := await here()) is None:
             return NO_LOCATION, ToolOutcome.FAILED
 
-        places = await kakao_local.search(query, point, radius_m)
-        if places is None:
-            return "장소 검색에 실패했습니다. 확인할 수 없습니다.", ToolOutcome.FAILED
+        for radius in (radius_m,) if radius_m else RADII:
+            places = await kakao_local.search(query, point, radius)
+            if places is None:
+                return "장소 검색에 실패했습니다. 확인할 수 없습니다.", ToolOutcome.FAILED
+            if places:
+                break
         # 업체에는 줄인 좌표를 보냈으므로 거리와 순서는 원래 지점에서 다시 계산한다.
         ranked = sorted(
             ((_meters(point, (p.latitude, p.longitude)), p) for p in places), key=lambda x: x[0]
@@ -168,7 +176,7 @@ def nearby_tool(
         if found:
             found(Found(center=marker, places=_candidates(ranked[:PLACE_LIMIT])))
         text = json.dumps(
-            {"center": center, "radius_m": radius_m, "places": rows},
+            {"center": center, "radius_m": radius, "places": rows},
             ensure_ascii=False,
             separators=(",", ":"),
         )
