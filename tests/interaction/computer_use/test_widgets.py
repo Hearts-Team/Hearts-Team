@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import asynccontextmanager
+from urllib.parse import quote
 
 import pytest
 
@@ -195,6 +196,69 @@ def test_date_and_site_scope():
         with pytest.raises(ValueError):
             choice.command(view, HOME + " 검색")
         assert choice.command(view, HOME + " " + value + " 검색")["value"] == value
+
+
+def test_google_maps_is_named_apart_from_google_search():
+    from app.interaction.computer_use.agent import initial_action
+
+    maps, asked = "https://www.google.com/maps", "구글 지도에서 서울역에서 강남역까지 얼마나 걸려?"
+    for target in (maps, maps + "/dir/서울역/강남역/", "https://maps.google.com/?q=memo", "강남역"):
+        assert initial_action(target, asked) == {"action": "open", "url": maps}
+    given = maps + "/dir/서울역/강남역/"
+    assert initial_action(given, given + " 소요시간 알려줘") == {"action": "open", "url": given}
+    assert requested_search(maps, asked)
+    assert requested_search(maps + "/search/?api=1", asked)
+    assert not requested_search("https://www.google.com/", asked)
+    assert not requested_search("https://www.google.com/mapsfake", asked)
+    assert not requested_search(maps, "네이버 지도에서 강남역까지 얼마나 걸려?")
+    assert not requested_search(maps, "구글 지도 검색하지 마")
+    # An address of the map does not allow typing into web search on the same host.
+    for goal in (given + " 소요시간 알려줘", "https://maps.google.com/ 에서 서울역 찾아줘"):
+        assert requested_search(maps + "/@37.5,126.9,15z", goal)
+        assert not requested_search("https://www.google.com/", goal)
+        assert not requested_search("https://www.google.com/search?q=a", goal)
+    web = "https://www.google.com/ 에서 연필 검색"
+    assert requested_search("https://www.google.com/", web) and not requested_search(maps, web)
+
+
+@chromium
+def test_google_maps_search_waits_until_the_map_has_its_address_and_panel():
+    async def scenario():
+        maps = "https://www.google.com/maps"
+        term = "서울역에서 강남역"
+        found = maps + "/search/?api=1&query=" + quote(term, safe="")
+        box = '<form action="/other"><input name="q" type="text" role="combobox"></form>저장됨'
+        place = maps + "/place/station"
+
+        def later(address, panel=""):
+            return f"""{box}<script>setTimeout(() => {{
+                history.replaceState(null, "", "{address}?entry=ttu");
+                document.body.insertAdjacentHTML("beforeend", `{panel}`);
+            }}, 1200)</script>"""
+
+        routes = {
+            maps: later("/maps/@37.5,126.9,15z"),
+            place: later(
+                "/maps/place/station/", f'<div role="main">{"서울역 지하철역 " * 4}</div>'
+            ),
+            found: later(
+                "/maps/dir/a/b/",
+                f'<div role="main">38분 오후 4:16~오후 4:54 4호선 2호선 <a href="{place}">서울역</a></div>',
+            ),
+        }
+        async with session(routes, home=maps) as (b, view):
+            view = await act(b, view, "fill", "구글 지도 장소와 경로 검색", term)
+            assert view["state"] == "editing"
+            view = await act(b, view, "enter", "구글 지도 장소와 경로 검색")
+            assert view["state"] == "ready" and "/maps/dir/" in view["url"]
+            assert "38분" in view["text"]
+            view = await act(b, view, "follow", "서울역")
+            assert "지하철역" in view["text"]
+            view = await act(b, view, "fill", "구글 지도 장소와 경로 검색", term)
+            view = await act(b, view, "enter", "구글 지도 장소와 경로 검색")
+            assert "38분" in view["text"]
+
+    asyncio.run(scenario())
 
 
 @chromium
