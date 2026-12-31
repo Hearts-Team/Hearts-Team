@@ -155,6 +155,16 @@ def test_widens_only_when_nothing_is_close(send):
     assert outcome == ToolOutcome.SUCCEEDED and json.loads(text)["radius_m"] == 3000
 
 
+def test_leaves_out_parking_lots_unless_asked(send):
+    lot = place("가상모텔 주차장", *HERE, category_name="교통,수송 > 교통시설 > 주차장")
+    motel = place("가상모텔", *HERE, category_name="여행 > 숙박 > 모텔")
+    send.side_effect = [found(lot), found(lot, motel), found(lot)]
+    near = json.loads(call(AsyncMock(return_value=HERE), query="모텔")[0])
+    assert near["radius_m"] == 3000 and [p["name"] for p in near["places"]] == ["가상모텔"]
+    parking = json.loads(call(AsyncMock(return_value=HERE), query="모텔 주차장")[0])
+    assert [p["name"] for p in parking["places"]] == ["가상모텔 주차장"]
+
+
 def test_stops_at_the_widest_radius(send):
     send.return_value = found()
     text, outcome = call(AsyncMock(return_value=HERE), query="모텔")
