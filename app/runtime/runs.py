@@ -243,6 +243,9 @@ class RunView(BaseModel):
     runtime: SkipJsonSchema[Literal["7a"] | None] = Field(
         default=None, exclude_if=lambda v: v is None
     )
+    decision_policy: SkipJsonSchema[Literal["7c"] | None] = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     llm_gateway: SkipJsonSchema[GatewayPolicy | None] = Field(
         default=None, exclude_if=lambda v: v is None
     )
@@ -282,6 +285,7 @@ class RunRecord(BaseModel):
     run_id: UUID
     request_id: UUID | None = None
     worker_turn: UUID | None = Field(default=None, exclude_if=lambda v: v is None)
+    decision_7c: bool = Field(default=False, strict=True, exclude_if=lambda v: not v)
     queued_previous: UUID | None = Field(default=None, exclude_if=lambda v: v is None)
     venues: VenueTools | None = Field(default=None, exclude_if=lambda v: v is None)
     task: Task
@@ -563,6 +567,7 @@ class Run:
         read_loop: bool = False,
         tool_read: "PlaygroundRead | None" = None,
         queued: bool = False,
+        decision_7c: bool = False,
         gateway_routes: ModelRoutes | None = None,
         files: Sequence[UUID] = (),
         file_revisions: dict[UUID, str] | None = None,
@@ -586,6 +591,7 @@ class Run:
         self.read_loop = read_loop
         self.tool_read = tool_read
         self.queued = queued
+        self.decision_7c = decision_7c
         self.request_id = request_id
         self.files = list(files)
         self.file_revisions = dict(file_revisions or {})
@@ -645,6 +651,7 @@ class Run:
         self.tool_read: PlaygroundRead | None = None
         self.recorder: Callable[..., None] | None = None
         self.queued = False
+        self.decision_7c = False
         self._turn_key: UUID | None = None
         self._turn_task: asyncio.Task | None = None
         self._queued_wait = False
@@ -796,6 +803,8 @@ class Run:
         run = cls.__new__(cls)
         run._setup(record.run_id, record.task, record.mode, record.voice_character, phone, storage)
         run.request_id = record.request_id
+        if record.decision_7c and record.worker_turn is None:
+            raise ValueError("7c 판단에는 원래 7a 실행이 필요합니다.")
         if record.worker_turn is not None:
             if (
                 record.check
@@ -805,6 +814,7 @@ class Run:
             ):
                 raise ValueError("잘못된 7a 큐 실행입니다.")
             run.queued = True
+            run.decision_7c = record.decision_7c
             run._turn_key = record.worker_turn
             run._prior_id = record.queued_previous
         run.venues = record.venues
@@ -1210,6 +1220,7 @@ class Run:
             )
         return RunView(
             runtime="7a" if self.queued else None,
+            decision_policy="7c" if self.decision_7c else None,
             llm_gateway=self.routes.llm_gateway if self.routes else None,
             agent_loop="7c-tools" if self.tool_read else "7c" if self.read_loop else None,
             mobile=self.mobile.grant if self.mobile else None,
@@ -1434,6 +1445,7 @@ class Run:
         return RunRecord(
             run_id=self.id,
             worker_turn=self._turn_key,
+            decision_7c=self.decision_7c,
             queued_previous=self._prior_id if self.queued else None,
             check=self.check,
             view_version=self.view_version,
@@ -2537,6 +2549,7 @@ class Run:
                 model,
                 tools=tools,
                 routes=self.routes,
+                decision_7c=self.decision_7c,
                 answer_rules=self._answer_rules if self.check is None else None,
                 choice_review=review_choice if self.venues and not self.chat_only else None,
                 wait_for_result=self._wait_for_result,

@@ -80,6 +80,7 @@ type Stage = Literal[
     "mail_group",
     "mail_compare",
     "check_time",
+    "decision_7c",
 ]
 type Status = Literal[
     "started",

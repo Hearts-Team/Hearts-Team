@@ -64,7 +64,7 @@ from app.core.throttling import failure_code
 from app.core.usage import active_usage
 from app.memory.evidence import MemoryChanged, MemoryInput
 
-from . import planner
+from . import chat_decision, planner
 from .check_approval import SavedCandidate
 from .check_execution import CheckExecution
 from .check_interrupt import (
@@ -260,6 +260,7 @@ class AgentRuntime:
         files: FileInput | None = None,
         checkpointer: BaseCheckpointSaver | None = None,
         allow_clarification: bool = False,
+        decision_7c: bool = False,
         check_selection: CheckSelection | None = None,
         check_execution: "CheckExecution | None" = None,
         check_review: Callable[[], ReviewState] | None = None,
@@ -338,6 +339,7 @@ class AgentRuntime:
             and max_tool_calls >= 2
             and max_model_calls >= 3
         )
+        self.decision_7c = decision_7c and self.planning
         if self.planning:
             if planner.plan_task.name in self.specs:
                 raise ValueError("계획 도구 이름이 중복됩니다.")
@@ -820,6 +822,13 @@ class AgentRuntime:
                 and not failure
                 else None
             )
+            if (
+                self.decision_7c
+                and not failure
+                and not unfinished
+                and chat_decision.unconfirmed(final_state)
+            ):
+                unfinished = "조회 결과를 확인하지 못했어요. 같은 요청은 반복하지 않았어요."
             # 확인 실행의 사용자용 결과는 Run에서 저장된 근거로만 만든다.
             answer = (
                 "확인 절차를 마쳤습니다."
@@ -990,6 +999,16 @@ class AgentRuntime:
             prompt = messages[0].text + planner.RULES
             if progress := planner.guidance(state):
                 prompt += "\n" + progress
+            if self.decision_7c and (
+                review := chat_decision.review(
+                    state,
+                    self.specs,
+                    trace,
+                    budget=self._followup_budget(state, trace, choosing=True),
+                    prompting=True,
+                )
+            ):
+                prompt += "\n" + review.guidance
             messages = [SystemMessage(prompt), *messages[1:]]
         if correction := state.get("choice_retry"):
             messages = [SystemMessage(f"{messages[0].text}\n{correction}"), *messages[1:]]
@@ -1094,11 +1113,14 @@ class AgentRuntime:
         finally:
             trace.throttle_wait += budget.waited
 
-    def _followup_budget(self, state: AgentState, trace: RunTrace, *, tools: int = 1) -> bool:
-        # 후속 도구를 선택하고 그 결과를 읽을 마지막 판단까지 남긴다. 과금 예약은 Gateway가 맡는다.
+    def _followup_budget(
+        self, state: AgentState, trace: RunTrace, *, tools: int = 1, choosing: bool = False
+    ) -> bool:
+        # 도구 선택과 마지막 판단을 남긴다. 프롬프트 조립 중이면 이번 선택을 이미 집계했다.
+        remaining = tools + 1 - int(choosing)
         usage = trace.usage or active_usage.get()
         return (
-            max(state["model_calls"], trace.model_calls) + tools + 1 <= self.max_model_calls
+            max(state["model_calls"], trace.model_calls) + remaining <= self.max_model_calls
             and state["tool_calls"] + tools <= self.max_tool_calls
             and trace.throttle_wait < MAX_THROTTLE_WAIT
             and not (usage and any(a.status != "warning" for a in usage.budget_alerts))
@@ -1419,6 +1441,10 @@ class AgentRuntime:
             update["retry_plan"] = False
         if self.planning and reply.tool_calls:
             control = planner.intercept(state, reply.tool_calls, self.specs)
+            if self.decision_7c and not control:
+                control = chat_decision.intercept(
+                    state, reply.tool_calls, self.specs, runtime.context
+                )
             if control:
                 update["messages"].extend(control.pop("messages"))
                 update.update(control)
@@ -1429,6 +1455,13 @@ class AgentRuntime:
             and planner.needs_repair(state)
             and not (self.memory and self.memory.changed)
             and self._followup_budget({**state, "model_calls": model_calls}, runtime.context)
+            and (
+                not self.decision_7c
+                or not (
+                    review := chat_decision.review(state, self.specs, runtime.context, budget=True)
+                )
+                or review.repair
+            )
         ):
             # 잘못된 완료 문장을 이력에 넣지 않는다. 시도 횟수는 복원 후에도 유지한다.
             update["messages"] = []
@@ -1583,6 +1616,8 @@ class AgentRuntime:
         if self.check_selection is not None and name != "propose_booking":
             return refuse("처음 확인할 때는 후속 작업을 요청할 수 없습니다.")
         requested = state.get("requested", [])
+        if self.decision_7c and chat_decision.unconfirmed(state):
+            return refuse("미확인 조회 결과가 남아 있어 먼저 확인해야 합니다.")
         if self.planning and planner.read_errors(state):
             return refuse("조회에 실패했습니다. 다른 조회 수단으로 먼저 확인하세요.")
         if self.check_selection is not None and name in requested:

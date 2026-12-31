@@ -904,6 +904,7 @@ async def begin_run(
         read_loop=read_loop,
         tool_read=tool_read,
         queued=queued,
+        decision_7c=android_chat and queued and getattr(request.state, "android_decision", False),
         gateway_routes=gateway_routes,
         log_key_id=getattr(request.state, "log_key_id", None),
         usage_key_id=getattr(request.state, "usage_key_id", None),
