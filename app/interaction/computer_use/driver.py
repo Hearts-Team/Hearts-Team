@@ -124,7 +124,6 @@ class BrowserDriver:
         self._prepared = None
         self.forced = None
         self.reason = "cancelled"
-        self._chosen_by = "server"
 
     def _record(self, status: str, **data) -> None:
         usage = active_usage.get()
@@ -190,13 +189,11 @@ class BrowserDriver:
         links = page["links"]
         if self.timings.steps == 1 and (index := named_link(self.task.goal, links)) is not None:
             return NextStep(action="follow", index=index).command(page)
-        if self.planner.pending:
-            action = self.planner.resume(page)
-            if action:
-                self._chosen_by = "model"
-        else:
-            action = explicit_filter(page, self.task.goal, self.action)
-        if action:
+        if not self.planner.pending:
+            if action := explicit_filter(page, self.task.goal, self.action):
+                return action
+        self._chosen_by = "model"
+        if self.planner.pending and (action := self.planner.resume(page)):
             return action
         # A broken link can move after back. Exclude its label at the new index too.
         if self.failed_link and self.failed_link[0] == self.url:
@@ -204,7 +201,6 @@ class BrowserDriver:
                 move = {"action": "follow", "index": i}
                 if label == self.failed_link[1] and move not in self.evidence.attempted:
                     self.evidence.remember(move)
-        self._chosen_by = "model"
         with self.timings.measure("plan"):
             return await self.planner.choose(
                 page,

@@ -53,12 +53,16 @@ def support(request: Request) -> FileSupport | None:
     return FileSupport()
 
 
+def _declared_size(value: str) -> int | None:
+    return int(value) if len(value) <= 8 and value.isdecimal() else None
+
+
 def refused_size(request: Request) -> tuple[int, str] | None:
     """본문을 읽기 전에 알린 크기를 확인하고, 거절할 상태 코드와 안내를 돌려준다."""
     size = request.headers.get("content-length")
     if size is None:
         return 411, "파일 크기를 확인할 수 없어요. 다시 보내 주세요."
-    if not size.isdecimal() or len(size) > 8 or int(size) > MAX_FILE_BYTES:
+    if (declared := _declared_size(size)) is None or declared > MAX_FILE_BYTES:
         problem = FileProblem("too_large")
         return problem.status, problem.detail
     return None
@@ -103,7 +107,7 @@ def _record_refusal(
         file_id=file_id,
         input_type="image" if FILE_TYPES.get(media_type) == FileKind.IMAGE else "file",
         media_type=media_type if media_type in FILE_TYPES else None,
-        declared_size=int(length) if len(length) <= 8 and length.isdecimal() else None,
+        declared_size=_declared_size(length),
         received_size=received_size,
     )
 

@@ -31,6 +31,16 @@ def attempts():
     assert "fixture-" not in str(events)
 
 
+@pytest.fixture
+def search_http(monkeypatch):
+    monkeypatch.setenv("WEB_SEARCH_PROVIDER", "tavily")
+    monkeypatch.setenv("TAVILY_API_KEY", "fixture-tavily")
+    monkeypatch.setenv("EXA_API_KEY", "fixture-exa")
+    send = AsyncMock()
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send)
+    return send
+
+
 @pytest.mark.parametrize(
     "first,reason,status",
     [
@@ -41,13 +51,9 @@ def attempts():
         (httpx.Response(200, json={"error": "fixture-provider"}), "provider_error", 200),
     ],
 )
-def test_fallback_keeps_each_search_attempt(monkeypatch, attempts, first, reason, status):
-    monkeypatch.setenv("WEB_SEARCH_PROVIDER", "tavily")
-    monkeypatch.setenv("TAVILY_API_KEY", "fixture-tavily")
-    monkeypatch.setenv("EXA_API_KEY", "fixture-exa")
+def test_fallback_keeps_each_search_attempt(search_http, attempts, first, reason, status):
     ok = httpx.Response(200, json={"results": [{"url": "https://example.org/fixture-result"}]})
-    send = AsyncMock(side_effect=[first, ok])
-    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send)
+    search_http.side_effect = [first, ok]
     assert asyncio.run(search.search("fixture-query"))[0].url.endswith("fixture-result")
     assert attempts == [
         {
@@ -68,12 +74,8 @@ def test_fallback_keeps_each_search_attempt(monkeypatch, attempts, first, reason
     ]
 
 
-def test_empty_search_is_not_retried_and_unbound_calls_leave_no_record(monkeypatch, attempts):
-    monkeypatch.setenv("WEB_SEARCH_PROVIDER", "tavily")
-    monkeypatch.setenv("TAVILY_API_KEY", "fixture-tavily")
-    monkeypatch.setenv("EXA_API_KEY", "fixture-exa")
-    send = AsyncMock(side_effect=[httpx.Response(200, json={"results": []}) for _ in range(2)])
-    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send)
+def test_empty_search_is_not_retried_and_unbound_calls_leave_no_record(search_http, attempts):
+    search_http.side_effect = [httpx.Response(200, json={"results": []}) for _ in range(2)]
     with using(None):
         assert asyncio.run(search.search("fixture-unbound")) == []
     assert attempts == []

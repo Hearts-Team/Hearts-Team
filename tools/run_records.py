@@ -16,20 +16,6 @@ from psycopg.rows import dict_row
 from app.runtime.run_records import RecordFilter, annotate_record, read_record, search_records
 
 SEOUL = ZoneInfo("Asia/Seoul")
-FILTERS = (
-    "text",
-    "role",
-    "skill",
-    "guide",
-    "status",
-    "input_type",
-    "feature",
-    "app",
-    "tool",
-    "reason",
-    "request_key",
-    "file_id",
-)
 
 
 def when(value: str | datetime) -> str:
@@ -78,7 +64,7 @@ def _object(value: Any) -> dict:
     return value if isinstance(value, dict) else {}
 
 
-def _asked(data: dict, role: str) -> str:
+def _asked(data: dict, role: str, calls: list[dict]) -> str:
     messages = data["messages"]
     last = messages[-1] if messages else ""
     content = last.get("content", last) if isinstance(last, dict) else last
@@ -98,7 +84,6 @@ def _asked(data: dict, role: str) -> str:
         state = _object(content)
         elements = (state.get("screen") or {}).get("elements", [])
         if elements:
-            calls = _calls(data["reply"])
             target = _object(calls[0]["args"]).get("target") if calls else None
             item = next((e for e in elements if e.get("id") == target), None)
             return (
@@ -116,14 +101,7 @@ def _result(value: Any) -> str:
     return short(value, 400)
 
 
-def _calls(reply: Any) -> list[dict]:
-    replies = [reply] if isinstance(reply, dict) else reply or []
-    return [call for each in replies for call in each.get("tool_calls", ())]
-
-
-def _picked(reply: Any) -> str:
-    replies = [reply] if isinstance(reply, dict) else reply or []
-    calls = _calls(replies)
+def _picked(replies: list[dict], calls: list[dict]) -> str:
     if calls:
         return ", ".join(f"{c['name']}({short(c['args'], 300)})" for c in calls)
     return short([each.get("content") for each in replies], 400) if replies else "답 없음"
@@ -148,11 +126,14 @@ def timeline(rows: list[dict[str, Any]]) -> str:
         )
         if kind == "model":
             code = f" {data['error_code']}" if data.get("error_code") else ""
+            reply = data["reply"]
+            replies = [reply] if isinstance(reply, dict) else reply or []
+            calls = [call for each in replies for call in each.get("tool_calls", ())]
             lines += [
                 f"{when(row['at'])} 판단 {tags} {data['model']} {data['status']}{code} "
                 f"{data['duration_ms']}ms",
-                f"    입력: {_asked(data, row['role'])}",
-                f"    선택: {_picked(data['reply'])}",
+                f"    입력: {_asked(data, row['role'], calls)}",
+                f"    선택: {_picked(replies, calls)}",
             ]
         elif kind == "tool":
             lines += [
@@ -239,9 +220,7 @@ async def run(args: argparse.Namespace) -> str:
     source = await connect()
     try:
         if args.command == "find":
-            wanted = RecordFilter(
-                days=args.days, limit=args.limit, **{name: getattr(args, name) for name in FILTERS}
-            )
+            wanted = RecordFilter.model_validate(vars(args))
             rows = await source.search(wanted)
             return json.dumps(rows, ensure_ascii=False, default=str) if args.json else listing(rows)
         if args.command == "note":

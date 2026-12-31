@@ -190,8 +190,10 @@ class RunRecords:
         if not agreed_at or start.tzinfo is None or start < agreed_at:
             return None
         # 서로 다른 소유자의 같은 요청 ID를 합치지 않는다. 권한이나 중복 판단에는 쓰지 않는다.
-        key = uuid5(scope.user_id, f"{scope.assistant_id}:{request_id}") if request_id else None
-        segment = uuid4()
+        key = (
+            str(uuid5(scope.user_id, f"{scope.assistant_id}:{request_id}")) if request_id else None
+        )
+        segment = str(uuid4())
         sequence = 0
 
         def record(
@@ -212,10 +214,10 @@ class RunRecords:
                 return
             try:
                 kept = snapshot(data)
-                kept["segment"] = str(segment)
+                kept["segment"] = segment
                 kept["seq"] = sequence
                 if key:
-                    kept["request_key"] = str(key)
+                    kept["request_key"] = key
             except Exception as exc:
                 logger.warning("실행 원문 복사 실패 (%s)", type(exc).__name__)
                 return

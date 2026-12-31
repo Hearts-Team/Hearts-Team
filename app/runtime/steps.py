@@ -296,9 +296,7 @@ class ToolDispatcher:
         try:
             session.driver = policy.create(args, step["steps"], step["model_calls"])
         except Exception as exc:
-            await trace.close_step(
-                AgentEventType.TOOL_FAILED, result=f"{type(exc).__name__}: {exc}"
-            )
+            await trace.close_step(AgentEventType.TOOL_FAILED, result=type(exc).__name__)
             return self.error(call, exc)
         if reopen:
             trace.log.event(
@@ -348,9 +346,7 @@ class ToolDispatcher:
                     observer=self.observer,
                 )
         except Exception as exc:
-            await trace.close_step(
-                AgentEventType.TOOL_FAILED, result=f"{type(exc).__name__}: {exc}"
-            )
+            await trace.close_step(AgentEventType.TOOL_FAILED, result=type(exc).__name__)
             return self.error(call, exc)
 
         if isinstance(result, dict):

@@ -31,7 +31,7 @@ def session(monkeypatch):
     writer = Mock(drain=AsyncMock(), wait_closed=AsyncMock())
     writer.write.side_effect = lambda line: sent.append(json.loads(line))
 
-    def run(responses, *choices, call=None):
+    def run(responses, *choices, call=None, cancel_after_send=False):
         reader = AsyncMock()
         reader.readline.side_effect = [
             json.dumps(item).encode() if isinstance(item, dict) else item for item in responses
@@ -48,7 +48,19 @@ def session(monkeypatch):
                 ToolSpec(tool=read_pages, needs_approval=False),
             ],
         )
-        asyncio.run(runtime.run(request, trace=trace))
+
+        async def execute():
+            if cancel_after_send:
+                parent = asyncio.current_task()
+
+                async def wait_for_worker():
+                    parent.cancel()
+                    await asyncio.Future()
+
+                reader.readline.side_effect = wait_for_worker
+            await runtime.run(request, trace=trace)
+
+        asyncio.run(execute())
         return planner
 
     return run, rows, sent
@@ -130,7 +142,7 @@ def test_target_rejected_before_the_first_worker_step(session):
 def test_cancelled_action_has_no_observation(session):
     run, rows, sent = session
     with pytest.raises(asyncio.CancelledError):
-        run([asyncio.CancelledError()])
+        run([], cancel_after_send=True)
     assert len(sent) == 1
     assert [data["status"] for kind, data in rows if kind == "browser"] == ["sent", "stopped"]
     assert rows[-1][1]["reason"] == "cancelled"

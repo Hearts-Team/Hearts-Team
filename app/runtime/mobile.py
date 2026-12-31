@@ -224,7 +224,9 @@ class MobileSession:
         self.end(TaskStatus.FAILED, message)
         return Handoff(**self._envelope(), kind="handoff", message=message)
 
-    def _observation(self, turn: Observe, screen: Screen, *, reason: str | None = None) -> None:
+    def _observation(
+        self, turn: Observe, screen: Screen, *, by: str = "device", reason: str | None = None
+    ) -> None:
         # 원본과 정규화한 관찰의 차이만 센다. 거절한 화면의 글과 기기 핸들은 남기지 않는다.
         actions = sum(len(e.actions) for e in turn.screen.elements)
         self.trace.keep(
@@ -241,9 +243,13 @@ class MobileSession:
                 else 0
             ),
             status="blocked" if reason else "received",
-            by="server" if reason == "sensitive_screen" else "device",
+            by=by,
             reason=reason,
         )
+
+    def _blocked(self, turn: Observe, by: str, reason: str, message: str = STOP) -> Handoff:
+        self._observation(turn, turn.screen, by=by, reason=reason)
+        return self._handoff(message, cause=(by, reason))
 
     def _observe(self, turn: Observe) -> Handoff | None:
         screen = turn.screen
@@ -276,12 +282,13 @@ class MobileSession:
                 reason=None if receipt.status == "applied" else f"receipt_{receipt.status}",
             )
             if receipt.status == "unknown":
-                self._observation(turn, screen, reason="receipt_unknown")
-                return self._handoff(
+                return self._blocked(
+                    turn,
+                    "device",
+                    "receipt_unknown",
                     "직전 동작의 결과를 확인하지 못했습니다. 직접 확인해 주세요."
                     if self.awaiting is not None
                     else STOP,
-                    cause=("device", "receipt_unknown"),
                 )
             if self.awaiting is not None:
                 if receipt.status == "applied" and self.last_screen is not None:
@@ -294,15 +301,13 @@ class MobileSession:
             else:
                 self.cart_applied = True
         if not screen.elements:
-            self._observation(turn, screen, reason="empty_screen")
-            return self._handoff(cause=("device", "empty_screen"))
+            return self._blocked(turn, "device", "empty_screen")
         if any(
             mobile_use.PRIVATE.search(part)
             for element in screen.elements
             for part in (element.label, element.context or "")
         ):
-            self._observation(turn, screen, reason="sensitive_screen")
-            return self._handoff(cause=("server", "sensitive_screen"))
+            return self._blocked(turn, "server", "sensitive_screen")
         if self.native:
             screen = self.native.normalize(screen)
         self._observation(turn, screen)
@@ -414,7 +419,9 @@ class MobileSession:
             self.last_screen == page_key(screen) or self.previous["screen_rev"] == screen.screen_rev
         )
 
-    def _arguments(self, choice: mobile_use.Choice, screen: Screen) -> tuple[dict, dict]:
+    def _arguments(
+        self, choice: mobile_use.Choice, screen: Screen
+    ) -> tuple[dict, dict, int | None]:
         """명령 인자와, 다음 화면에서 비교할 직전 인자. 허용하지 않은 선택이면 ValueError다."""
         args = mobile_use.validate(
             choice,
@@ -428,12 +435,15 @@ class MobileSession:
         )
         # 이전 화면의 항목 ID는 새 화면과 비교하거나 다음 모델 요청에 보내지 않는다.
         prior = {k: v for k, v in args.items() if k != "target"}
+        target_index = None
         if choice.op == "done":
             if self._same(screen):
                 raise ValueError("직전 동작 뒤에 화면이 바뀌지 않았습니다.")
         elif choice.op != "handoff":
             if "target" in args:
-                item = next(e for e in screen.elements if e.id == args["target"])
+                target_index, item = next(
+                    (i, e) for i, e in enumerate(screen.elements, start=1) if e.id == args["target"]
+                )
                 prior["item"] = {"label": item.label, "context": item.context}
             blocked, directions = self.navigation.blocked(screen)
             if (
@@ -447,7 +457,7 @@ class MobileSession:
                 )
             ):
                 raise Repeated("이미 해 본 동작입니다.")
-        return args, prior
+        return args, prior, target_index
 
     def _issue(self, screen: Screen, choice: mobile_use.Choice | None) -> MobileReply:
         if choice is None:
@@ -456,7 +466,7 @@ class MobileSession:
                 cause=("system", "no_decision"),
             )
         try:
-            args, prior_args = self._arguments(choice, screen)
+            args, prior_args, target_index = self._arguments(choice, screen)
             if choice.op == "handoff":
                 return self._handoff(choice.message, cause=("model", "handoff"))
             if choice.op == "done":
@@ -489,13 +499,8 @@ class MobileSession:
         ):
             self.cart_command = command.command_id
         # 기기 핸들을 기록하지 않고 모델에 보인 순번으로 명령을 대조한다.
-        target_index = None
-        if command.op != "scroll":
-            target_index = next(
-                i for i, e in enumerate(screen.elements, start=1) if e.id == command.target
-            )
-            if self.native and command.op == "tap":
-                self.native.tap(screen.elements[target_index - 1], screen)
+        if self.native and command.op == "tap":
+            self.native.tap(screen.elements[target_index - 1], screen)
         self.last_screen = page_key(screen)
         # 수량처럼 텍스트만 바뀌어도 탭이 더 필요한 동작에는 유사 화면 비교를 쓰지 않는다.
         self.last_controls = (
