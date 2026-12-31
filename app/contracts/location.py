@@ -47,4 +47,5 @@ class MapPlace(MapPoint, frozen=True):
 
 
 class NearbyMap(Contract, frozen=True):
+    center: MapPoint | None = None
     places: tuple[MapPlace, ...] = Field(min_length=1, max_length=5)
