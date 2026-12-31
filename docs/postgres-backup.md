@@ -80,11 +80,13 @@ docker exec "$target" psql -X -U agent -d agent -v ON_ERROR_STOP=1 \
 저장소를 확인합니다. 이 앱 기동 시험은 CI에서만 실행합니다. 정기 백업은 격리 DB까지만 확인합니다.
 PR과 `main`에서는 AWS를 변경하지 않습니다.
 
-모든 `dev` 배포에서 API 교체 전에 복구 결과를 확인합니다. 일반 푸시는 백업 정책에 변경이
-없으면 변경 세트를 만들지 않습니다. 마지막 성공한 `dev` 푸시 이후 `deploy/postgres-backup.sh`, `deploy/postgres-backup.yml`,
+모든 `dev` 배포에서 API 교체 전에 복구 결과를 확인합니다. 일반 푸시와 `auto_merge_sha`를 지정한
+자동 머지 배포는 마지막 성공한 `dev` 푸시 이후 백업 정책에 변경이 없으면 변경 세트를 만들지 않습니다.
+마지막 성공한 `dev` 푸시 이후 `deploy/postgres-backup.sh`, `deploy/postgres-backup.yml`,
 [자동 적용 코드](../deploy/backup_ci.py) 중 하나라도 바뀌면 앱 배포 전에 기존
 `hearts-dev-postgres-backup` 스택에 UPDATE 변경 세트를 만듭니다. 이전 성공 기록이 없거나
-비교할 수 없는 경우와 `Backend CI → Run workflow → dev`로 수동 실행한 경우에도 확인합니다.
+비교할 수 없는 경우와 `auto_merge_sha`를 비운 `Backend CI → Run workflow → dev` 수동 실행에서는
+항상 정책을 확인합니다.
 
 - 기존 `DailyBackup`의 실행 명령·일정과 `Backups`의 수명 주기만 제자리에서 수정할 수 있습니다.
   만료 기간을 줄이면 기존 덤프도 더 빨리 만료될 수 있습니다. SSM 명령은 호스트에서 높은 권한으로

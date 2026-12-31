@@ -40,8 +40,11 @@ PR 작성자의 GitHub 계정 ID를 확인합니다. 다른 팀원의 머지 절
   배포를 요청하는 권한은 이 작업의 `GITHUB_TOKEN`에만 부여합니다. 개인 토큰은 필요 없습니다.
 
 이 토큰으로 머지하면 `push` 워크플로가 시작되지 않으므로 `Backend CI`를 `dev`에서 직접 호출합니다.
-`auto_merge_sha`와 실행 커밋이 다르면 중단합니다. 이 경로는 수동 실행처럼 여섯 검사를 다시 거쳐
-[개발 서버에 배포](#개발-서버-배포)합니다. 별도의 의존성 캐시 갱신은 다음 일반 푸시 때 실행됩니다.
+`auto_merge_sha`와 실행 커밋이 다르면 중단합니다. 일치하면 [CI plan](../tools/ci_reuse.py)으로
+같은 트리를 검사한 PR의 여섯 검사 결과와 검증된 Docker 이미지를 재사용해
+[개발 서버에 배포](#개발-서버-배포)합니다. PR에서 검사한 두 부모 커밋(`[base, head]`)과 실제
+머지 커밋의 부모가 정확히 같지 않으면 `Gitleaks`를 다시 실행하고, `auto_merge_sha`가 비어 있는
+수동 실행은 여섯 검사를 모두 다시 실행합니다. 별도의 의존성 캐시 갱신은 다음 일반 푸시 때 실행됩니다.
 
 자동 머지 작업의 성공만으로 배포가 끝났다고 판단하지 않습니다. 머지 커밋의 `Backend CI`에서
 마지막 배포 작업까지 확인하세요. 머지 직후 중단되거나 응답이 끊기면 같은 쓰기 요청을 자동 반복하지 않습니다.
@@ -98,13 +101,14 @@ uv run --locked python -m tools.memory_lab db test --workers 4 -- -m "memory_db 
 
 Ubuntu 러너에서 AppArmor가 사용자 네임스페이스 생성을 제한하면 `Playground UI` 작업은 [Chromium 안내](https://chromium.googlesource.com/chromium/src/+/main/docs/security/apparmor-userns-restrictions.md)에 따라 설치한 Headless Shell 실행 파일 하나에만 생성 권한을 부여합니다. 워커는 Linux 샌드박스를 켠 채로 실행합니다.
 
-PR과 수동 실행에서는 여섯 검사를 모두 실행합니다. `dev`·`main`에 머지하면 [CI plan](../tools/ci_reuse.py)이
+PR과 `auto_merge_sha`를 비운 수동 실행에서는 여섯 검사를 모두 실행합니다. `dev`·`main`에 머지하거나
+`dev`에서 [개인 PR 자동 머지](#개인-pr-자동-머지)로 호출되면 [CI plan](../tools/ci_reuse.py)이
 같은 저장소의 해당 PR에서 마지막으로 실행한 Backend CI를 확인합니다. 여섯 검사가 모두 성공했고
 PR에서 검사한 임시 머지 커밋과 실제 머지 커밋의 Git 트리가 같으면 결과를 재사용합니다.
 커밋 SHA가 달라도 전체 파일 내용과 경로, 파일 모드가 같으면 됩니다. 재사용한 실행은 작업 요약에서 확인할 수 있습니다.
 
 - 트리가 다르거나 성공 기록을 확인할 수 없으면 여섯 검사를 다시 실행합니다. 직접 푸시와 포크 PR도 이 경로를 따릅니다.
-- 트리가 같아도 스쿼시 머지 등으로 커밋 범위가 달라지면 `Gitleaks`는 다시 실행합니다.
+- 트리가 같아도 스쿼시 머지나 부모 커밋 불일치 등으로 커밋 범위가 달라지면 `Gitleaks`는 다시 실행합니다.
 - `dev` 배포용 이미지를 가져오거나 검증할 수 없으면 [Docker 검사](#개발-서버-배포)만 다시 실행합니다.
 
 화면 오류를 로컬에서 재현할 때만 Chromium을 설치하고 해당 테스트를 지정합니다.
@@ -744,7 +748,7 @@ Compose만 바뀌어도 이 절차를 거치며 SSM 문서를 매번 수정할 �
 백업 스크립트나 일정·보관 정책을 변경하면 백업 스택도 갱신합니다.
 첫 적용 전에는 [GitHub Actions 권한 설정](postgres-backup.md#github-actions-권한-설정)을 완료합니다.
 백업 정책과 PR 판정 역할은 `hearts-dev-ci`에서 관리하며 앱 배포로 갱신되지 않습니다.
-수동 재배포 때도 백업 구성을 확인합니다.
+`auto_merge_sha`를 비운 수동 재배포 때도 백업 구성을 확인합니다.
 
 EC2에서 파일 해시와 Compose 구성, API 이미지 일치 여부를 확인하고 `/opt/hearts/docker-compose.yml`을 교체합니다.
 환경 변수는 서버의 `/opt/hearts/.env`에서 읽습니다. 이 파일과 Nginx 설정은 배포 대상에서 제외합니다.

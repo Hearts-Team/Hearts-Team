@@ -280,4 +280,19 @@ def test_automation_uses_default_branch_and_stale_dispatch_stops_before_deploy()
     assert guard["if"] == "github.event_name == 'workflow_dispatch' && inputs.auto_merge_sha != ''"
     assert guard["env"]["EXPECTED_SHA"] == "${{ inputs.auto_merge_sha }}"
     assert guard["run"] == 'test "$GITHUB_SHA" = "$EXPECTED_SHA"'
+    reuse_step = next(step for step in ci["jobs"]["plan"]["steps"] if step.get("id") == "reuse")
+    assert ci["jobs"]["plan"]["steps"].index(guard) < ci["jobs"]["plan"]["steps"].index(reuse_step)
+    assert " ".join(reuse_step["if"].split()) == (
+        "(github.event_name == 'push' && !github.event.forced && !github.event.created) || "
+        "(github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev' && "
+        "inputs.auto_merge_sha != '')"
+    )
+    backup_step = next(step for step in ci["jobs"]["deploy"]["steps"] if step.get("id") == "backup")
+    assert backup_step["env"]["AUTO_MERGE_SHA"] == "${{ inputs.auto_merge_sha }}"
+    assert "event=push&status=success" in backup_step["run"]
+    assert '$GITHUB_EVENT_NAME" == workflow_dispatch && -n "$AUTO_MERGE_SHA"' in backup_step["run"]
+    gitleaks_scan = ci["jobs"]["gitleaks"]["steps"][-1]
+    assert gitleaks_scan["env"]["BASE_SHA"] == (
+        "${{ github.event.pull_request.base.sha || github.event.before }}"
+    )
     assert "needs.plan.result == 'success'" in ci["jobs"]["deploy"]["if"]
