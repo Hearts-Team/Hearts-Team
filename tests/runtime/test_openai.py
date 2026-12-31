@@ -367,7 +367,6 @@ def test_cancelling_run_stops_both_memory_transports_but_keeps_unknown_cost(
     from uuid import uuid4
 
     from app.contracts import Memory
-    from app.core.quota import QuotaManager
     from app.memory.store import MemoryStore
     from app.runtime import checkpoint, runs
 
@@ -381,14 +380,13 @@ def test_cancelling_run_stops_both_memory_transports_but_keeps_unknown_cost(
     # 전송 직전의 잔액 읽기는 쓰기 잠금을 기다리지 않는다. 두 요청이 실제 예약을
     # 모두 확정한 뒤 전송을 진행해, 둘 다 응답을 기다리는 중에 취소한다.
     confirmed = asyncio.Barrier(2)
-    start = QuotaManager.start
+    check_send = llm.check_openai_send
 
-    async def start_together(self, *args, **kwargs):
-        result = await start(self, *args, **kwargs)
+    async def check_after_both_reservations(request):
         await confirmed.wait()
-        return result
+        await check_send(request)
 
-    monkeypatch.setattr(QuotaManager, "start", start_together)
+    monkeypatch.setattr(llm, "check_openai_send", check_after_both_reservations)
 
     async def send(request):
         name = json.loads(request.content)["tools"][0]["name"]
