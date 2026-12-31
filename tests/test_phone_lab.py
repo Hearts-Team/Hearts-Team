@@ -72,6 +72,11 @@ def test_only_proxy_can_set_trust_headers():
             headers = upload.json()["headers"]
             assert headers["x-api-key"] == ["client"]
             assert headers["x-file-id"] == ["file"] and headers["x-file-name"] == ["a.txt"]
+            request_id = "366ab02b-a811-4470-8919-bf7bb99d1268"
+            route = await api.post(
+                "/api/runs/mobile-route", headers={"X-Hearts-Request-Id": request_id}
+            )
+            assert route.json()["headers"]["x-hearts-request-id"] == [request_id]
 
     asyncio.run(check())
 
