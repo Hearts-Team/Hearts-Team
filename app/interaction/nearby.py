@@ -127,6 +127,50 @@ def _candidates(ranked: list[tuple[int | None, kakao_local.Place]]) -> list[MapP
     return places
 
 
+def map_tool(found: Callable[[Found], None] | None = None):
+    """이름을 아는 장소를 찾는다. 사용자의 위치를 요청하지 않는다."""
+
+    @tool(
+        args_schema=_MapInput, description=MAP_DESCRIPTION, response_format="content_and_artifact"
+    )
+    async def show_on_map(places: list[str]) -> tuple[str, ToolOutcome]:
+        names = list(dict.fromkeys(name.strip() for name in places))
+        if not all(map(_public, names)):
+            return (
+                "지도를 찾지 않았습니다. 공개된 장소 이름만 넣으세요.",
+                ToolOutcome.FAILED,
+            )
+        results = await asyncio.gather(*map(kakao_local.search, names))
+        if None in results:
+            return "장소 검색에 실패했습니다. 확인할 수 없습니다.", ToolOutcome.FAILED
+        matched = [(name, result[0]) for name, result in zip(names, results, strict=True) if result]
+        if found and matched:
+            places_found = _candidates([(None, place) for _, place in matched])
+            found(Found(center=None, places=places_found, chosen=True))
+        text = json.dumps(
+            {
+                "shown": [
+                    {
+                        "asked": name,
+                        "name": place.place_name,
+                        "category": place.category_name,
+                        "address": place.road_address_name or place.address_name,
+                        "url": _link(place.place_url),
+                    }
+                    for name, place in matched
+                ],
+                "not_found": [
+                    name for name, result in zip(names, results, strict=True) if not result
+                ],
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        return text, ToolOutcome.SUCCEEDED if matched else ToolOutcome.FAILED
+
+    return show_on_map
+
+
 def nearby_tool(
     locate: Callable[[], Awaitable[Point | None]] | None = None,
     found: Callable[[Found], None] | None = None,
