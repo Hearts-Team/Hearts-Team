@@ -308,6 +308,12 @@ class StartRun(BaseModel):
         description="사용자가 바로 앞의 답에 이어 말할 때 그 실행의 run_id입니다. "
         "끝난 지 30분이 지났거나 이어 갈 수 없는 실행이면 오류 없이 새 대화로 시작합니다.",
     )
+    location: bool = Field(
+        default=False,
+        strict=True,
+        description="사용자가 이 기기에서 현재 위치 사용을 허용했으면 true입니다. 좌표는 넣지 않습니다. "
+        "필요할 때만 location_request로 요청합니다.",
+    )
     mode: Mode = Field(
         default_factory=default_mode,
         description="생략하면 서버 설정을 따릅니다. GET /config에서 default_mode를 확인하세요.",
@@ -682,6 +688,7 @@ async def begin_run(
         previous_run_id=body.previous_run_id,
         previous_visit=previous_visit,
         chat_round=chat_round,
+        location=body.location,
     )
     if chat_round and body.request_id and chat_reply_hash is not None:
         # 제안 수락 기록을 저장하기 전에 연결이 끊겨도 재전송을 새 질문에 적용하지 않는다.
