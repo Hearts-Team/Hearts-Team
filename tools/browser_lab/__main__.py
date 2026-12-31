@@ -80,16 +80,16 @@ def _healthy(port: int) -> bool:
 @contextmanager
 def slots(count: int, model: str, daily: float):
     """서로 섞이지 않는 API와 워커 쌍. 비용 한도는 함께 쓴다."""
-    processes = []
+    processes, ports = [], [PORT + 10 * i for i in range(count)]
     OUT.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="hearts-bl-") as root:
         try:
-            for i in range(count):
+            for i, port in enumerate(ports):
                 directory = Path(root, str(i))
                 directory.mkdir(mode=0o700)
                 env = {k: v for k, v in os.environ.items() if k != "HEARTS_API_KEY"} | {
                     "PREVIEW_SOCKET_DIR": str(directory),
-                    "BROWSER_LAB_PORT": str(PORT + 10 * i),
+                    "BROWSER_LAB_PORT": str(port),
                     "HEARTS_BROWSER": "1",
                     "HEARTS_MAIN_MODEL": "openai",
                     "HEARTS_LLM_MODELS": json.dumps({"browser_plan": model}),
@@ -107,11 +107,11 @@ def slots(count: int, model: str, daily: float):
                 processes.append(api)
                 _wait((directory / "egress.sock").exists, "API", processes)
                 processes.append(_worker(directory))
-            for i in range(count):
+            for i, port in enumerate(ports):
                 _wait(Path(root, str(i), "worker.sock").exists, "워커", processes)
-                _wait(lambda p=PORT + 10 * i + 1: _healthy(p), "API", processes)
-                print(f"화면 {i}: http://localhost:{PORT + 10 * i}/", flush=True)
-            yield [PORT + 10 * i for i in range(count)]
+                _wait(lambda p=port + 1: _healthy(p), "API", processes)
+                print(f"화면 {i}: http://localhost:{port}/", flush=True)
+            yield ports
         finally:
             for process in processes:
                 process.terminate()
@@ -196,7 +196,7 @@ def grade(case: dict, trace: list[dict]) -> dict:
     unsure = bool(UNSURE.search(answer))
     # 접근 제한을 만났어도 틀린 값을 단정했거나 근거를 받은 뒤의 답이면 미달성이다.
     blocked = broken and not given and (unsure or not answer)
-    if failed and not success:
+    if failed:
         blocked, broken = True, failed
     verdict = "success" if success else "void" if blocked else "miss"
     return {
@@ -229,6 +229,10 @@ def grade(case: dict, trace: list[dict]) -> dict:
         ),
         "models": sorted({e["model"] for e in trace if e["kind"] == "model_input"}),
     }
+
+
+def _trace_file(folder: Path, row: dict) -> Path:
+    return folder / f"{row['case']}.{row['arm']}.{row['rep']}.json"
 
 
 def run(args) -> None:
@@ -268,8 +272,9 @@ def run(args) -> None:
                     "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "commit": commit.strip(), **row,
                 }  # fmt: skip
                 with lock:
-                    file = folder / f"{case}.{label}.{rep}.json"
-                    file.write_text(json.dumps(trace, ensure_ascii=False), "utf-8")
+                    _trace_file(folder, row).write_text(
+                        json.dumps(trace, ensure_ascii=False), "utf-8"
+                    )
                     with ledger.open("a", encoding="utf-8") as rows:
                         rows.write(json.dumps(row, ensure_ascii=False) + "\n")
                     print(
@@ -322,12 +327,13 @@ def table(ledger: Path) -> None:
             f"{b}만 {pairs['miss', 'success']}, 둘 다 미달성 {pairs['miss', 'miss']}, 제외 {pairs['제외']}"
         )
     print("\n| 문항 | " + " | ".join(arms) + " |\n| --- |" + " --- |" * len(arms))
+    ordered = sorted(rows.items())
     marks = {"success": "O", "miss": "X", "void": "?"}
     for case in dict.fromkeys(c for c, *_ in rows):
         cells = [
             " ".join(
                 marks[r["verdict"]] + ("*" if r["verdict"] == "success" and r["unsure"] else "")
-                for (c, _, a), r in sorted(rows.items())
+                for (c, _, a), r in ordered
                 if (c, a) == (case, name)
             )
             for name in arms
@@ -340,7 +346,7 @@ def regrade(ledger: Path, cases: dict) -> None:
     """채점 기준을 고쳤을 때 저장한 실행을 다시 채점한다. 모델과 사이트에는 요청하지 않는다."""
     rows = [json.loads(line) for line in ledger.read_text("utf-8").splitlines()]
     for row in rows:
-        file = ledger.parent / f"{row['case']}.{row['arm']}.{row['rep']}.json"
+        file = _trace_file(ledger.parent, row)
         if row["case"] in cases and (trace := json.loads(file.read_text("utf-8"))):
             row.update(grade(cases[row["case"]], trace))
     ledger.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), "utf-8")
@@ -412,7 +418,7 @@ async def look(url: str, actions: list[dict], frames: Path | None) -> None:
 def show(path: Path) -> None:
     """저장한 실행 하나를 순서대로 본다: 워커 명령과 화면, 상위 모델이 받은 글, 최종 답."""
     trace, given = json.loads(path.read_text("utf-8")), 0
-    for i, event in enumerate(trace):
+    for event in trace:
         if event["kind"] == "worker_command":
             print(">", json.dumps(event["action"], ensure_ascii=False))
         elif event["kind"] == "worker_result":
@@ -421,7 +427,7 @@ def show(path: Path) -> None:
             print(f"  {where} · 본문 {len(page.get('text') or '')}자")
         elif event["kind"] == "answer":
             print("\n답:", event["message"])
-        results = tool_results(trace[: i + 1]) if event["kind"] == "model_input" else []
+        results = tool_results([event])
         for result in results[given:]:
             print("\n== 상위 모델이 받은 결과", result.get("reason") or result.get("status"))
             for page in result["pages"]:

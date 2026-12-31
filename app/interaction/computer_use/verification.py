@@ -46,14 +46,14 @@ class StopBrowsing(StepStop):
     pass
 
 
-def navigation(command: dict) -> dict | None:
-    """The part of a move that identifies it within one view. A form has none.
+def navigation(command: dict) -> dict:
+    """The part of a move that identifies it within one view. Of a form, only its action.
 
     Never put query values or URLs into recovery instructions. The word of a find is
     not a query: the model chose it, and it did not leave the browser.
     """
     if command["action"] in FORM_ACTIONS:
-        return None
+        return {"action": command["action"]}
     keys = ("action", "value") if command["action"] == "find" else ("action", "index")
     return {k: command[k] for k in keys if k in command}
 
@@ -139,10 +139,10 @@ class Evidence:
             )
 
     def remember(self, command: dict):
+        if command["action"] in FORM_ACTIONS:
+            return
         # Indices are comparable only within the identical observation above.
         move = navigation(command)
-        if move is None:
-            return
         if move in self.attempted:
             raise StopBrowsing("repeated")
         self.attempted.append(move)

@@ -254,7 +254,7 @@ class Planner:
             if choice.action not in allowed:
                 raise ValueError("unavailable action")
             proposed = choice.command(page, self.goal)
-            if (navigation(proposed) or {"action": choice.action}) in tried:
+            if navigation(proposed) in tried:
                 raise ValueError("already tried")
         step = steps[0]
         command = step.command(page, self.goal)
