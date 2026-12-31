@@ -74,13 +74,20 @@ from app.memory.router import router as memory_router
 from app.proactivity.mail_run import MailRuns
 from app.proactivity.memory_proposals import MemoryProposals
 from app.proactivity.router import router as proposal_router
-from app.runtime import file_api, mobile
+from app.runtime import file_api, mobile, planner
 from app.runtime.check_requests import CheckProviders
 from app.runtime.checkpoint import RuntimeStore
 from app.runtime.clarification import QUESTION_RULES, ask_user
 from app.runtime.demo import get_schedule
 from app.runtime.graph import ACTION_PROMPTS, READ_PROMPTS
-from app.runtime.router import check_router, lifespan, mobile_router, router, start_read
+from app.runtime.router import (
+    check_router,
+    lifespan,
+    mobile_router,
+    router,
+    start_gateway,
+    start_read,
+)
 from app.websocket_v1 import PROTOCOL
 from app.websocket_v1.playground import follow_run, timeline
 
@@ -218,6 +225,7 @@ def install_playground(
             "/api/answer-reports",
             "/api/account",
             "/runs/read",
+            "/runs/gateway",
             "/runs/status",
             "/api/runs/status",
         ):
@@ -424,7 +432,8 @@ def install_playground(
             tools.append({"name": "web_search", "description": web_search.DESCRIPTION})
         if transport.enabled():
             tools.append({"name": "browser_use", "description": WEB_DESCRIPTION})
-        tools.append({"name": ask_user.name, "description": ask_user.description})
+        for tool in (ask_user, planner.plan_task):
+            tools.append({"name": tool.name, "description": tool.description})
         service = (
             getattr(request.state, "booking", None) if request.url.path == "/api/config" else None
         )
@@ -451,13 +460,15 @@ def install_playground(
             "openai_auto": automatic_routing(),
             "openai_model": openai_model_id() if os.getenv("OPENAI_API_KEY", "").strip() else None,
             "bedrock_model": model_id,
-            "system_prompt": (ACTION_PROMPTS if settings else READ_PROMPTS).system + QUESTION_RULES,
+            "system_prompt": (ACTION_PROMPTS if settings else READ_PROMPTS).system
+            + QUESTION_RULES
+            + planner.RULES,
             "tools": tools,
             "mobile_use": MobileConfig(
                 **mobile.SUPPORT.model_dump(),
                 routing=True,
                 vision=mobile.iphone_enabled()
-                and ModelRoutes.load(default_mode()).uses_openai(ModelRole.TOOL_SELECT),
+                and ModelRoutes.load(default_mode()).uses_openai(ModelRole.MOBILE_PLAN),
             )
             if mobile.enabled(request)
             else None,
@@ -553,6 +564,7 @@ def install_playground(
     routes = APIRouter(lifespan=playground_lifespan)
     routes.get("/config", response_model=WebConfig, tags=["설정"], summary="서버 설정 조회")(config)
     routes.post("/runs/read", status_code=202, include_in_schema=False)(start_read)
+    routes.post("/runs/gateway", status_code=202, include_in_schema=False)(start_gateway)
     routes.get("/runs/{run_id}/timeline", include_in_schema=False)(timeline)
 
     @routes.websocket("/runs/ws")

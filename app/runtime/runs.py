@@ -12,6 +12,7 @@ from uuid import UUID, uuid4
 from weakref import WeakKeyDictionary
 
 from pydantic import BaseModel, Field, model_serializer, model_validator
+from pydantic.json_schema import SkipJsonSchema
 
 from app.contracts import (
     AgentEvent,
@@ -47,6 +48,7 @@ from app.core.config import (
     MEMORY_ANSWER_MAX_TOKENS,
     BedrockConfigError,
     BedrockPreset,
+    GatewayPolicy,
     ModelRole,
     ModelRoutes,
     OpenAIConfigError,
@@ -70,7 +72,7 @@ from app.memory import conversation
 from app.memory.evidence import Evidence, MemoryChanged, MemoryInput
 from app.memory.store import MemoryStore
 
-from . import chat_preferences, file_tools
+from . import chat_preferences, file_tools, planner
 from .check_end import build_closed_check, confirmed_close
 from .check_execution import (
     CheckExecution,
@@ -124,7 +126,7 @@ from .mobile import MobileSession
 from .previews import RunPreviews
 from .proposal_source import ResolvedProblem
 from .routing import calculate, greeting_reply
-from .state import Mode, RunProgress
+from .state import GoalStep, Mode, RunProgress
 from .trace import RunTrace
 from .venue_tools import (
     CALENDAR_RULES,
@@ -228,6 +230,10 @@ class Lookup(BaseModel):
 
 
 class RunView(BaseModel):
+    # Playground 전용 응답이다. 같은 모델을 쓰는 개발자 API의 스키마에는 싣지 않는다.
+    llm_gateway: SkipJsonSchema[GatewayPolicy | None] = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     agent_loop: Literal["7c"] | None = Field(default=None, exclude_if=lambda v: v is None)
     venue_calendar: CalendarPlan | None = Field(default=None, exclude_if=lambda v: v is None)
     venue_follow_up: bool = Field(default=False, exclude_if=lambda v: not v)
@@ -539,6 +545,7 @@ class Run:
         mobile: MobileSession | None = None,
         learn: bool = True,
         read_loop: bool = False,
+        gateway_routes: ModelRoutes | None = None,
         files: Sequence[UUID] = (),
         file_revisions: dict[UUID, str] | None = None,
         previous: conversation.Exchange | None = None,
@@ -551,7 +558,7 @@ class Run:
         task = Task(task_id=uuid4(), scope=scope, source="user", goal=message)
         # 응답과 재조회가 모두 끊긴 시도는 모델 호출 전이다. 다시 써도 한 행만 남긴다.
         prior = storage.unconfirmed.get((scope, request_id)) if storage and request_id else None
-        run_id = prior[0] if prior else uuid4()
+        run_id = prior.run_id if prior else uuid4()
         self._setup(run_id, task, mode, voice_character if voice else None, phone, storage)
         self.read_loop = read_loop
         self.request_id = request_id
@@ -579,7 +586,7 @@ class Run:
         self.log_key_id = log_key_id
         self.usage_key_id = usage_key_id
         self.bedrock_preset = bedrock_preset() if mode == "bedrock" else None
-        self.routes = ModelRoutes.load(self.bedrock_preset or self.mode)
+        self.routes = gateway_routes or ModelRoutes.load(self.bedrock_preset or self.mode)
         self._launch()
 
     def _setup(
@@ -657,6 +664,7 @@ class Run:
         self.restored = False
         self._reconfirm_phone = False
         self._recovery_only = False
+        self._waiting_result = False
         self.expired = False
         self.suspending = False
         self.expiry: asyncio.TimerHandle | None = None
@@ -826,7 +834,10 @@ class Run:
             # First-turn chat still has these standard capabilities. Never remove
             # tools or skip evidence checks just to qualify for a shorter wait.
             if tracker.short_candidate:
-                tracker.default_chat_tools = frozenset({"ask_user", "get_schedule"})
+                defaults = {"ask_user", "get_schedule"}
+                if not self.read_loop:
+                    defaults.add(planner.plan_task.name)
+                tracker.default_chat_tools = frozenset(defaults)
             if self.usage_key_id is not None:
                 tracker.quota_subject = QuotaSubject.key(self.usage_key_id)
                 tracker.meter = self.storage.usage, self.usage_key_id
@@ -926,6 +937,21 @@ class Run:
     async def _reacquire(self) -> None:
         self._slot = run_capacity().reserve()
         await self._slot.wait()
+
+    async def _wait_for_result(self, signal: Awaitable[bool]) -> bool:
+        """외부 결과를 기다리는 동안 활성 실행 자리를 반납한다."""
+        self._waiting_result = True
+        if self._slot is not None:
+            self._release(self._slot)
+        try:
+            ready = await signal
+            self.trace.raise_if_stopped()
+            await self._reacquire()
+            if not await self._can_resume():
+                raise asyncio.CancelledError
+            return ready
+        finally:
+            self._waiting_result = False
 
     async def resume_after_report(self, until: datetime) -> bool:
         """이미 발신한 실행은 자리 대기가 끝나도 미발신으로 만료시키지 않는다."""
@@ -1075,6 +1101,10 @@ class Run:
             progress = ProgressPreview(
                 stage="queued", title="승인을 저장했습니다. 아직 실행하지 않았습니다."
             )
+        elif self.result is None and self._waiting_result:
+            progress = ProgressPreview(
+                stage="tool", title="요청을 보냈어요. 처리 결과를 기다리고 있어요."
+            )
         elif self.result is None:
             progress = self.previews.progress(
                 status=status,
@@ -1089,6 +1119,7 @@ class Run:
                 unknown=bool(self.approval and self.approval.recovery_reason == "unknown_outcome"),
             )
         return RunView(
+            llm_gateway=self.routes.llm_gateway if self.routes else None,
             agent_loop="7c" if self.read_loop else None,
             mobile=self.mobile.grant if self.mobile else None,
             approval=self.approval if self.checks is None else None,
@@ -1140,6 +1171,10 @@ class Run:
 
     def _lookup(self, day: str, result: str) -> None:
         self.lookups.append(Lookup(input={"day": day}, output=result))
+
+    def show_plan(self, plan: list[GoalStep]) -> None:
+        self.previews.show_plan(plan)
+        self.changed.set()
 
     def capture_progress(self) -> RunProgress:
         # 마지막 실행 기록 이후의 추적·검색 이벤트만 남긴다. 음성·화면은 제외한다.
@@ -1239,7 +1274,9 @@ class Run:
                     if confirmed:
                         return
                     if confirmed is None and self.request_id is not None:
-                        self.storage.remember_unconfirmed(self.task.scope, self.request_id, self.id)
+                        self.storage.remember_unconfirmed(
+                            self.task.scope, self.request_id, self.id, self.routes.llm_gateway
+                        )
                 if self.trace:
                     self.trace.log.event("checkpoint", "failed", error_code="SAVE_FAILED")
                 raise
@@ -2263,6 +2300,7 @@ class Run:
                 routes=self.routes,
                 answer_rules=self._answer_rules if self.check is None else None,
                 choice_review=review_choice if self.venues and not self.chat_only else None,
+                wait_for_result=self._wait_for_result,
                 memory=memory,
                 files=self._file_input,
                 checkpointer=self.storage.saver,
@@ -2933,7 +2971,10 @@ class Run:
                 changes = {key: arguments[key] for key in edits if key in arguments}
                 if arguments != action.arguments | changes:
                     raise ValueError("수정 요청과 무관한 항목이 변경되었습니다.")
-            action = action.model_copy(update={"arguments": arguments})
+            revised = action.model_copy(update={"arguments": arguments})
+            if spec.target_key and planner.target(spec, revised) != planner.target(spec, action):
+                raise ValueError("승인할 대상을 변경할 수 없습니다.")
+            action = revised
             if preview:
                 preview.check_inputs(action)
         self.expiry.cancel()

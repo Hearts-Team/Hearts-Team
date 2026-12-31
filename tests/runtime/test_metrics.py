@@ -142,9 +142,9 @@ def test_model_request_belongs_to_the_plan_step(clock, ledger):
     [
         (ModelRole.TOOL_SELECT, ReplyIntent, "llm.chat_reply"),
         (ModelRole.TOOL_SELECT, RouteChoice, "llm.mobile_route"),
-        (ModelRole.TOOL_SELECT, Choice, "llm.mobile_use"),
-        (ModelRole.TOOL_SELECT, VisualChoice, "llm.mobile_use"),
-        (ModelRole.TOOL_SELECT, ShoppingAction, "llm.shopping"),
+        (ModelRole.MOBILE_PLAN, Choice, "llm.mobile_use"),
+        (ModelRole.MOBILE_PLAN, VisualChoice, "llm.mobile_use"),
+        (ModelRole.MOBILE_PLAN, ShoppingAction, "llm.shopping"),
         (ModelRole.MEMORY_EXTRACT, Judgement, "llm.memory_judge"),
         (ModelRole.MEMORY_EXTRACT, Extraction, "llm.memory_extract"),
         (ModelRole.NOTICE_READ, NoticeReading, "llm.notice_read"),

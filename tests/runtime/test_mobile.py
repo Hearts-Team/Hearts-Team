@@ -7,11 +7,12 @@ import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Event
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
 
-from app.core.config import ModelRole
+from app.core.config import OPENAI_MODEL_ID, ModelRole
 from app.interaction import mobile_use
 from app.runtime import mobile
 
@@ -165,6 +166,8 @@ def test_new_goal_and_screen(api_client, fixture, platform, api, monkeypatch):
     client, key, headers = api_client
     sent, replies = api
     monkeypatch.setenv("OPENAI_API_KEY", "offline-test")
+    monkeypatch.setenv("HEARTS_MAIN_MODEL", "auto")
+    monkeypatch.setenv("HEARTS_LLM_MODELS", '{"tool_select":"luna","browser_plan":"openai"}')
     monkeypatch.setattr(mobile, "WAIT_SECONDS", 5)
     target = fixture["after"]["screen"]["elements"][0]
     for op, item, message in [
@@ -203,6 +206,8 @@ def test_new_goal_and_screen(api_client, fixture, platform, api, monkeypatch):
     post("mobile", first, 409)
     assert client.get(path, headers=headers).json()["mobile"]["intent_rev"] == 2
     assert post("steer", fixture["update"]) == fixture["awaiting"]
+    # 새 실행의 모델 설정을 바꿔도 기존 세션의 재개와 재접수는 원래 선택을 쓴다.
+    monkeypatch.setenv("HEARTS_LLM_MODELS", '{"mobile_plan":"luna"}')
     replay = client.post("/api/runs", json=fixture["start"], headers=headers).raise_for_status()
     assert replay.json()["mobile"]["intent_rev"] == 2
     post("mobile", fixture["poll"], 409)
@@ -219,6 +224,12 @@ def test_new_goal_and_screen(api_client, fixture, platform, api, monkeypatch):
     assert result["status"] == "completed" and result["message"] == target["label"]
     assert result["mobile"]["intent_rev"] == 2
     assert len(sent) == 3 and "7천 원 이하만" in json.dumps(sent[1], ensure_ascii=False)
+    assert [request["model"] for request in sent] == [OPENAI_MODEL_ID] * 3
+    usage = result["summary"]["bedrock"]
+    (role,) = usage["roles"]
+    assert role["role"] == "mobile_plan" and role["model_id"] == OPENAI_MODEL_ID
+    assert role["requests"] == usage["total_requests"] == 3 and not role["retries"]
+    assert role["estimated_cost_usd"] == usage["estimated_cost_usd"] > 0
     assert "7500원" not in str(result) and old["command_id"] not in str(result)
     assert client.get(path, headers=key).status_code == 404
     post("mobile", fixture["after"], 409)
@@ -281,7 +292,7 @@ def test_pause_during_model_and_poll(api_client, fixture, monkeypatch):
             break
         result = post("mobile", dict(fixture["poll"], turn_id=turn))
     assert result["target"] == "2" and len(calls) == 2
-    assert calls[1]["role"] == ModelRole.TOOL_SELECT
+    assert calls[1]["role"] == ModelRole.MOBILE_PLAN
     assert calls[1]["context"].quota_subject is not None
     assert "7천 원 이하만" in calls[1]["messages"][1].content
     assert headers["X-Mobile-Token"] not in str(calls)
@@ -404,6 +415,8 @@ def test_vision_sdk_request(api_client, fixture, api, monkeypatch, run_logs, cap
     client, key, headers = api_client
     sent, replies = api
     monkeypatch.setenv("OPENAI_API_KEY", "offline-test")
+    monkeypatch.setenv("HEARTS_MAIN_MODEL", "openai")
+    monkeypatch.setenv("HEARTS_LLM_MODELS", '{"tool_select":"nova","mobile_plan":"openai"}')
     monkeypatch.setattr(mobile, "WAIT_SECONDS", 5)
     assert client.get("/api/config", headers=key).json()["mobile_use"]["vision"] is True
     app = "org.example.shop"
@@ -432,6 +445,8 @@ def test_vision_sdk_request(api_client, fixture, api, monkeypatch, run_logs, cap
     )
     result = client.post(path + "/mobile", json=turn, headers=headers).raise_for_status()
     assert result.json()["target"] == "native-handle" and JPEG not in result.text
+    assert sent[0]["model"] == OPENAI_MODEL_ID
+    assert [e["role"] for e in run_logs() if e["stage"] == "llm"] == ["mobile_plan"]
     parts = sent[0]["input"][-1]["content"]
     images = [part["image_url"] for part in parts if part["type"] == "input_image"]
     assert images == ["data:image/jpeg;base64," + JPEG]
@@ -444,6 +459,24 @@ def test_vision_sdk_request(api_client, fixture, api, monkeypatch, run_logs, cap
     assert len(sent) == 1
     client.post(path + "/cancel", headers=headers, json={}).raise_for_status()
     assert JPEG not in str(run_logs()) and JPEG not in caplog.text
+
+
+def test_non_openai_mobile_plan_rejects_image_before_model(api_client, fixture, monkeypatch):
+    client, key, headers = api_client
+    monkeypatch.setenv("HEARTS_MAIN_MODEL", "openai")
+    monkeypatch.setenv("HEARTS_LLM_MODELS", '{"tool_select":"openai","mobile_plan":"nova"}')
+    monkeypatch.setattr(mobile, "WAIT_SECONDS", 5)
+    request = AsyncMock()
+    monkeypatch.setattr(mobile_use.gateway, "structured", request)
+    assert not client.get("/api/config", headers=key).json()["mobile_use"].get("vision")
+    app = "org.example.shop"
+    fixture["start"]["mobile"].update(vision=True, allowed_apps=[app])
+    path = start(client, headers, fixture)
+    turn = fixture["first"]
+    turn["screen"].update(app_key=app, image_jpeg=JPEG)
+    result = client.post(path + "/mobile", json=turn, headers=headers).raise_for_status()
+    assert result.json()["kind"] == "handoff"
+    request.assert_not_called()
 
 
 def test_iphone_vision_uses_native_options_and_preserves_device_handles(

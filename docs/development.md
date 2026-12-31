@@ -273,7 +273,7 @@ Nginx의 업로드 블록은 마지막에 지웁니다. 남겨 두어도 업로�
 [저장소를 분리한 이유와 전송 범위](run-logging.md#저장소를-분리한-이유) · [개인정보와 삭제](privacy.md#실행-로그)
 
 1. 서울의 기존 개발 스택에서 [템플릿](../deploy/dev.yml)의 `RuntimeLogGroup`, `RuntimeLogStream`, `RuntimeLogWriter`를 확인합니다. 이 세 리소스만 추가하면 그룹 보관 기간은 30일이고 호스트 역할에는 `api` 스트림의 `logs:PutLogEvents`만 추가됩니다. 기존 파라미터를 유지하고 변경 세트에 호스트 교체나 관련 없는 권한 변경이 있으면 분리하세요. 스택 삭제 시에도 그룹과 스트림을 유지하므로 같은 이름으로 재생성하기 전에 기존 리소스를 확인합니다.
-2. 호스트에서 Docker Compose 프로젝트가 `hearts`, 서비스가 `api`인지 확인합니다. 키 가명 설정은 끕니다. [전송기](../deploy/runtime_logs.py)와 [systemd 서비스](../deploy/hearts-diagnostics.service)를 검토해 서버에 복사합니다. 앱 자동 배포는 이 두 파일을 호스트에 설치하지 않습니다. 아래 명령은 두 파일이 있는 디렉터리에서 실행합니다. Python 3.12와 AWS CLI v2가 필요합니다. 서비스의 PATH는 Ubuntu의 AWS CLI 설치 경로에 맞춥니다.
+2. 새 역할을 추가할 때는 해당 역할을 허용하는 전송기를 API보다 먼저 반영합니다. 이전 전송기는 `mobile_plan` 등 모르는 역할의 로그를 제외합니다. 호스트에서 Docker Compose 프로젝트가 `hearts`, 서비스가 `api`인지 확인합니다. 키 가명 설정은 끕니다. [전송기](../deploy/runtime_logs.py)와 [systemd 서비스](../deploy/hearts-diagnostics.service)를 검토해 서버에 복사합니다. 앱 자동 배포는 이 두 파일을 호스트에 설치하지 않습니다. 아래 명령은 두 파일이 있는 디렉터리에서 실행합니다. Python 3.12와 AWS CLI v2가 필요합니다. 서비스의 PATH는 Ubuntu의 AWS CLI 설치 경로에 맞춥니다.
 
 ```bash
 sudo install -o root -g root -m 0644 runtime_logs.py /usr/local/lib/hearts-diagnostics.py
@@ -1055,12 +1055,20 @@ Nginx는 CI/CD 배포 대상에서 제외되어 있습니다. 기존 설정으�
 
 Runtime, Memory, Browser Use, Proactivity는 [공통 Gateway](../app/core/gateway.py)를 사용합니다. 모델은 다음 행동을 제안하고 도구 실행과 승인·복구는 Runtime이 담당합니다. 메일 분류나 기억 추출을 위해 새 Agent를 띄우지 않습니다.
 
+[Playground의 LLM Gateway](interfaces.md#playground에서-llm-gateway-고르기)에서 새 OpenAI 실행의 메인 모델을 고를 수 있습니다. 서버 기본은 아래 설정을 따릅니다. Luna·Terra 고정과 자동 선택은 해당 실행에서만 각각 `HEARTS_MAIN_MODEL`을 `luna`·`openai`·`auto`로 설정한 것과 같습니다. 서버 환경, 다른 실행, 역할별 명시 설정, 공통 대기열과 비용 한도는 바꾸지 않습니다.
+
+**혼합 · 7c**는 OpenAI와 7c 읽기 전용을 고른 실행에서만 사용할 수 있습니다. 최초 계획은 Luna가 세우고 검토가 필요한 항목을 함께 제안합니다. 별도 분류 호출은 없습니다. “월요일과 화요일 일정 알려줘”처럼 여러 건을 읽어도 확인이 끝나면 그대로 마칩니다.
+
+- “월요일 면접 시간과 장소를 교차 확인해 줘”는 혼합 전용 가상 예시입니다. 일정과 초대장을 대조해 시간과 장소가 모두 다르고, Luna가 두 항목을 함께 검토하자고 제안했을 때만 Terra에 확정 자료 선택을 한 번 요청합니다. 제안이 없거나 일부만 다르면 확인된 결과만 남깁니다. Terra에는 검토할 항목과 허용된 조회 방법을 전달합니다. 원문이나 도구 결과는 다시 보내지 않습니다.
+- 두 모델의 전송에는 비용이 발생합니다. 혼합에서는 `HEARTS_LLM_BUDGET_PATH`에 공통 비용 원장의 절대 경로가 필요합니다. 키나 원장 경로 설정이 없거나 `reason`을 `openai` 이외의 값으로 지정하면 새 혼합 요청은 422로 거절됩니다. 혼합 계획의 접수와 전송 이력도 같은 원장에 기록하며, 서버 재시작 후 7c 실행을 다시 시작하지 않습니다.
+
 | 고정 모델 모드의 호출 역할 | 역할 설정을 생략하면 |
 | --- | --- |
 | `agent` (도구 선택과 채팅 답변) | `HEARTS_MAIN_MODEL`로 지정합니다. 기본은 OpenAI Terra입니다. |
 | `answer` (음성 최종 답변), `memory_select`, `memory_extract` | 실행의 메인 모델 |
 | `propose` ([기억으로 만든 제안](interfaces.md#기억으로-만든-제안)) | 서버의 기본 모델 |
 | `notice_read` ([다른 앱의 알림](../app/integration/notices.py)에서 업무명과 시각을 뽑고, 알릴 일인지와 이미 알린 일인지 판단하기) | 서버의 기본 모델 |
+| `mobile_plan` (현재 화면 조작과 상품 비교의 다음 행동) | 실행의 메인 모델 |
 | `browser_plan` | `BEDROCK_BROWSER_MODEL_ID`의 Nova 2 Lite |
 | `mail_classify`, `mail_group`, `mail_compare` | `BEDROCK_MODEL_ID`의 Ergo |
 
@@ -1076,14 +1084,15 @@ HEARTS_LLM_MODELS='{"memory_select":"luna","memory_extract":"luna"}'
 
 #### 자동 선택
 
-서버 `.env`에 `HEARTS_MAIN_MODEL=auto`를 지정하고 API를 다시 시작하세요. OpenAI에서 두 모델 모두 호출할 수 있어야 합니다. API의 `mode`는 기존 `openai`를 사용합니다. `bedrock`과 `mock`에는 이 정책을 적용하지 않습니다. 이전 설정으로 되돌리려면 `HEARTS_MAIN_MODEL`을 원래 값으로 돌리고 재시작하세요. 대기 중인 실행은 처음 저장한 정책을 유지합니다.
+서버 기본값을 자동으로 바꾸려면 `.env`에 `HEARTS_MAIN_MODEL=auto`를 지정하고 API를 다시 시작하세요. OpenAI에서 두 모델 모두 호출할 수 있어야 합니다. API의 `mode`는 기존 `openai`를 사용합니다. `bedrock`과 `mock`에는 이 정책을 적용하지 않습니다. 이전 설정으로 되돌리려면 `HEARTS_MAIN_MODEL`을 원래 값으로 돌리고 재시작하세요. 대기 중인 실행은 처음 저장한 정책을 유지합니다.
 
 [판단 기준](../app/runtime/routing.py)은 사용자 요청의 표현과 현재 실행 상태를 사용합니다. 별도의 분류 요청은 보내지 않습니다. 표현에 따른 분류에는 오차가 있을 수 있으며 모델이 실제로 제안한 도구와 인자는 기존 Runtime이 검증합니다.
 
 | 판단 시점 | 역할 | 기본 모델 |
 | --- | --- | --- |
 | 일반 대화 | `chat` | Luna |
-| 일정·검색 등 조회 요청, 추가 질문에 답변을 받은 후의 도구 선택 | `tool_select` | Luna |
+| 일정·검색 등 조회 요청, 추가 질문에 답변을 받은 후의 도구 선택, 채팅과 기기 작업 구분 | `tool_select` | Luna |
+| 모바일 화면이나 상품 목록에서 다음 행동을 고를 때 | `mobile_plan` | Terra |
 | 일반 조회 한 건 이후 답변 또는 다음 도구 결정 | `answer` | Luna |
 | 심층 분석·비교·장단점 등 명시적인 추론 요청 | `reason` | Terra |
 | 전화·통화 관련 초안 | `phone_draft` | Terra |
@@ -1092,6 +1101,7 @@ HEARTS_LLM_MODELS='{"memory_select":"luna","memory_extract":"luna"}'
 | 다른 앱의 알림에서 업무명과 시각을 뽑고 알릴지 판단할 때 | `notice_read` | Terra |
 
 - 상위 판단에서 Terra를 한 번 사용하면 그 실행의 남은 판단과 음성 최종 답변은 Terra가 맡습니다. Luna에서 Terra로의 전환은 최대 한 번입니다. 승인·추가 질문 후 재개할 때도 전환 지점을 유지합니다. 요청 제한이나 오류를 이유로 모델을 교체하지 않습니다.
+- 화면 판단은 `tool_select` 설정을 상속하지 않습니다. 기존에 이 역할로 화면의 수신처를 지정했다면 배포 전에 `HEARTS_LLM_MODELS`에 `mobile_plan`도 지정하세요. 예를 들어 기존 설정에 `"mobile_plan":"luna"`를 추가하면 화면 판단만 Luna로 바뀝니다. iPhone 화면 이미지는 `mobile_plan`이 OpenAI일 때만 보냅니다.
 - `HEARTS_LLM_MODELS`에서 `chat`, `tool_select`, `answer`, `phone_draft`는 `luna` 또는 `openai`로 지정할 수 있습니다. `reason`과 `synthesize`는 `openai`로 고정합니다. 역할 설정이 없으면 기억 선택·추출은 Terra, 브라우저 판단은 Nova 2 Lite, 메일 판단은 기존 Bedrock 모델을 유지합니다.
 - 별도 제약이 없는 새 텍스트 요청 전체가 아래 형식 중 하나면 기억 저장·삭제 판단과 공공데이터 후보 검색을 생략합니다. [앞의 답에 이어 말한 요청](interfaces.md#앞의-답에-이어-말하기), 중단 후 재개, 승인·추가 답변, 다른 부탁이나 사실이 섞인 문장은 해당하지 않습니다.
   - `17 × 0 = ?`처럼 0 이상 12자리 이하 정수 두 개의 덧셈·뺄셈·곱셈.
@@ -1272,7 +1282,7 @@ OpenAI와 Bedrock의 [오류 분류](../app/core/llm_recovery.py)를 Runtime, Me
 - 각 부류 안에서는 서버가 확인한 소유자별로 차례를 돌립니다. 같은 소유자의 여러 키는 한 차례를 공유합니다. 소유자 조회기를 쓰지 않는 환경은 인증된 키 단위입니다. 개인 한도 대상이 없는 작업은 부류 안에서 하나의 차례를 공유하고 전용 자리에는 들어가지 않습니다. 한 소유자당 최대 4건 동시 실행, 대기 포함 16건입니다. 짧은 첫 답변·그 밖의 직접 요청·배경 작업은 각각 최대 64건까지 받습니다. 대기 한도 초과 시 기존 `QUEUE_TIMEOUT` 경로로 종료합니다. 비용 예약은 전송 자리를 확보한 뒤 시작합니다.
 - 같은 차례에서는 먼저 준비된 요청의 모델을 기준으로 첫 시도와 준비된 재시도의 기존 순서를 적용합니다. 첫 시도를 최대 4회 우선한 뒤 재시도에 기회를 줍니다. 새 재시도 권한은 생기지 않습니다. 대기 중 취소하면 줄에서 빠집니다.
 - `HEARTS_LLM_ALLOCATION`은 이벤트 루프의 제한기를 처음 만들 때 읽습니다. 빈 값이나 알 수 없는 이름은 전송 전 정책 오류로 처리합니다. 설정을 고치면 미송신 건의 첫 전송이 가능합니다. 기본 `shared`는 8개 전체를 공용으로 순환합니다. `reserved`는 짧은 직접 대화에 1개를 남깁니다. `adaptive`는 해당 대기자가 준비됐을 때부터 전용 배정 후 100ms까지 한 자리를 보호합니다. 동작 중인 전송은 빼앗지 않습니다. 전체가 1개면 항상 공용입니다. 전용 배정을 못 받은 짧은 대화는 원래 순번으로 공용 차례에도 참여합니다.
-- [전용 후보 판별](../app/core/usage.py)은 인증된 직접 요청의 첫 `chat` 판단에 한정합니다. 새 자동 선택 실행이며 기억·파일·이전 대화·음성 없이 시스템 지침 4,096자 이하와 사용자 입력 256자 이하, 최대 출력 1,024토큰 이하인 경로가 대상입니다. 첫 대화의 기본 도구 `get_schedule`과 `ask_user`는 그대로 둡니다. 추가 도구, 도구 선택 판단, 후속 판단, 고정 `agent` 역할은 공용입니다. 짧은 답변을 만들려고 도구를 빼거나 출력을 자르지 않습니다.
+- [전용 후보 판별](../app/core/usage.py)은 인증된 직접 요청의 첫 `chat` 판단에 한정합니다. 새 자동 선택 실행이며 기억·파일·이전 대화·음성 없이 시스템 지침 4,096자 이하와 사용자 입력 256자 이하, 최대 출력 1,024토큰 이하인 경로가 대상입니다. 첫 대화에서 기본 도구 `get_schedule`, `ask_user`와 일반 대화의 계획 도구 `plan_task`를 유지합니다. 추가 도구, 도구 선택 판단, 후속 판단, 고정 `agent` 역할은 공용입니다. 짧은 답변을 만들려고 도구를 빼거나 출력을 자르지 않습니다.
 - `python -m tools.gateway_queue_bench`로 [동일한 모의 입력](../tools/gateway_queue_bench.py)을 정책별로 세 번씩 비교할 수 있습니다. 외부 업체 호출 없이 실제 제한기에서 전송 대기와 모의 응답 완료를 측정합니다. 각 API 프로세스 안에서만 유효합니다. 기능별 서버를 추가할 때는 같은 한도를 공유할 단일 배정 주체가 필요합니다.
 - 일시적인 HTTP 429 또는 `ThrottlingException`을 받으면 해당 모델의 새 전송을 1초간 멈춥니다. 대기 시작 전에 보낸 요청이 5건 모두 요청 제한을 받아도 한 단계만 올립니다. 대기가 끝난 뒤 새 요청이 다시 제한될 때마다 2초, 4초, 8초, 최대 16초까지 늘립니다. 늦게 도착한 응답도 더 긴 `Retry-After`를 지정하면 종료 시각을 연장합니다. 대기 후 시작한 호출이 성공하거나 진행 중인 호출 없이 60초가 지나면 다음 제한은 다시 1초부터 시작합니다.
 - `Retry-After`와 `retry-after-ms`를 함께 받으면 더 긴 쪽을 적용합니다.
