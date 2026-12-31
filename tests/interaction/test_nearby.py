@@ -60,8 +60,8 @@ def client():
         yield client
 
 
-def call(locate=None, **args):
-    spec = nearby.nearby_tool(locate)
+def call(locate=None, found=None, **args):
+    spec = nearby.nearby_tool(locate, found)
     result = asyncio.run(
         spec.ainvoke({"name": spec.name, "args": args, "type": "tool_call", "id": "1"})
     )
@@ -105,6 +105,47 @@ def test_named_place_never_asks_for_the_device_location(send):
     assert second.path.endswith("/keyword.json") and second.params["query"] == "돈까스"
     assert outcome == ToolOutcome.SUCCEEDED
     assert json.loads(text)["center"] == {"name": "가상역", "address": "가상시 가상로 1"}
+
+
+def test_map_keeps_only_places_in_the_answer(send):
+    places = [
+        place(
+            f"가상 카페 {i}",
+            HERE[0] + i / 1000,
+            HERE[1],
+            place_url=f"http://place.map.kakao.com/{i}",
+        )
+        for i in range(1, 8)
+    ]
+    maps = []
+    send.return_value = found(*places, place("링크 없음", *HERE, place_url="https://example.com/1"))
+    text, _ = call(AsyncMock(return_value=HERE), maps.append, query="카페")
+    # 모델은 좌표를 받지 않고, 앱에 보내는 지도에도 사용자의 위치는 없다.
+    assert "latitude" not in text and maps[0].center is None
+    shown = maps[0].shown("가상 카페 3과 가상 카페 1을 추천해요.")
+    assert [p.name for p in shown.places] == ["가상 카페 1", "가상 카페 3"]
+    assert shown.places[0].url == "https://place.map.kakao.com/1"
+    assert shown.places[0].distance_m == 110
+    # 답변에 이름이 없으면 가까운 5곳을 보여 준다. 카카오맵 장소가 아닌 링크는 보내지 않는다.
+    assert [p.name for p in maps[0].shown("다섯 곳을 찾았어요.").places] == [
+        f"가상 카페 {i}" for i in range(1, 6)
+    ]
+    assert nearby.Found(center=None, places=[]).shown("없어요.") is None
+
+
+def test_map_marks_the_named_place_and_merges_the_same_center(send):
+    maps = []
+    station = place("가상역", *HERE)
+    for name in ("돈까스집", "약국"):
+        number = len(maps) + 1
+        link = f"https://place.map.kakao.com/{number}"
+        send.side_effect = [found(station), found(place(name, *HERE, place_url=link))]
+        call(None, maps.append, query=name, near="가상역")
+    merged = maps[0].merged(maps[0]).merged(maps[1])
+    assert merged.center.name == "가상역"
+    assert [p.name for p in merged.places] == ["돈까스집", "약국"]
+    other = nearby.Found(center=None, places=maps[1].places)
+    assert maps[0].merged(other) is other
 
 
 def test_two_searches_share_one_location_request(send):
@@ -182,6 +223,11 @@ def test_location_is_requested_once_and_leaves_no_trace(client, send, monkeypatc
     assert client.post(path + "/location", json=body).status_code == 204
     result = wait_for_run(client, path, "completed")
     assert result["message"] == "가상 카페가 있어요." and "location_request" not in result
+    # 지도는 찾은 장소만 알려 준다. 사용자의 위치는 앱이 이미 알고 있다.
+    shown = result.pop("nearby_map")
+    assert "center" not in shown or shown["center"] is None
+    assert [p["name"] for p in shown["places"]] == ["가상 카페"]
+    assert "nearby_map" not in client.get(path + "/events").text.split("event: result\n")[0]
     assert client.post(path + "/location", json=body).status_code == 409
     events = client.get(path + "/events").text
     assert events.count("event: location_request\n") == 1
