@@ -1146,6 +1146,7 @@ class Run:
             if self.check
             else self.pending_question,
             location_request=self.location_request,
+            nearby_map=self._nearby_map(),
             task_preview=self.previews.task(self.task.source),
             progress_preview=progress,
             result_preview=result,
