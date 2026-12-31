@@ -6,7 +6,7 @@ from collections.abc import Awaitable, Callable
 from math import cos, hypot, radians
 
 from langchain_core.tools import tool
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.contracts import MapPlace, MapPoint, NearbyMap, ToolOutcome
 from app.integration.connectors import kakao_local
@@ -78,8 +78,33 @@ class Found(BaseModel):
         return NearbyMap(center=self.center, places=tuple(places)) if places else None
 
 
-def nearby_tool(locate: Callable[[], Awaitable[Point | None]] | None = None):
-    """locate는 이 기기에서 위치 사용을 허용한 경우에만 넘긴다. 좌표는 이 도구 밖에 남기지 않는다."""
+def _candidates(ranked: list[tuple[int, kakao_local.Place]]) -> list[MapPlace]:
+    places = []
+    for distance, place in ranked:
+        try:
+            places.append(
+                MapPlace(
+                    name=place.place_name,
+                    latitude=place.latitude,
+                    longitude=place.longitude,
+                    address=place.road_address_name or place.address_name,
+                    distance_m=distance,
+                    url=_link(place.place_url),
+                )
+            )
+        except ValidationError:
+            continue  # 지도에 그릴 수 없는 장소도 글 답변에는 남는다.
+    return places
+
+
+def nearby_tool(
+    locate: Callable[[], Awaitable[Point | None]] | None = None,
+    found: Callable[[Found], None] | None = None,
+):
+    """locate는 이 기기에서 위치 사용을 허용한 경우에만 넘긴다. 받은 좌표는 이 도구 밖에 남기지 않는다.
+
+    found에는 찾은 장소의 좌표만 넘긴다. 모델에는 좌표를 보내지 않는다.
+    """
     lock = asyncio.Lock()
     located: list[Point | None] = []
 
@@ -100,7 +125,7 @@ def nearby_tool(locate: Callable[[], Awaitable[Point | None]] | None = None):
                 "검색을 보내지 않았습니다. 업종과 공개된 장소 이름만 넣으세요.",
                 ToolOutcome.FAILED,
             )
-        center = "현재 위치"
+        center, marker = "현재 위치", None
         if near:
             bases = await kakao_local.search(near)
             if bases is None:
@@ -116,6 +141,7 @@ def nearby_tool(locate: Callable[[], Awaitable[Point | None]] | None = None):
                 "name": base.place_name,
                 "address": base.road_address_name or base.address_name,
             }
+            marker = MapPoint(name=base.place_name, latitude=point[0], longitude=point[1])
         elif (point := await here()) is None:
             return NO_LOCATION, ToolOutcome.FAILED
 
@@ -137,6 +163,8 @@ def nearby_tool(locate: Callable[[], Awaitable[Point | None]] | None = None):
             }
             for distance, place in ranked[:PLACE_LIMIT]
         ]
+        if found:
+            found(Found(center=marker, places=_candidates(ranked[:PLACE_LIMIT])))
         text = json.dumps(
             {"center": center, "radius_m": radius_m, "places": rows},
             ensure_ascii=False,
