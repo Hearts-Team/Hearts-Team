@@ -2,6 +2,9 @@
 
 import asyncio
 import json
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from uuid import uuid4
@@ -71,6 +74,45 @@ def test_simultaneous_key_reservations_roll_back_server_debit_and_warn_once(key)
     assert alert.scope == "key" and alert.status == "warning"
     assert not asyncio.run(quotas.reserve(subject, run_id=uuid4(), amount=1)).settle(1)
     assert quotas.daily_budgets([subject])[subject].remaining_usd == 0.199999999
+
+
+@pytest.mark.parametrize("change", ["none", "overspent", "stuck"])
+def test_final_balance_check_waits_briefly_for_another_ledger_write(
+    key, budget_path, monkeypatch, change
+):
+    """새 파일의 설명 요청이 비용을 예약하는 순간에도 답변 요청을 보낸다."""
+    monkeypatch.setattr(budget, "FINAL_READ_WAIT", 0.05 if change == "stuck" else 5)
+    hold, _ = asyncio.run(
+        QuotaManager().start(
+            None,
+            QuotaSubject.key(key),
+            run_id=uuid4(),
+            amount=lambda: 100_000_000,
+            background=False,
+        )
+    )
+    with (
+        ThreadPoolExecutor(1) as pool,
+        closing(sqlite3.connect(budget_path, isolation_level=None)) as writer,
+    ):
+        writer.execute("BEGIN EXCLUSIVE")
+        checking = pool.submit(hold.confirm_balance)
+        if change == "stuck":
+            with pytest.raises(BudgetExceeded, match="ledger_unavailable"):
+                checking.result(timeout=10)
+            writer.execute("ROLLBACK")
+            return
+        with pytest.raises(TimeoutError):
+            checking.result(timeout=0.2)
+        if change == "overspent":
+            writer.execute("UPDATE spend SET amount = amount + ?", (2 * NANO,))
+        writer.execute("COMMIT")
+        if change == "overspent":
+            # 기다린 뒤에는 새로 확정된 금액으로 판단한다.
+            with pytest.raises(BudgetExceeded, match="daily"):
+                checking.result(timeout=10)
+        else:
+            checking.result(timeout=10)
 
 
 def test_midnight_settlement_and_restored_warnings(key, monkeypatch):

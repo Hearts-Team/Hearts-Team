@@ -108,13 +108,19 @@ def _epoch_us(value: datetime) -> int:
     return (value - datetime(1970, 1, 1, tzinfo=timezone.utc)) // timedelta(microseconds=1)
 
 
+# 다른 호출의 짧은 장부 쓰기는 기다리고, 그 이상은 전송을 보류한다.
+FINAL_READ_WAIT = 0.5
+
+
 @contextmanager
 def _transaction(path: Path, *, final_read: bool = False):
     # 같은 호스트의 API와 배치 프로세스가 잔액 조회부터 변경까지 한 잠금을 공유한다.
     try:
         if final_read:
-            # 마지막 권한 확인 뒤에는 원장 초기화·쓰기 잠금 대기 없이 한 시점만 읽는다.
-            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
+            # 마지막 권한 확인 뒤에는 원장을 만들거나 쓰지 않고 한 시점만 읽는다.
+            with closing(
+                sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=FINAL_READ_WAIT)
+            ) as db:
                 db.execute("BEGIN")
                 yield db
             return
