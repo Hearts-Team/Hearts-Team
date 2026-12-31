@@ -827,7 +827,10 @@ class Run:
             # First-turn chat still has these standard capabilities. Never remove
             # tools or skip evidence checks just to qualify for a shorter wait.
             if tracker.short_candidate:
-                tracker.default_chat_tools = frozenset({"ask_user", "get_schedule"})
+                defaults = {"ask_user", "get_schedule"}
+                if not self.read_loop:
+                    defaults.add(planner.plan_task.name)
+                tracker.default_chat_tools = frozenset(defaults)
             if self.usage_key_id is not None:
                 tracker.quota_subject = QuotaSubject.key(self.usage_key_id)
                 tracker.meter = self.storage.usage, self.usage_key_id
