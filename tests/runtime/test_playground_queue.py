@@ -8,8 +8,10 @@ from uuid import UUID, uuid4
 
 import pytest
 from psycopg.rows import dict_row
+from starlette.websockets import WebSocketDisconnect
 
 from app.core.config import LUNA_MODEL_ID, OPENAI_MODEL_ID
+from app.core.developer_keys import digest, keys
 from app.developer_openapi import SCHEMA_PATH
 from app.playground import scope_for
 from app.runtime import queued_turn, runs
@@ -21,7 +23,16 @@ from app.runtime.queue.pool import WorkerPool
 from app.runtime.queued_turn import _Jobs, erase_turns
 from tools.memory_lab import db
 
-from .api_helpers import issue, local_client, shared_client, stream_result, wait_for_run, web
+from .api_helpers import (
+    HOST,
+    expire_keys,
+    issue,
+    local_client,
+    shared_client,
+    stream_result,
+    wait_for_run,
+    web,
+)
 from .openai_helpers import call as model_call
 from .openai_helpers import message, response
 from .queue.helpers import clear, complete, database
@@ -303,6 +314,7 @@ def gateway_api(api, monkeypatch):
     monkeypatch.setenv("HEARTS_MAIN_MODEL", "openai")
     monkeypatch.delenv("HEARTS_LLM_MODELS", raising=False)
     monkeypatch.delenv("HEARTS_MEMORY", raising=False)
+    monkeypatch.delenv(ANDROID_7B, raising=False)
     monkeypatch.delenv(ANDROID_7C_ALL, raising=False)
     monkeypatch.delenv(ANDROID_7C, raising=False)
     monkeypatch.delenv(ANDROID_ALL, raising=False)
@@ -314,6 +326,8 @@ def gateway_api(api, monkeypatch):
 
 ANDROID = {"X-Hearts-Platform": "android"}
 ANDROID_ALL = "HEARTS_ANDROID_7A_ALL"
+ANDROID_7B = "HEARTS_ANDROID_7B_USER_ID"
+ANDROID_SOCKET = f"wss://{HOST}/api/runs/ws"
 ANDROID_7C_ALL = "HEARTS_ANDROID_7C_ALL"
 ANDROID_7C = "HEARTS_ANDROID_7C_USER_ID"
 ANDROID_USER = "HEARTS_ANDROID_7A_USER_ID"
@@ -334,6 +348,136 @@ def android_auto(monkeypatch, all_users):
 
 def android_request(**extra):
     return {"message": "가상 도서관 이용 시간", "request_id": str(uuid4()), **extra}
+
+
+@pytest.mark.parametrize("target", ["", "*", "invalid", str(scope_for("session", "dev1").user_id)])
+def test_android_socket_requires_an_explicit_api_owner(
+    proxy, engine, monkeypatch, gateway_api, target
+):
+    android_auto(monkeypatch, True)
+    monkeypatch.setenv(ANDROID_7B, target)
+    with shared_client(proxy) as client:
+        headers = ANDROID | {"X-API-Key": issue(client)["api_key"]}
+        assert (
+            "android_7b" not in client.get("/api/config", headers=headers).raise_for_status().json()
+        )
+        with pytest.raises(WebSocketDisconnect), connect(client, ANDROID_SOCKET, headers):
+            pytest.fail("지정하지 않은 계정이 연결됐습니다.")
+
+
+def test_android_socket_rejects_other_accounts_platforms_and_command_negotiation(
+    proxy, engine, monkeypatch, gateway_api
+):
+    android_auto(monkeypatch, True)
+    monkeypatch.setenv(ANDROID_7B, str(scope_for("api", "dev1").user_id))
+    with shared_client(proxy) as client:
+        key = {"X-API-Key": issue(client)["api_key"]}
+        auth = key | ANDROID
+        other = ANDROID | {"X-API-Key": issue(client, "dev2")["api_key"]}
+        assert client.get("/api/config", headers=auth).json()["android_7b"] is True
+        for headers in (other, key, key | {"X-Hearts-Platform": "ios"}):
+            assert (
+                "android_7b"
+                not in client.get("/api/config", headers=headers).raise_for_status().json()
+            )
+        for headers in (
+            other,
+            key,
+            ANDROID,
+            key | {"X-Hearts-Platform": "ios"},
+            auth | {"X-Hearts-Proxy-Key": "invalid"},
+            auth | {"Origin": f"https://{HOST}"},
+            auth | {"X-Mobile-Token": "invalid"},
+            auth | {"Cookie": "unused=1"},
+        ):
+            with pytest.raises(WebSocketDisconnect), connect(client, ANDROID_SOCKET, headers):
+                pytest.fail("허용되지 않은 Android 구독입니다.")
+        with pytest.raises(WebSocketDisconnect), connect(client, ANDROID_SOCKET + "?q=1", auth):
+            pytest.fail("질의 문자열을 허용했습니다.")
+        with connect(client, ANDROID_SOCKET, auth) as socket:
+            hello = socket.receive_json()
+            assert hello["features"] == ["android.timeline"] and not hello["feature_negotiation"]
+            socket.send_json({"type": "client.features", "features": ["playground.commands"]})
+            assert socket.receive_json()["code"] == "subscription_unavailable"
+            assert socket.receive()["type"] == "websocket.close"
+
+
+@pytest.mark.runtime_db
+def test_android_subscription_only_observes_original_key_and_resumes_same_run(
+    postgres, proxy, engine, monkeypatch, gateway_api, budget_path
+):
+    android_auto(monkeypatch, True)
+    monkeypatch.setenv(ANDROID_7B, str(scope_for("api", "dev1").user_id))
+    monkeypatch.setenv(ANDROID_7C_ALL, "1")
+    sent, replies = gateway_api
+    replies.extend(
+        [
+            response(
+                model_call("ask_user", question="어느 요일인가요?", options=[]), model=LUNA_MODEL_ID
+            ),
+            response(message("정상 운영합니다."), model=LUNA_MODEL_ID),
+        ]
+    )
+    body = android_request()
+    with shared_client(proxy) as client:
+        auth = ANDROID | {"X-API-Key": issue(client)["api_key"]}
+        second = ANDROID | {"X-API-Key": issue(client)["api_key"]}
+        other = ANDROID | {"X-API-Key": issue(client, "dev2")["api_key"]}
+        start = client.post("/api/runs", headers=auth, json=body).raise_for_status().json()
+        run_id = start["run_id"]
+        path = "/api/runs/" + run_id
+        waiting = wait_for_run(client, path, "waiting_clarification", headers=auth, timeout=10)
+        assert waiting["decision_policy"] == "7c" and waiting["llm_gateway"] == "auto"
+        for headers in (second, other):
+            assert client.get(path + "/timeline", headers=headers).status_code == 404
+
+        def subscribe_app(socket):
+            assert socket.accepted_subprotocol == "hearts.v1"
+            assert socket.receive_json()["features"] == ["android.timeline"]
+            ids = {"run_id": run_id, "sub_id": str(uuid4())}
+            socket.send_json({"type": "subscribe", **ids})
+            return ids, socket.receive_json()
+
+        with connect(client, ANDROID_SOCKET, second) as socket:
+            assert subscribe_app(socket)[1]["code"] == "subscription_unavailable"
+        with connect(client, ANDROID_SOCKET, auth) as socket:
+            ids, sync = subscribe_app(socket)
+            assert sync["view"] == {"status": "waiting_clarification"}
+            socket.send_json(
+                {
+                    "type": "command",
+                    **ids,
+                    "command_id": str(uuid4()),
+                    "expected_revision": 1,
+                    "action": "cancel",
+                    "data": {},
+                }
+            )
+            assert socket.receive_json()["code"] == "subscription_unavailable"
+            assert socket.receive()["type"] == "websocket.close"
+        assert len(sent) == 1
+        with connect(client, ANDROID_SOCKET, auth) as socket:
+            ids, sync = subscribe_app(socket)
+            assert sync["type"] == "sync" and ids.items() <= sync.items()
+            page = client.get(path + "/timeline?after=0", headers=auth).raise_for_status().json()
+            assert page["view"] == waiting and page["through"] > 0
+            socket.send_json({"type": "applied", **ids, "seq": 0})
+            answer = {"question_id": waiting["clarification"]["question_id"], "text": "화요일"}
+            assert client.post(path + "/answer", headers=auth, json=answer).status_code == 200
+            result(socket, ids, "completed")
+        end = client.get(path + "/timeline", params={"after": page["through"]}, headers=auth).json()
+        sse = client.get(path + "/events", headers=auth | {"Last-Event-ID": str(page["through"])})
+        assert stream_result(sse.text) == end["view"]
+        assert end["view"]["run_id"] == run_id and end["view"]["status"] == "completed"
+        assert client.post("/api/runs", headers=auth, json=body).json()["run_id"] == run_id
+        monkeypatch.setattr("app.websocket_v1.playground.RECHECK", 0.1)
+        with connect(client, ANDROID_SOCKET, auth) as socket:
+            assert subscribe_app(socket)[1]["view"]["status"] == "completed"
+            expire_keys(engine, keys.c.digest == digest(auth["X-API-Key"]))
+            assert socket.receive()["type"] == "websocket.close"
+        assert client.get(path + "/timeline", headers=auth).status_code == 401
+    assert len(sent) == 2
+    assert_completed_turns(postgres, body, 2)
 
 
 @pytest.mark.parametrize(

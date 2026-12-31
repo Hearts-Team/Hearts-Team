@@ -92,7 +92,7 @@ from app.runtime.router import (
 )
 from app.websocket_v1 import PROTOCOL
 from app.websocket_v1.control import CommandBook
-from app.websocket_v1.playground import follow_run, timeline
+from app.websocket_v1.playground import android_timeline, follow_run, timeline
 
 WEB = Path(__file__).with_name("web")
 SCOPES = UUID("7d0f5c1e-5a0b-4f0e-9b57-3c1d6d1f2a84")
@@ -103,6 +103,7 @@ SIGNUP_PREFIXES = (google_login.PUBLIC_PREFIX, *social_login.PUBLIC_PREFIXES)
 
 
 class Config(ServerConfig):
+    android_7b: bool | None = Field(default=None, exclude_if=lambda value: value is None)
     attachments: FileSupport | None = Field(
         default=None, description="채팅에 파일을 첨부할 수 있는 한도. null이면 보낼 수 없습니다."
     )
@@ -190,6 +191,7 @@ def install_playground(
     team_usage_key_id = os.getenv("HEARTS_TEAM_USAGE_KEY_ID", "").strip().lower()
     android_all = os.getenv("HEARTS_ANDROID_7A_ALL") == "1"
     android_queue_user = os.getenv("HEARTS_ANDROID_7A_USER_ID", "").strip().lower()
+    android_socket_user = os.getenv("HEARTS_ANDROID_7B_USER_ID", "").strip().lower()
     android_decision_all = android_all and os.getenv("HEARTS_ANDROID_7C_ALL") == "1"
     android_decision_user = os.getenv("HEARTS_ANDROID_7C_USER_ID", "").strip().lower()
     android_gateway_user = os.getenv("HEARTS_ANDROID_GATEWAY_USER_ID", "").strip().lower()
@@ -279,6 +281,14 @@ def install_playground(
 
     sessions = PlaygroundSessions()
     sockets: Counter[Scope] = Counter()
+
+    def android_subscription(connection: HTTPConnection, scope: Scope) -> bool:
+        return (
+            str(scope.user_id) == android_socket_user
+            and (android_all or android_socket_user == android_queue_user)
+            and connection.headers.getlist("x-hearts-platform") == ["android"]
+            and "x-mobile-token" not in connection.headers
+        )
 
     async def session_user(request: HTTPConnection, key_id: UUID | None) -> str | None:
         if engine is None or key_id is None or sessions.key_id(request) != key_id:
@@ -374,6 +384,9 @@ def install_playground(
         # 인증된 API 사용자만 대상이다. 플랫폼과 일반 채팅 형식은 실행 접수 시 확인한다.
         request.state.android_queue = identity[0] == "api" and (
             android_all or str(request.state.scope.user_id) == android_queue_user
+        )
+        request.state.android_7b = identity[0] == "api" and android_subscription(
+            request, request.state.scope
         )
         request.state.android_gateway = android_gateway if request.state.android_queue else None
         # 7a와 7c를 모두 전체 적용한 경우에만 단일 계정 밖으로 확대한다.
@@ -482,6 +495,7 @@ def install_playground(
                 "push_platforms": sorted(service.outbox.senders) if service else [],
             },
             "phone_enabled": settings is not None,
+            "android_7b": request.state.android_7b or None,
             "memory_enabled": conversation.enabled(),
             "memory": {"answers": conversation.enabled(), "proposals": conversation.enabled()},
             "runtime_7a": bool(
@@ -695,6 +709,60 @@ def install_playground(
         api.include_router(account.router)
         api.include_router(answer_reports.router)
         api.include_router(mobile_router)
+        api.get("/runs/{run_id}/timeline", include_in_schema=False)(android_timeline)
+
+        @api.websocket("/runs/ws")
+        async def watch_android(socket: WebSocket):
+            # WebSocket은 HTTP 미들웨어를 거치지 않는다. 웹 세션·Basic과 섞지 않는다.
+            headers = socket.headers
+            if (
+                not android_socket_user
+                or trusted is None
+                or socket.scope.get("query_string")
+                or socket.scope.get("subprotocols") != [PROTOCOL]
+                or any(
+                    name in headers
+                    for name in (
+                        "origin",
+                        "cookie",
+                        "authorization",
+                        "x-hearts-user",
+                        "x-mobile-token",
+                    )
+                )
+                or any(
+                    len(headers.getlist(name)) != 1
+                    for name in ("host", "x-forwarded-proto", "x-hearts-proxy-key")
+                )
+                or not trusted(socket, True)
+            ):
+                return await socket.close(code=1008)
+            try:
+                key = await run_in_threadpool(authenticate, engine, headers.getlist("x-api-key"))
+            except SQLAlchemyError:
+                key = None
+            if key is None:
+                return await socket.close(code=1008)
+            scope = scope_for("api", key.owner)
+            if not android_subscription(socket, scope):
+                return await socket.close(code=1008)
+            if sockets[scope] >= 8 or sockets.total() >= 128:
+                return await socket.close(code=1013)
+
+            async def allowed():
+                with accounts.enter(key.owner, False):
+                    return await run_in_threadpool(session_owner, engine, key.id) == key.owner
+
+            sockets[scope] += 1
+            try:
+                socket.state.scope = scope
+                socket.state.usage_key_id = usage_id(key.id)
+                await follow_run(socket, allowed, None, nullcontext)
+            finally:
+                sockets[scope] -= 1
+                if not sockets[scope]:
+                    del sockets[scope]
+
         api.get("/config", response_model=Config, tags=["설정"], summary="서버 설정 조회")(config)
         api.include_router(agenda.router)
         api.include_router(gmail_connection.router)
@@ -719,7 +787,7 @@ def install_playground(
 
     @routes.websocket("/{path:path}")
     async def unsupported_socket(socket: WebSocket):
-        # 정적 파일 처리기는 HTTP만 받는다. 앱 API 등에는 구독 경로를 열지 않는다.
+        # 정적 파일 처리기는 HTTP만 받는다. 등록하지 않은 소켓 경로를 거절한다.
         await socket.close(code=1008)
 
     app.include_router(routes)
