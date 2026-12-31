@@ -239,7 +239,7 @@ class Lookup(BaseModel):
 
 
 class RunView(BaseModel):
-    # Playground 전용 응답이다. 같은 모델을 쓰는 개발자 API의 스키마에는 싣지 않는다.
+    # 웹 선택과 Android 시험 계정의 7a 실행에만 표시한다. 개발자 API의 스키마에는 싣지 않는다.
     runtime: SkipJsonSchema[Literal["7a"] | None] = Field(
         default=None, exclude_if=lambda v: v is None
     )
@@ -797,7 +797,7 @@ class Run:
                 or not record.request_id
                 or record.task.source != "user"
             ):
-                raise ValueError("잘못된 Playground 큐 실행입니다.")
+                raise ValueError("잘못된 7a 큐 실행입니다.")
             run.queued = True
             run._turn_key = record.worker_turn
             run._prior_id = record.queued_previous

@@ -513,7 +513,14 @@ async def start_run(body: StartRun, request: Request) -> RunView:
 
         if reply := await text_request(request, body):
             return reply
-    return await begin_run(body, request)
+    # 설치된 Android 앱의 일반 채팅 모양만 받는다. 제안·음성·파일·기기 작업은 그대로 둔다.
+    android_chat = (
+        getattr(request.state, "mobile_api", False)
+        and request.headers.getlist("x-hearts-platform") == ["android"]
+        and body.request_id is not None
+        and body.model_fields_set <= {"message", "request_id", "previous_run_id"}
+    )
+    return await begin_run(body, request, android_chat=android_chat)
 
 
 class StartRead(BaseModel):
@@ -649,6 +656,7 @@ async def begin_run(
     real_tools: bool = False,
     llm_gateway: GatewayPolicy | None = None,
     queued: bool = False,
+    android_chat: bool = False,
     chat_round: UUID | None = None,
     chat_reply_hash: int | None = None,
 ) -> RunView:
@@ -674,6 +682,8 @@ async def begin_run(
         session = session_factory(body.mobile, digest, body.message)
     elif "x-mobile-token" in request.headers:
         raise HTTPException(422, "모바일 실행 정보가 필요합니다.")
+    if android_chat:
+        queued = getattr(request.state, "android_queue", False)
     runs: dict[UUID, Run] = request.state.runs
     checks = getattr(request.state, "checks", None)
     if checks and len(runs) + checks.pending_count >= MAX_RUNS:
@@ -713,9 +723,11 @@ async def begin_run(
             if (
                 run.read_loop != read_loop
                 or (run.tool_read is not None) != real_tools
-                or run.queued != queued
+                # Android는 경로를 지정하지 않는다. 설정이 바뀌어도 같은 접수는 원 실행을 돌려준다.
+                or (run.queued != queued and not android_chat)
                 or (
-                    queued
+                    # 이전 실행 ID는 7a만 복원한다. 최초 경로의 중복 판정을 그대로 따른다.
+                    run.queued
                     and (
                         run.previous_run_id != body.previous_run_id
                         or run.usage_key_id != getattr(request.state, "usage_key_id", None)

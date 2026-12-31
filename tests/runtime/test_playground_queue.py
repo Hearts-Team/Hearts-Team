@@ -111,7 +111,7 @@ def test_queue_requires_postgres_without_changing_the_default(monkeypatch):
         assert "면접" in view["message"] and "runtime" not in view
 
 
-def test_queue_is_web_only(proxy, engine, monkeypatch):
+def test_explicit_queue_selection_is_web_only(proxy, engine, monkeypatch):
     monkeypatch.delenv("RUNTIME_DATABASE_URL", raising=False)
     with shared_client(proxy) as client:
         auth = {"X-API-Key": issue(client)["api_key"]}
@@ -301,6 +301,210 @@ def gateway_api(api, monkeypatch):
     monkeypatch.delenv("HEARTS_LLM_MODELS", raising=False)
     monkeypatch.delenv("HEARTS_MEMORY", raising=False)
     return api
+
+
+ANDROID = {"X-Hearts-Platform": "android"}
+ANDROID_USER = "HEARTS_ANDROID_7A_USER_ID"
+
+
+def android_request(**extra):
+    return {"message": "가상 도서관 이용 시간", "request_id": str(uuid4()), **extra}
+
+
+@pytest.mark.parametrize(
+    "target", [None, "", "*", "not-a-uuid", str(scope_for("session", "dev1").user_id)]
+)
+def test_android_queue_is_off_unless_the_authenticated_user_matches(
+    proxy, engine, monkeypatch, target, gateway_api, budget_path
+):
+    monkeypatch.delenv("RUNTIME_DATABASE_URL", raising=False)
+    if target is None:
+        monkeypatch.delenv(ANDROID_USER, raising=False)
+    else:
+        monkeypatch.setenv(ANDROID_USER, target)
+    gateway_api[1].append(response(message("월요일은 쉽니다.")))
+    with shared_client(proxy) as client:
+        auth = ANDROID | {"X-API-Key": issue(client)["api_key"]}
+        reply = client.post("/api/runs", headers=auth, json=android_request())
+        assert reply.status_code == 202 and "runtime" not in reply.json()
+        path = "/api/runs/" + reply.json()["run_id"]
+        wait_for_run(client, path, "completed", headers=auth)
+
+
+def test_android_queue_filters_the_client_before_requiring_postgres(
+    proxy, engine, monkeypatch, gateway_api, budget_path
+):
+    monkeypatch.delenv("RUNTIME_DATABASE_URL", raising=False)
+    monkeypatch.setenv(ANDROID_USER, str(scope_for("api", "dev1").user_id))
+    sent, replies = gateway_api
+    with shared_client(proxy) as client:
+        key = {"X-API-Key": issue(client)["api_key"]}
+        auth = key | ANDROID
+        other = ANDROID | {"X-API-Key": issue(client, "dev2")["api_key"]}
+        body = android_request()
+        assert client.post("/api/runs", headers=ANDROID, json=body).status_code == 401
+        assert client.post("/api/runs", headers=auth, json=body).status_code == 503
+        assert (
+            client.post(
+                "/api/runs", headers=auth, json=body | {"files": [str(uuid4())]}
+            ).status_code
+            == 404
+        )
+        for field, value in (("runtime", "7a"), ("agent_loop", "7c"), ("llm_gateway", "luna")):
+            assert (
+                client.post("/api/runs", headers=auth, json=body | {field: value}).status_code
+                == 422
+            )
+        token = auth | {"X-Mobile-Token": "invalid"}
+        assert client.post("/api/runs", headers=token, json=body).status_code == 422
+        assert not client.app_state["runs"] and not sent
+        for headers, change in (
+            (other, {}),
+            (key, {}),
+            (key | {"X-Hearts-Platform": "ios"}, {}),
+            ([*auth.items(), ("X-Hearts-Platform", "ios")], {}),
+            ([*auth.items(), *ANDROID.items()], {}),
+            (auth, {"mode": "openai"}),
+            (auth, {"request_id": None}),
+            (auth, {"voice": False}),
+        ):
+            replies.append(response(message("정상 응답")))
+            reply = client.post("/api/runs", headers=headers, json=android_request(**change))
+            assert reply.status_code == 202 and "runtime" not in reply.json()
+            path = "/api/runs/" + reply.json()["run_id"]
+            wait_for_run(client, path, "completed", headers=other if headers == other else key)
+
+
+@pytest.mark.runtime_db
+def test_android_queue_reuses_the_original_run_and_sse_after_switch_off(
+    postgres, proxy, engine, monkeypatch, gateway_api, budget_path
+):
+    sent, replies = gateway_api
+    replies.extend(
+        [
+            response(model_call("ask_user", question="어느 요일인가요?", options=[])),
+            response(message("화요일은 정상 운영합니다.")),
+            response(message("새 일반 채팅")),
+        ]
+    )
+    monkeypatch.setenv(ANDROID_USER, str(scope_for("api", "dev1").user_id))
+    body = android_request()
+    with shared_client(proxy) as client:
+        auth = ANDROID | {"X-API-Key": issue(client)["api_key"]}
+        other = ANDROID | {"X-API-Key": issue(client, "dev2")["api_key"]}
+        reply = client.post("/api/runs", headers=auth, json=body)
+        assert reply.status_code == 202 and reply.json()["runtime"] == "7a"
+        run_id = reply.json()["run_id"]
+        path = "/api/runs/" + run_id
+        waiting = wait_for_run(client, path, "waiting_clarification", headers=auth, timeout=10)
+        assert client.get(path, headers=other).status_code == 404
+        assert client.post(path + "/cancel", headers=other).status_code == 404
+        assert client.post("/api/runs", headers=auth, json=body).json()["run_id"] == run_id
+        changed = body | {"previous_run_id": str(uuid4())}
+        assert client.post("/api/runs", headers=auth, json=changed).status_code == 409
+    assert_completed_turns(postgres, body, 1)
+    assert len(sent) == 1
+
+    monkeypatch.delenv(ANDROID_USER)
+    with shared_client(proxy) as client:
+        resumed = client.post("/api/runs", headers=auth, json=body).raise_for_status().json()
+        assert resumed["run_id"] == run_id and resumed["runtime"] == "7a"
+        assert resumed["clarification"] == waiting["clarification"]
+        assert client.post("/api/runs", headers=auth, json=changed).status_code == 409
+        answer = {"question_id": waiting["clarification"]["question_id"], "text": "화요일"}
+        assert client.post(path + "/answer", headers=auth, json=answer).status_code == 200
+        assert client.post(path + "/answer", headers=auth, json=answer).status_code == 409
+        final = stream_result(client.get(path + "/events", headers=auth).text)
+        assert final["run_id"] == run_id and final["runtime"] == "7a"
+        assert final["status"] == "completed" and final["message"] == "화요일은 정상 운영합니다."
+        regular = client.post("/api/runs", headers=auth, json=android_request()).json()
+        assert "runtime" not in regular
+        wait_for_run(client, "/api/runs/" + regular["run_id"], "completed", headers=auth)
+    assert len(sent) == 3
+    assert_completed_turns(postgres, body, 2)
+    assert all(row["result_id"] == UUID(run_id) for row in turns(postgres))
+
+
+@pytest.mark.runtime_db
+def test_enabling_android_queue_does_not_move_a_restored_direct_followup(
+    postgres, proxy, engine, monkeypatch, gateway_api, budget_path
+):
+    sent, replies = gateway_api
+    replies.extend(
+        [
+            response(message("평일에 이용할 수 있습니다.")),
+            response(model_call("ask_user", question="어느 요일인가요?", options=[])),
+            response(message("월요일에 방문하세요.")),
+        ]
+    )
+    monkeypatch.delenv(ANDROID_USER, raising=False)
+    with shared_client(proxy) as client:
+        auth = ANDROID | {"X-API-Key": issue(client)["api_key"]}
+        first = (
+            client.post("/api/runs", headers=auth, json=android_request()).raise_for_status().json()
+        )
+        wait_for_run(client, "/api/runs/" + first["run_id"], "completed", headers=auth)
+        body = android_request(message="언제 갈까요?", previous_run_id=first["run_id"])
+        start = client.post("/api/runs", headers=auth, json=body).raise_for_status().json()
+        path = "/api/runs/" + start["run_id"]
+        waiting = wait_for_run(client, path, "waiting_clarification", headers=auth)
+        assert "runtime" not in waiting
+
+    monkeypatch.setenv(ANDROID_USER, str(scope_for("api", "dev1").user_id))
+    with shared_client(proxy) as client:
+        retry = client.post("/api/runs", headers=auth, json=body)
+        assert retry.status_code == 202 and retry.json()["run_id"] == start["run_id"]
+        assert (
+            "runtime" not in retry.json()
+            and retry.json()["clarification"] == waiting["clarification"]
+        )
+        answer = {"question_id": waiting["clarification"]["question_id"], "text": "월요일"}
+        assert client.post(path + "/answer", headers=auth, json=answer).status_code == 200
+        final = wait_for_run(client, path, "completed", headers=auth)
+        assert final["message"] == "월요일에 방문하세요." and "runtime" not in final
+    assert len(sent) == 3
+    assert not has_queue(postgres) or not turns(postgres)
+
+
+@pytest.mark.runtime_db
+def test_android_queue_preserves_context_model_and_usage_when_changing_platform(
+    postgres, proxy, engine, monkeypatch, gateway_api, budget_path
+):
+    sent, replies = gateway_api
+    replies.extend(
+        [response(message("가상 도서관은 월요일에 쉽니다.")), response(message("화요일입니다."))]
+    )
+    monkeypatch.setenv(ANDROID_USER, str(scope_for("api", "dev1").user_id))
+    with shared_client(proxy) as client:
+        key = {"X-API-Key": issue(client)["api_key"]}
+        auth = key | ANDROID
+        first = (
+            client.post("/api/runs", headers=key, json=android_request()).raise_for_status().json()
+        )
+        assert "runtime" not in first
+        detail = wait_for_run(client, "/api/runs/" + first["run_id"], "completed", headers=key)
+        body = android_request(message="다음 날은요?", previous_run_id=first["run_id"])
+
+        async def full(*args, **kwargs):
+            raise Rejected(503, "QUEUE_FULL")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(queued_turn, "capacity", full)
+            assert client.post("/api/runs", headers=auth, json=body).status_code == 429
+            assert len(sent) == 1 and not turns(postgres)
+        start = client.post("/api/runs", headers=auth, json=body).raise_for_status().json()
+        assert start["runtime"] == "7a"
+        path = "/api/runs/" + start["run_id"]
+        final = wait_for_run(client, path, "completed", headers=auth, timeout=10)
+        assert final["runtime"] == "7a" and "llm_gateway" not in final and "agent_loop" not in final
+        assert client.post("/api/runs", headers=auth, json=body).json()["run_id"] == final["run_id"]
+        assert client.post("/api/runs", headers=key, json=body).status_code == 409
+        another_key = ANDROID | {"X-API-Key": issue(client)["api_key"]}
+        assert client.post("/api/runs", headers=another_key, json=body).status_code == 409
+        assert client.get("/api/runs/usage", headers=auth).json()["total"]["requests"] == 2
+    assert [r["model"] for r in sent] == [OPENAI_MODEL_ID, OPENAI_MODEL_ID]
+    assert detail["message"] in json.dumps(sent[1]["input"], ensure_ascii=False)
+    assert_completed_turns(postgres, body, 1)
 
 
 @pytest.mark.runtime_db
