@@ -166,6 +166,13 @@ def test_stops_at_the_widest_radius(send):
     assert outcome == ToolOutcome.SUCCEEDED and json.loads(text)["places"] == []
 
 
+def test_keeps_the_distance_the_user_named(send):
+    send.return_value = found()
+    text, _ = call(AsyncMock(return_value=HERE), query="모텔", radius_m=500)
+    send.assert_awaited_once()
+    assert json.loads(text)["radius_m"] == 500
+
+
 def test_two_searches_share_one_location_request(send):
     locate = AsyncMock(return_value=HERE)
     send.return_value = found()
