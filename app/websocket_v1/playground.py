@@ -151,6 +151,20 @@ async def _watch(
     async def authorized():
         return await _authorized(socket, run, allowed)
 
+    async def handle(command):
+        # 계정 삭제와 경합하지 않는다. ID 선점 뒤 실행 직전에도 권한을 확인한다.
+        with access():
+            if not await authorized():
+                return None
+            return await commands.reply(socket.state.storage.store, run, command, authorized)
+
+    async def respond(task):
+        reply = await task
+        if reply is None or not await authorized():
+            return False
+        await transport.send(reply)
+        return True
+
     # 한 연결에 한 화면만 연다. 이전 연결의 순번이나 SSE 위치를 재사용하지 않는다.
     sent = applied = 0
     clock = asyncio.get_running_loop().time
@@ -176,12 +190,16 @@ async def _watch(
         deadline = clock() + APPLY_TIMEOUT if terminal else None
         incoming = asyncio.create_task(transport.receive())
         wake = None
+        pending = set()
         recheck = clock() + RECHECK
         try:
             while True:
                 if deadline is not None and clock() >= deadline:
                     raise TimeoutError
-                publish = not terminal and sent - applied < WINDOW and dirty.is_set()
+                # 이 연결이 보낸 명령의 접수 응답을 먼저 보낸다. 저장 중에도 수신은
+                # 계속 열어 두어 중지 요청이 답변·승인 저장 뒤에 줄 서지 않게 한다.
+                can_publish = not terminal and not pending and sent - applied < WINDOW
+                publish = can_publish and dirty.is_set()
                 if publish or clock() >= recheck:
                     if not await authorized():
                         return
@@ -197,8 +215,8 @@ async def _watch(
                         deadline = clock() + APPLY_TIMEOUT
                     await transport.send(_update(run, run.view(), sub, sent))
 
-                waiting = {incoming}
-                if not terminal and sent - applied < WINDOW:
+                waiting = {incoming, *pending}
+                if can_publish:
                     wake = asyncio.create_task(dirty.wait())
                     waiting.add(wake)
                 timeout = max(0, min(recheck, deadline or recheck) - clock())
@@ -209,23 +227,19 @@ async def _watch(
                     wake.cancel()
                     await asyncio.gather(wake, return_exceptions=True)
                     wake = None
+                for task in pending.intersection(done):
+                    pending.remove(task)
+                    if not await respond(task):
+                        return
                 if incoming not in done:
                     continue
                 data = incoming.result()
                 if sub.features_id and isinstance(data, (Answer, Decision, Cancel, CommandStatus)):
                     if data.run_id != sub.run_id or data.sub_id != sub.sub_id:
                         raise InvalidMessage("invalid_subscription")
-                    # 계정 삭제와 경합하지 않는다. 권한 확인과 실제 실행 사이에도
-                    # 저장 대기가 있으므로, 명령 처리기에서 전달 직전에 다시 검사한다.
-                    with access():
-                        if not await authorized():
-                            return
-                        reply = await commands.reply(
-                            socket.state.storage.store, run, data, authorized
-                        )
-                        if reply is None or not await authorized():
-                            return
-                    await transport.send(reply)
+                    if len(pending) >= 4 + int(isinstance(data, Cancel)):
+                        raise InvalidMessage("too_many_commands")
+                    pending.add(asyncio.create_task(handle(data)))
                     incoming = asyncio.create_task(transport.receive())
                     continue
                 if (
@@ -242,10 +256,13 @@ async def _watch(
                     applied = data.seq
                     deadline = clock() + APPLY_TIMEOUT if applied < sent else None
                 if terminal and applied == sent:
+                    for task in pending:
+                        if not await respond(task):
+                            break
                     return
                 incoming = asyncio.create_task(transport.receive())
         finally:
-            tasks = [task for task in (incoming, wake) if task is not None]
+            tasks = [task for task in (incoming, wake, *pending) if task is not None]
             if not incoming.done():
                 # 수신 태스크만 취소하면 전송 계층이 내부 오류로 처리한다.
                 with suppress(TransportClosed):

@@ -473,6 +473,29 @@ def test_websocket_command_fallback_never_posts_the_command(websocket, cause):
     assert [p for method, p in requests if method == "POST"] == ["/runs"]
 
 
+def test_websocket_unconfirmed_stop_offers_manual_http_stop_only(websocket):
+    from playwright.sync_api import expect
+
+    page, view, _, _, requests = websocket
+    start_socket(page, commands=True)
+    sub = socket_hello(page, commands=True)
+    apply_frame(page, sub, view)
+    page.locator("#send").click()
+    ids = sent_command(page, sub, "cancel", {})
+    page.evaluate(
+        "ids => socket.receive({...ids,type:'error',code:'unknown_outcome',retryable:false})", ids
+    )
+    expect(page.locator("#transportNotice")).to_contain_text("다시 중지")
+    expect(page.locator("#sseTransport")).to_be_checked()
+    assert [p for method, p in requests if method == "POST"] == ["/runs"]
+    view.update(status="cancelled", message="중지 확인")
+    page.route("**/runs/r1/cancel", lambda route: route.fulfill(json=view))
+    with page.expect_request("**/runs/r1/cancel"):
+        page.locator("#send").click()
+    assert [p for method, p in requests if method == "POST"] == ["/runs", "/runs/r1/cancel"]
+    assert page.evaluate("socket.sent.filter(f => f.type === 'command').length") == 1
+
+
 def test_websocket_manual_retry_keeps_finished_post_without_reconnecting(websocket):
     from playwright.sync_api import expect
 

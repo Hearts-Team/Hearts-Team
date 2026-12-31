@@ -1102,6 +1102,7 @@ function subscribeWebSocket(run) {
   const pending = new Map();
   const stream = {
     command,
+    switchToSse() { fallback(); },
     close() {
       clearTimeout(timer);
       controller.abort();
@@ -1481,6 +1482,12 @@ form.onsubmit = async event => {
     if (run.webSocket || run.stream.readyState !== EventSource.OPEN) confirmEnd(run, result);
   } catch (err) {
     if (busy && run === current && !run.confirmed) {
+      // 명령 저장소에 장애가 있어도 다음 사용자 중지는 기존 HTTP로 보낼 수 있다.
+      // 이번 동작을 HTTP로 자동 재제출하지 않는다.
+      if (run.commands) {
+        run.stream.switchToSse();
+        transportNotice.textContent = "중지 여부가 확인되지 않아 SSE로 전환했습니다. 다시 중지를 누르면 HTTP로 요청합니다.";
+      }
       showHint(err.status === 503
         ? "실행 중지 여부를 확인하지 못했습니다. 실행 상태를 확인한 뒤 필요하면 다시 중지해 주세요."
         : "중지하지 못했습니다. 다시 시도하세요.");

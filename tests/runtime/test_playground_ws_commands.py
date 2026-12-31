@@ -16,7 +16,7 @@ from app.runtime.checkpoint import RuntimeStore
 from app.runtime.runs import AnswerSaveError
 
 from .api_helpers import issue, login, shared_client, stream_result, wait_for_run, web
-from .run_helpers import Bank, call, script, use
+from .run_helpers import Bank, call, script, until, use
 from .test_playground_websocket import SESSION, SHARED, connect, result, start, unsubscribe
 
 
@@ -168,6 +168,56 @@ def test_answer_is_consumed_once_and_reconnect_only_reads_receipt(client, route)
     assert len(client.app_state["runs"]) == 1
 
 
+@pytest.mark.parametrize("approval", [False, True])
+def test_same_socket_stops_worker_before_delayed_storage_completes(client, monkeypatch, approval):
+    bank = Bank()
+    if approval:
+        use(monkeypatch, script([call(amount=1)], "처리 완료"), bank.spec())
+        body = {"message": "가상 이체", "mode": "mock"}
+        path = "/runs/" + client.post("/runs", json=body).raise_for_status().json()["run_id"]
+        view = wait_for_run(client, path, "waiting_approval")
+        request = command("decision", approval_id=view["approval"]["approval_id"], intent="approve")
+    else:
+        path, view, _ = start(client)
+        question = view["clarification"]
+        request = command(
+            "answer",
+            question_id=question["question_id"],
+            option_id=question["preview"]["options"][0]["id"],
+        )
+    run = client.app_state["runs"][UUID(view["run_id"])]
+    started, release = Event(), asyncio.Event()
+    put = type(run.storage.store).aput
+
+    async def delay(store, namespace, key, value, *args, **kwargs):
+        if namespace == ("runs",) and key == str(run.id) and "terminal" not in value:
+            started.set()
+            await asyncio.wait_for(release.wait(), timeout=10)
+        await put(store, namespace, key, value, *args, **kwargs)
+
+    monkeypatch.setattr(type(run.storage.store), "aput", delay)
+    cancel = command("cancel")
+    with connect(client) as socket:
+        ids = session(socket, view)
+        socket.send_json(ids | request)
+        try:
+            assert started.wait(5)
+            socket.send_json(ids | cancel)
+            client.portal.call(until, lambda: run.worker.cancelling())
+        finally:
+            client.portal.call(release.set)
+        replies = [socket.receive_json(), socket.receive_json()]
+        assert all(ids.items() <= reply.items() for reply in replies)
+        assert {
+            reply["command_id"]: reply.get("status", reply.get("code")) for reply in replies
+        } == {
+            request["command_id"]: "unknown_outcome",
+            cancel["command_id"]: "accepted",
+        }
+        result(socket, ids, "cancelled")
+    assert not run.lookups and not bank.sent and client.get(path).json()["status"] == "cancelled"
+
+
 def test_in_flight_text_answer_excludes_http_until_storage_confirms(client, monkeypatch):
     body = {"mode": "mock", "message": "요일을 직접 입력해서 일정 알려줘"}
     path = "/runs/" + client.post("/runs", json=body).raise_for_status().json()["run_id"]
@@ -265,6 +315,28 @@ def test_save_failure_never_acknowledges_or_submits_the_same_command_again(clien
         expect(other, current, command("cancel"), "accepted")
         result(other, current, "cancelled")
     assert client.get(path).json()["status"] == "cancelled"
+
+
+@pytest.mark.runtime_db
+def test_receipt_outage_reports_unknown_and_keeps_http_stop_available(reopen, monkeypatch):
+    app = FastAPI()
+    install_playground(app, shared=False)
+    with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 1234)) as client:
+        path, view, _ = start(client)
+        get = RuntimeStore.aget
+
+        async def outage(store, namespace, *args, **kwargs):
+            if namespace[0] == "ws_commands_v1":
+                raise TimeoutError
+            return await get(store, namespace, *args, **kwargs)
+
+        monkeypatch.setattr(RuntimeStore, "aget", outage)
+        with connect(client) as socket:
+            ids = session(socket, view)
+            expect(socket, ids, command("cancel"), "unknown_outcome")
+            unsubscribe(socket, ids)
+        assert client.get(path).json() == view
+        assert client.post(path + "/cancel").raise_for_status().json()["status"] == "cancelled"
 
 
 @pytest.mark.runtime_db
