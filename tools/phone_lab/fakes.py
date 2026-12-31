@@ -39,6 +39,8 @@ from .returns import SELLER_REPLY
 OWNER = "phone_lab"
 CLIENT_ID = "phone-lab.apps.googleusercontent.com"
 SUMMARY = "시험 매장은 오후 8시까지 영업해요."
+RING_DELAY = 1.0
+TALK_DELAY = 3.0
 PHONE = re.compile(r"전화|통화|\b(?:phone|call)\b", re.I)
 # 대역은 민감도를 판정할 수 없다. 전화 선호 실험에 쓰는 표현 밖의 말은 저장하지 않는다.
 _PHONE_ONLY = re.compile(
@@ -114,11 +116,11 @@ class Kat:
     async def _talk(self, inputs: dict, agent: int, receipt: dict):
         operation = inputs["operationId"]
         # 발신과 조회 중에는 PhoneService가 같은 통화의 잠금을 쥔다. 보고는 별도 작업에서 한다.
-        await asyncio.sleep(1)
+        await asyncio.sleep(RING_DELAY)
         if receipt["status"] == "CANCELED":
             return
         receipt["status"] = "IN_PROGRESS"
-        await asyncio.sleep(3)
+        await asyncio.sleep(TALK_DELAY)
         if receipt["status"] == "CANCELED":
             return
         settings = self.app.state.phone.client.settings

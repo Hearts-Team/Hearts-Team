@@ -28,6 +28,8 @@ jobs:
       attempt: ${{ steps.reuse.outputs.attempt }}
       tested: ${{ steps.reuse.outputs.tested }}
       same_range: ${{ steps.reuse.outputs.same_range }}
+      booking_phone: ${{ steps.scope.outputs.booking_phone }}
+      booking_phone_passed: ${{ steps.reuse.outputs.booking_phone_passed }}
       image_sha: ${{ steps.reuse.outputs.image_sha }}
       openapi_sha: ${{ steps.reuse.outputs.openapi_sha }}
     steps:
@@ -38,11 +40,16 @@ jobs:
         run: test "$GITHUB_SHA" = "$EXPECTED_SHA"
       - uses: actions/checkout@v7
         with:
+          fetch-depth: 2
           persist-credentials: false
       # The runs API reports the PR head, not the merge commit checked out by CI.
       - name: 'PR #${{ github.event.number }} into ${{ github.base_ref }} at ${{ github.sha }}'
         if: github.event_name == 'pull_request'
         run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Check whether booking phone DB tests apply
+        id: scope
+        if: github.event_name == 'pull_request'
+        run: python3 -I tools/ci_booking_phone.py
       - name: Find a successful PR run for this tree
         id: reuse
         if: >-
@@ -120,8 +127,45 @@ jobs:
           python-version: "3.13"
       - run: python -m pip install uv==0.14.0
       - run: uv sync --locked --compile-bytecode
-      - name: Test approval and recovery in a disposable PostgreSQL
-        run: uv run --locked python -m tools.memory_lab db test --workers 4 -- -m runtime_db tests/runtime
+      - name: Test approval, queue and recovery in a disposable PostgreSQL
+        run: |
+          report="$RUNNER_TEMP/runtime-db.xml"
+          uv run --locked python -m tools.memory_lab db test --workers 4 -- \
+            -m 'runtime_db and not booking_phone_db' tests/runtime --junitxml="$report"
+          python tools/ci_test_report.py "$report" \
+            tests.runtime.queue tests.runtime.test_notice_proposals \
+            tests.runtime.test_decision_crash tests.runtime.test_retention \
+            tests.runtime.test_playground_queue tests.runtime.test_playground_tools \
+            tests.runtime.test_check_store tests.runtime.test_device_delivery
+
+  booking-phone-db:
+    name: Booking Phone DB
+    needs: plan
+    if: >-
+      (github.event_name == 'pull_request' && needs.plan.outputs.booking_phone != 'false') ||
+      (github.event_name != 'pull_request' &&
+       (needs.plan.outputs.run_id == '' || needs.plan.outputs.booking_phone_passed != 'true'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: python -m pip install uv==0.14.0
+      - run: uv sync --locked --compile-bytecode
+      - name: Test booking and phone flows in a disposable PostgreSQL
+        run: |
+          report="$RUNNER_TEMP/booking-phone-db.xml"
+          uv run --locked python -m tools.memory_lab db test --workers 4 -- \
+            -m 'runtime_db and booking_phone_db' tests/runtime --junitxml="$report"
+          python tools/ci_test_report.py "$report" \
+            tests.runtime.test_booking_confirm_calls tests.runtime.test_booking_reoffer \
+            tests.runtime.test_clinic tests.runtime.test_booking_inquiries \
+            tests.runtime.test_booking_inbox tests.runtime.test_booking_registry \
+            tests.runtime.test_inbox_journey
 
   playground-ui:
     name: Playground UI
@@ -356,7 +400,7 @@ jobs:
 
   deploy:
     name: Deploy dev
-    needs: [plan, check, memory-db, runtime-db, playground-ui, gitleaks, docker]
+    needs: [plan, check, memory-db, runtime-db, booking-phone-db, playground-ui, gitleaks, docker]
     # A skipped job counts only when the plan proved that the PR already passed it.
     if: >-
       !cancelled() && !failure() &&
@@ -370,6 +414,9 @@ jobs:
       (needs.gitleaks.result == 'success' ||
        (needs.gitleaks.result == 'skipped' && needs.plan.outputs.run_id != '' &&
         needs.plan.outputs.same_range == 'true')) &&
+      (needs.booking-phone-db.result == 'success' ||
+       (needs.booking-phone-db.result == 'skipped' && needs.plan.outputs.run_id != '' &&
+        needs.plan.outputs.booking_phone_passed == 'true')) &&
       ((needs.check.result == 'success' && needs.memory-db.result == 'success' &&
         needs.runtime-db.result == 'success' && needs.playground-ui.result == 'success') ||
        (needs.plan.outputs.run_id != '' && needs.check.result == 'skipped' &&

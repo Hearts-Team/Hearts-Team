@@ -41,10 +41,12 @@ PR 작성자의 GitHub 계정 ID를 확인합니다. 다른 팀원의 머지 절
 
 이 토큰으로 머지하면 `push` 워크플로가 시작되지 않으므로 `Backend CI`를 `dev`에서 직접 호출합니다.
 `auto_merge_sha`와 실행 커밋이 다르면 중단합니다. 일치하면 [CI plan](../tools/ci_reuse.py)으로
-같은 트리를 검사한 PR의 여섯 검사 결과와 검증된 Docker 이미지를 재사용해
-[개발 서버에 배포](#개발-서버-배포)합니다. PR에서 검사한 두 부모 커밋(`[base, head]`)과 실제
-머지 커밋의 부모가 정확히 같지 않으면 `Gitleaks`를 다시 실행하고, `auto_merge_sha`가 비어 있는
-수동 실행은 여섯 검사를 모두 다시 실행합니다. 별도의 의존성 캐시 갱신은 다음 일반 푸시 때 실행됩니다.
+같은 트리를 검사한 PR의 여섯 공통 검사 결과와 검증된 Docker 이미지를 재사용해
+[개발 서버에 배포](#개발-서버-배포)합니다. PR에서 `Booking Phone DB`를 건너뛰었거나 같은 실행 회차의
+성공 기록이 없으면 `Booking Phone DB`를 실행해 통과한 뒤 배포합니다. PR에서 검사한 두 부모
+커밋(`[base, head]`)과 실제 머지 커밋의 부모가 정확히 같지 않으면 `Gitleaks`를 다시 실행하고,
+`auto_merge_sha`가 비어 있는 수동 실행은 `Booking Phone DB`를 포함한 일곱 검사를 모두 다시
+실행합니다. 별도의 의존성 캐시 갱신은 다음 일반 푸시 때 실행됩니다.
 
 자동 머지 작업의 성공만으로 배포가 끝났다고 판단하지 않습니다. 머지 커밋의 `Backend CI`에서
 마지막 배포 작업까지 확인하세요. 머지 직후 중단되거나 응답이 끊기면 같은 쓰기 요청을 자동 반복하지 않습니다.
@@ -93,21 +95,25 @@ uv run --locked python -m tools.memory_lab db test --workers 4 -- -m "memory_db 
 | --- | --- |
 | `check` | Ruff, 일반 pytest(메모리 저장소와 SQLite 포함), 백업과 격리 복원 |
 | `Memory DB` | PostgreSQL에서 기억 재생·대화 복구(`memory_db`)와 Proactivity 큐·저장소(`proactivity_db`) 검사 |
-| `Runtime DB` | PostgreSQL에서 실행 승인과 복구(`runtime_db`) 검사 |
+| `Runtime DB` | PostgreSQL에서 실행 승인·큐·알림·복구(`runtime_db and not booking_phone_db`) 검사 |
+| `Booking Phone DB` | PostgreSQL에서 예약·전화 7개 통합 시험(`runtime_db and booking_phone_db`) 검사 |
 | `Playground UI` | 실제 Chromium에서 [Playground 화면](../tests/interaction/test_playground_ui.py), 브라우저 도구와 가상 쇼핑몰 주문(`chromium`) 검사 |
 | `Gitleaks`, `Docker` | 커밋 내 비밀값, 이미지 빌드, 서비스 기동과 OpenAPI |
 
-일반 CI에서는 위 네 가지 표시가 있는 사례를 제외합니다. DB와 Chromium 검사는 필수 묶음의 실행 건수가 0이거나 건너뛴 사례가 있으면 실패합니다.
+일반 CI에서는 위 PostgreSQL(`memory_db`, `proactivity_db`, `runtime_db`)과 Chromium 표시가 있는 사례를 제외합니다. DB와 Chromium 검사는 필수 묶음의 실행 건수가 0이거나 건너뛴 사례가 있으면 실패합니다.
 
 Ubuntu 러너에서 AppArmor가 사용자 네임스페이스 생성을 제한하면 `Playground UI` 작업은 [Chromium 안내](https://chromium.googlesource.com/chromium/src/+/main/docs/security/apparmor-userns-restrictions.md)에 따라 설치한 Headless Shell 실행 파일 하나에만 생성 권한을 부여합니다. 워커는 Linux 샌드박스를 켠 채로 실행합니다.
 
-PR과 `auto_merge_sha`를 비운 수동 실행에서는 여섯 검사를 모두 실행합니다. `dev`·`main`에 머지하거나
-`dev`에서 [개인 PR 자동 머지](#개인-pr-자동-머지)로 호출되면 [CI plan](../tools/ci_reuse.py)이
-같은 저장소의 해당 PR에서 마지막으로 실행한 Backend CI를 확인합니다. 여섯 검사가 모두 성공했고
-PR에서 검사한 임시 머지 커밋과 실제 머지 커밋의 Git 트리가 같으면 결과를 재사용합니다.
+PR에서는 `check`, `Memory DB`, `Runtime DB`, `Playground UI`, `Gitleaks`, `Docker` 여섯 검사를 항상 실행하고,
+[경로 판별기](../tools/ci_booking_phone.py)가 예약·전화 또는 공통 Runtime·인프라 경로 변경을 감지하거나 변경 범위를 확인할 수 없을 때만 `Booking Phone DB`를 함께 실행합니다.
+`auto_merge_sha`를 비운 수동 실행(`workflow_dispatch`)과 `dev`·`main` 푸시에서는 예약·전화 검사를 포함한 일곱 검사를 모두 대상으로 둡니다.
+`dev`·`main`에 머지하거나 `dev`에서 [개인 PR 자동 머지](#개인-pr-자동-머지)로 호출되면 [CI plan](../tools/ci_reuse.py)이
+같은 저장소의 해당 PR에서 마지막으로 실행한 Backend CI를 확인합니다. 여섯 공통 검사가 모두 성공했고
+PR에서 검사한 임시 머지 커밋과 실제 머지 커밋의 Git 트리가 같으면 해당 결과를 재사용합니다.
 커밋 SHA가 달라도 전체 파일 내용과 경로, 파일 모드가 같으면 됩니다. 재사용한 실행은 작업 요약에서 확인할 수 있습니다.
 
-- 트리가 다르거나 성공 기록을 확인할 수 없으면 여섯 검사를 다시 실행합니다. 직접 푸시와 포크 PR도 이 경로를 따릅니다.
+- 트리가 다르거나 성공 기록을 확인할 수 없으면 일곱 검사를 모두 다시 실행합니다. 직접 푸시와 포크 PR도 이 경로를 따릅니다.
+- PR에서 `Booking Phone DB`를 건너뛰었거나 같은 실행 회차의 성공 기록이 없으면, 머지 후 실행(`push` 및 `auto_merge_sha`가 있는 `workflow_dispatch`)에서는 나머지 재사용 결과와 별개로 `Booking Phone DB`를 반드시 실행한 뒤 배포합니다.
 - 트리가 같아도 스쿼시 머지나 부모 커밋 불일치 등으로 커밋 범위가 달라지면 `Gitleaks`는 다시 실행합니다.
 - `dev` 배포용 이미지를 가져오거나 검증할 수 없으면 [Docker 검사](#개발-서버-배포)만 다시 실행합니다.
 
@@ -326,11 +332,13 @@ sudo systemctl is-active hearts-diagnostics.service
 
 ### Runtime 승인·복구 시험
 
-CI의 `Runtime DB`와 같은 명령입니다. Memory와 같은 시험 도구를 쓰며 실행할 때마다 독립된 PostgreSQL 컨테이너와 볼륨을 만들고 종료 시 정리합니다. 기존 DB와 `.env`는 변경하지 않습니다.
+CI의 `Runtime DB`와 `Booking Phone DB`를 합친 것과 같은 전체 로컬 명령입니다. Memory와 같은 시험 도구를 쓰며 실행할 때마다 독립된 PostgreSQL 컨테이너와 볼륨을 만들고 종료 시 정리합니다. 기존 DB와 `.env`는 변경하지 않습니다.
 
 ```bash
 uv run --locked python -m tools.memory_lab db test -- -m runtime_db tests/runtime
 ```
+
+예약·전화 7개 통합 파일만 따로 실행하려면 `-m "runtime_db and booking_phone_db"`를, 나머지 Runtime DB만 실행하려면 `-m "runtime_db and not booking_phone_db"`를 지정합니다.
 
 - [실행 저장소를 다시 여는 `reopen` 픽스처](../tests/runtime/run_helpers.py)는 기본적으로 같은 메모리 저장소를 재사용합니다. 실제 연결을 다시 열거나 DB에 저장된 값을 확인해야 하는 시험에는 `@pytest.mark.runtime_db`를 붙여 PostgreSQL에서만 실행합니다. [제안 확인 저장소 시험](../tests/runtime/test_check_store.py)은 메모리 잠금과 PostgreSQL 행 잠금을 각각 검증합니다.
 - [신규 접수 시험](../tests/runtime/test_run_acceptance.py)은 최초 저장 지연·실패, 쓰기 응답 유실, 연결 종료와 동시 재요청을 확인합니다. [강제 종료 시험](../tests/runtime/test_decision_crash.py)은 202 직후에도 서버를 종료해 재기동 후 같은 실행을 조회하고 재전송·승인을 거쳐 가상 도구가 한 번만 호출되는지 확인합니다.

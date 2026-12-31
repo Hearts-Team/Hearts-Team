@@ -106,6 +106,7 @@ def _check_slow_list(client, headers, monkeypatch):
 
 
 @pytest.mark.runtime_db
+@pytest.mark.booking_phone_db
 def test_only_an_accepted_check_uses_a_slot_across_restart(proxy, live, api, monkeypatch):
     sink, kat = live
     _model(api)
@@ -183,6 +184,7 @@ def test_only_an_accepted_check_uses_a_slot_across_restart(proxy, live, api, mon
 
 
 @pytest.mark.runtime_db
+@pytest.mark.booking_phone_db
 def test_late_or_unverified_check_does_not_consume_a_slot(proxy, live, monkeypatch):
     sink, kat = live
     with shared_client(proxy) as client:
@@ -224,6 +226,7 @@ def test_late_or_unverified_check_does_not_consume_a_slot(proxy, live, monkeypat
 
 
 @pytest.mark.runtime_db
+@pytest.mark.booking_phone_db
 def test_restart_above_capacity_preserves_both_approvals(proxy, live, api, monkeypatch):
     _, kat = live
     records = []
@@ -262,6 +265,7 @@ def test_restart_above_capacity_preserves_both_approvals(proxy, live, api, monke
 
 
 @pytest.mark.runtime_db
+@pytest.mark.booking_phone_db
 def test_result_recovered_after_source_deleted_and_server_restarted(proxy, live, api, monkeypatch):
     sink, kat = live
     monkeypatch.setattr(
@@ -290,7 +294,9 @@ def test_result_recovered_after_source_deleted_and_server_restarted(proxy, live,
     with shared_client(proxy) as client:
         # 다시 켠 서버는 통화를 기다리지 않지만, 통화 중에 확인하지 못했다고 알리지도 않는다.
         _outcome(client, path, owner, "UNKNOWN")
-        time.sleep(3)
+        client.portal.call(client.app_state["checks"].delivery.drain_once)
+        time.sleep(0.15)
+        client.portal.call(client.app_state["checks"].delivery.drain_once)
         assert result_push not in sink.messages
         operation = dial["inputs"]["operationId"]
         headers, _ = sample_report(operation)
@@ -307,6 +313,7 @@ def test_result_recovered_after_source_deleted_and_server_restarted(proxy, live,
 
 
 @pytest.mark.runtime_db
+@pytest.mark.booking_phone_db
 @pytest.mark.parametrize("route", ["auto", "openai"])
 def test_answer_of_a_reconfirmed_call_never_reaches_the_model(proxy, live, api, monkeypatch, route):
     """발신 전에 서버가 재시작해 다시 승인한 문의도 통화의 답을 모델에 보내지 않는다."""
@@ -351,6 +358,7 @@ def test_answer_of_a_reconfirmed_call_never_reaches_the_model(proxy, live, api, 
 
 
 @pytest.mark.runtime_db
+@pytest.mark.booking_phone_db
 @pytest.mark.parametrize("ending", ["cancel", "restart"])
 def test_run_closed_while_dialling_is_told_once_after_the_call(
     proxy, live, api, monkeypatch, ending
@@ -361,7 +369,7 @@ def test_run_closed_while_dialling_is_told_once_after_the_call(
     async def slow(request):
         reply = kat(request)
         if request.method == "POST" and request.url.path.endswith("/calls"):
-            await asyncio.sleep(1)
+            await asyncio.sleep(0.5)
         return reply
 
     monkeypatch.setattr(
@@ -371,7 +379,9 @@ def test_run_closed_while_dialling_is_told_once_after_the_call(
 
     def ring_then_answer(client):
         _outcome(client, path, owner, "UNKNOWN")
-        time.sleep(3)
+        client.portal.call(client.app_state["checks"].delivery.drain_once)
+        time.sleep(0.15)
+        client.portal.call(client.app_state["checks"].delivery.drain_once)
         assert push not in sink.messages
         _answer(client, kat, approval)
         result = _outcome(client, path, owner, "ANSWERED")
@@ -400,13 +410,15 @@ def test_run_closed_while_dialling_is_told_once_after_the_call(
 
 
 @pytest.mark.runtime_db
+@pytest.mark.booking_phone_db
 def test_unanswered_dial_request_is_not_told_while_the_phone_may_ring(
     proxy, live, api, monkeypatch
 ):
     """KAT가 발신 요청에 답하지 않아도 전화는 걸렸을 수 있다. 기다릴 기한이 지난 뒤 한 번 알린다."""
     sink, kat = live
     kat.timeout = True
-    monkeypatch.setattr(check_delivery, "_CALL_LIMIT", timedelta(seconds=8))
+    monkeypatch.setattr(check_delivery, "_RETRY", timedelta(seconds=0.5))
+    monkeypatch.setattr(check_delivery, "_CALL_LIMIT", timedelta(seconds=2))
     _model(api)
     with shared_client(proxy) as client:
         _connect_kat(client, kat)
@@ -419,12 +431,14 @@ def test_unanswered_dial_request_is_not_told_while_the_phone_may_ring(
         _approve_inquiry(client, owner, path, _waiting(client, owner, path)["approval"])
         # 화면은 바로 미확인으로 끝나지만 알림은 미룬다.
         assert _outcome(client, path, owner, "UNKNOWN")["status"] == "failed"
-        time.sleep(3)
+        client.portal.call(client.app_state["checks"].delivery.drain_once)
+        time.sleep(0.15)
+        client.portal.call(client.app_state["checks"].delivery.drain_once)
         assert push not in sink.messages
         deadline = time.monotonic() + 15
         while push not in sink.messages:
             assert time.monotonic() < deadline, sink.messages
-            time.sleep(0.05)
+            time.sleep(0.01)
         client.portal.call(client.app_state["booking"].outbox._flush)
         assert sink.messages.count(push) == 1
         assert len(kat.dials) == 1
