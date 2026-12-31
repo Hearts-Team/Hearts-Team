@@ -190,6 +190,7 @@ def install_playground(
     team_usage_key_id = os.getenv("HEARTS_TEAM_USAGE_KEY_ID", "").strip().lower()
     android_all = os.getenv("HEARTS_ANDROID_7A_ALL") == "1"
     android_queue_user = os.getenv("HEARTS_ANDROID_7A_USER_ID", "").strip().lower()
+    android_decision_all = android_all and os.getenv("HEARTS_ANDROID_7C_ALL") == "1"
     android_decision_user = os.getenv("HEARTS_ANDROID_7C_USER_ID", "").strip().lower()
     android_gateway_user = os.getenv("HEARTS_ANDROID_GATEWAY_USER_ID", "").strip().lower()
     android_gateway = os.getenv("HEARTS_ANDROID_GATEWAY_POLICY", "").strip().lower()
@@ -375,10 +376,9 @@ def install_playground(
             android_all or str(request.state.scope.user_id) == android_queue_user
         )
         request.state.android_gateway = android_gateway if request.state.android_queue else None
-        # 전체 7a 설정이나 클라이언트 입력으로 판단 실험을 확대하지 않는다.
-        request.state.android_decision = (
-            request.state.android_queue
-            and str(request.state.scope.user_id) == android_decision_user
+        # 7a와 7c를 모두 전체 적용한 경우에만 단일 계정 밖으로 확대한다.
+        request.state.android_decision = request.state.android_queue and (
+            android_decision_all or str(request.state.scope.user_id) == android_decision_user
         )
         # 앱에서 연결한 Gmail은 API 소유 범위에 있다. 같은 키로 로그인한 웹 화면은 조회에만 쓴다.
         request.state.app_scope = (
