@@ -8,13 +8,14 @@ from math import cos, hypot, radians
 from langchain_core.tools import tool
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.contracts import ToolOutcome
+from app.contracts import MapPlace, MapPoint, NearbyMap, ToolOutcome
 from app.integration.connectors import kakao_local
 
 from .web_search import PRIVATE, SECRET
 
 Point = tuple[float, float]  # 위도, 경도
 PLACE_LIMIT = 8
+MAP_LIMIT = 5
 EARTH_RADIUS = 6_371_000
 
 DESCRIPTION = "카페, 음식점, 약국처럼 특정 지점에서 가까운 장소를 거리순으로 찾습니다."
@@ -54,6 +55,18 @@ def _meters(a: Point, b: Point) -> int:
 
 def _link(url: str) -> str:
     return url.replace("http://", "https://", 1)
+
+
+class Found(BaseModel):
+    """지도에 그릴 후보. 답변이 정해지면 그 안에 나온 장소만 남긴다."""
+
+    center: MapPoint | None
+    places: list[MapPlace]
+
+    def shown(self, answer: str) -> NearbyMap | None:
+        named = [place for place in self.places if place.name in answer]
+        places = (named or self.places)[:MAP_LIMIT]
+        return NearbyMap(center=self.center, places=tuple(places)) if places else None
 
 
 def nearby_tool(locate: Callable[[], Awaitable[Point | None]] | None = None):
