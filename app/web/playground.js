@@ -667,6 +667,7 @@ function showQuestion(run, view) {
     try {
       received(await api(run.path));
     } catch (err) {
+      if (run.confirmed || run.question?.card !== card) return;
       if (err.status === 404) return finish(run, {run_id:run.id, status:"failed", message:"실행 기록이 없습니다."});
       setTimeout(check, 2500);
     }
@@ -759,7 +760,7 @@ function showApproval(run, approval) {
     settle(labels[next.status] ?? "처리 상태 확인 필요", next.status === "approved");
   };
   // 응답 유실 시 다른 화면에서 이미 처리했을 수 있다. 결정을 다시 보내지 않고 상태를 확인한다.
-  const active = () => current === run && busy && run.pendingCard === card;
+  const active = () => current === run && busy && !run.confirmed && run.pendingCard === card;
   const checkDecision = async () => {
     if (!active()) return;
     try {
@@ -1004,6 +1005,9 @@ function confirmEnd(run, result) {
   // 마지막 추적까지 받을 시간을 주되, 조용히 끊긴 소켓 때문에 확정 결과를 잃지 않는다.
   if (run.confirmed) return;
   run.confirmed = result;
+  send.disabled = true;
+  showPreviews(run, result);
+  if (run.pendingCard) run.pendingCard.inert = true;
   transportNotice.textContent = "마지막 실행 기록을 불러오고 있습니다.";
   run.endTimer = setTimeout(() => finish(run, result), 3000);
 }
@@ -1014,7 +1018,10 @@ function finish(run, result, applied) {
   if (result.status === "completed" && !run.read) answered = run.id;
   clearTimeout(run.refreshTimer);
   clearTimeout(run.endTimer);
-  if (run.confirmed) transportNotice.textContent = applied ? "" : "최종 결과를 표시했습니다. 마지막 실행 기록은 일부 누락될 수 있습니다.";
+  if (run.confirmed) {
+    if (run.pendingCard) run.pendingCard.inert = false;
+    transportNotice.textContent = applied ? "" : "최종 결과를 표시했습니다. 마지막 실행 기록은 일부 누락될 수 있습니다.";
+  }
   run.result = result;
   run.closePreview?.();
   run.closePreview = null;
@@ -1099,14 +1106,16 @@ function subscribeWebSocket(run) {
           record(run, event);
         }
         if (!activeStatuses.includes(view.status)) {
-          return finish(run, view, () => sendFrame({type:"applied", seq:sequence}));
+          return finish(run, run.confirmed ?? view, () => sendFrame({type:"applied", seq:sequence}));
         }
         if (ended && seq === sequence) return fallback();
         // 답변이나 승인 응답이 먼저 도착한 경우 오래된 화면으로 되돌리지 않는다.
-        if (version !== run.viewVersion) continue;
-        if (view.status !== "running") rememberRun(run, true);
-        setStatus(view.status);
-        showLiveView(run, view);
+        if (!run.confirmed) {
+          if (version !== run.viewVersion) continue;
+          if (view.status !== "running") rememberRun(run, true);
+          setStatus(view.status);
+          showLiveView(run, view);
+        }
         sendFrame({type:"applied", seq});
         if (seq === sequence) break;
       }
@@ -1320,14 +1329,14 @@ form.onsubmit = async event => {
   event.preventDefault();
   if (!busy) return start(input.value.trim());
   const run = current;
-  if (!run.path || send.disabled) return;
+  if (!run.path || send.disabled || run.confirmed) return;
   send.disabled = true;
   try {
     const result = await api(run.path + "/cancel", {method:"POST"});
     // 구독으로 마지막 취소 이벤트까지 받은 다음 화면을 마무리한다.
     if (run.webSocket || run.stream.readyState !== EventSource.OPEN) confirmEnd(run, result);
   } catch (err) {
-    if (busy && run === current) {
+    if (busy && run === current && !run.confirmed) {
       showHint(err.status === 503
         ? "실행 중지 여부를 확인하지 못했습니다. 실행 상태를 확인한 뒤 필요하면 다시 중지해 주세요."
         : "중지하지 못했습니다. 다시 시도하세요.");

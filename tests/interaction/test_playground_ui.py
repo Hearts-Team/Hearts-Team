@@ -376,6 +376,49 @@ def test_websocket_confirmed_cancel_does_not_wait_forever(websocket, disconnect)
     assert [path for method, path in requests if method == "POST"] == ["/runs", "/runs/r1/cancel"]
 
 
+def test_websocket_confirmed_cancel_wins_over_late_answer_lookup_and_stale_card(websocket):
+    from playwright.sync_api import expect
+
+    page, view, _, _, requests = websocket
+    page.clock.install()
+    start_socket(page)
+    sub = socket_hello(page)
+    view.update(
+        status="waiting_clarification",
+        clarification={
+            "question_id": "q1",
+            "expires_at": "2030-04-08T12:00:00Z",
+            "preview": {"title": "어느 요일인가요?", "kind": "text", "submit_label": "답변"},
+        },
+    )
+    apply_frame(page, sub, view)
+    pending = []
+    page.route("**/runs/r1/answer", lambda route: route.abort())
+    page.route("**/runs/r1", pending.append)
+    cancelled = {"run_id": "r1", "status": "cancelled", "message": "중지 확인"}
+    page.route("**/runs/r1/cancel", lambda route: route.fulfill(json=cancelled))
+    card = page.locator(".clarification-preview")
+    card.get_by_label("추가 질문 답변").fill("화요일")
+    with page.expect_request("**/runs/r1"):
+        card.get_by_role("button", name="답변").click()
+    page.get_by_role("button", name="실행 중지").click()
+    expect(page.locator("#transportNotice")).to_contain_text("불러오고 있습니다")
+    expect(card).to_have_count(0)
+    with page.expect_response("**/runs/r1") as response:
+        pending[0].fulfill(status=404, json={"detail": "조회 불가"})
+    response.value.finished()
+    view["clarification"]["question_id"] = "q2"
+    apply_frame(page, sub, view, 1, "clarification")
+    expect(card).to_have_count(0)
+    page.clock.fast_forward(4000)
+    expect(page.locator(".answer.cancelled")).to_have_text("중지 확인")
+    assert [path for method, path in requests if method == "POST"] == [
+        "/runs",
+        "/runs/r1/answer",
+        "/runs/r1/cancel",
+    ]
+
+
 def test_websocket_coalesces_updates_and_acknowledges_after_display(websocket):
     page, view, _, events, requests = websocket
     start_socket(page)
