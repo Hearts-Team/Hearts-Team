@@ -341,7 +341,7 @@ class AgentRuntime:
         if self.planning:
             if planner.plan_task.name in self.specs:
                 raise ValueError("계획 도구 이름이 중복됩니다.")
-            bindings.append(planner.plan_task)
+            bindings.append(planner.plan_for(self.specs))
         self.bindings = gateway.ToolBindings(bindings)
         self.checkpointer = checkpointer
         self.dispatcher = self._build_dispatcher()

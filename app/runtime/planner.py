@@ -2,10 +2,11 @@
 
 import hashlib
 import json
+from functools import lru_cache
 
 from langchain_core.messages import AIMessage, ToolCall, ToolMessage
-from langchain_core.tools import tool
-from pydantic import BaseModel, ConfigDict, Field, StrictInt
+from langchain_core.tools import BaseTool, tool
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, create_model
 
 from app.contracts import Action, Approval, ApprovalStatus, ToolOutcome, ToolResult
 from app.contracts.interfaces import ToolSpec
@@ -13,12 +14,15 @@ from app.contracts.interfaces import ToolSpec
 from .state import AgentState, Attempt, GoalStep
 
 RULES = (
-    " 독립된 결과가 여럿이거나 선행 작업이 있으면 먼저 plan_task로 할 일과 의존성을 정하세요. "
-    "단순 대화나 한 번의 조회에는 계획이 필요 없습니다. 계획은 승인이나 실행이 아닙니다. "
-    "계획 중에는 한 번에 한 도구만 호출하고 준비된 단계부터 처리하세요. "
-    "실패가 확정되면 사용자 요청 범위에서 다른 대상이나 방법을 찾아 새 승인을 요청하세요. "
-    "사용자가 거절한 행동, 이미 처리한 대상, 결과가 불분명한 변경을 반복하지 마세요. "
-    "도구 결과를 점검하고 남은 일이 있으면 계속하세요. 처리할 수 없다면 그 이유를 밝히세요."
+    " 먼저 필요한 도구 호출 수를 판단하세요. 호출이 2회 이상 필요한 요청은 첫 응답에서 "
+    "plan_task 하나만 호출해 전체 작업을 등록하세요. 같은 도구로 여러 대상을 조회하거나 "
+    "첫 조회에서 얻은 값을 다음 도구의 인자로 쓰는 경우도 포함합니다. 단계마다 실제 도구 "
+    "이름을 쓰고, 앞 단계의 결과가 필요하면 after에 그 번호를 넣으세요. 조건부 대안은 "
+    "기존 단계 안에서 처리합니다. 단순 대화와 단일 호출에는 계획을 만들지 마세요. "
+    "등록 후에는 한 번에 한 단계만 실행하세요. 승인 도구를 호출하면 서버가 승인을 요청하며 "
+    "승인 전에는 실행되지 않습니다. 결과를 확인하고 남은 작업을 계속하세요. 사용자 거절이나 "
+    "결과 미확인 시 추가 변경을 중단하세요. 최종 답변에는 사용자가 요청한 각 항목을 "
+    "확인된 값으로 답하세요."
 )
 
 
@@ -47,6 +51,22 @@ def plan_task(steps: list[Step]) -> str:
     raise RuntimeError("계획은 실행 그래프에서만 처리합니다.")
 
 
+@lru_cache(maxsize=32)
+def _plan_schema(names: tuple[str, ...]) -> type[BaseModel]:
+    # 모델별 도구 변환을 거쳐도 단계 안에 현재 실행의 이름만 남긴다.
+    # 도구가 하나여도 const 대신 같은 enum 형식을 쓴다. 실제 검증은 revise에서 한다.
+    allowed = Field(min_length=1, max_length=128, json_schema_extra={"enum": list(names)})
+    step = create_model("RegisteredStep", __base__=Step, tool=(str, allowed))
+    return create_model(
+        "RegisteredPlan", __base__=Plan, steps=(list[step], Field(min_length=1, max_length=12))
+    )
+
+
+def plan_for(specs: dict[str, ToolSpec]) -> BaseTool:
+    # 전역 도구를 바꾸면 동시에 실행하는 다른 사용자의 도구 목록이 섞일 수 있다.
+    return plan_task.model_copy(update={"args_schema": _plan_schema(tuple(sorted(specs)))})
+
+
 def ready(plan: list[GoalStep], step: GoalStep) -> bool:
     return step["outcome"] != "succeeded" and all(
         plan[i - 1]["outcome"] == "succeeded" for i in step["after"]
@@ -59,6 +79,10 @@ def select(plan: list[GoalStep], name: str) -> int | None:
     )
 
 
+class UnknownPlanTool(ValueError):
+    """등록된 도구만 안내하고 모델이 쓴 식별자나 목적은 되돌려 주지 않는다."""
+
+
 def revise(state: AgentState, call: ToolCall, specs: dict[str, ToolSpec]) -> list[GoalStep]:
     steps = Plan.model_validate(call["args"]).steps
     old = state.get("plan", [])
@@ -66,11 +90,9 @@ def revise(state: AgentState, call: ToolCall, specs: dict[str, ToolSpec]) -> lis
         raise ValueError
     plan = []
     for i, step in enumerate(steps):
-        if (
-            step.tool not in specs
-            or len(set(step.after)) != len(step.after)
-            or any(n < 1 or n > i for n in step.after)
-        ):
+        if step.tool not in specs:
+            raise UnknownPlanTool
+        if len(set(step.after)) != len(step.after) or any(n < 1 or n > i for n in step.after):
             raise ValueError
         if i < len(old):
             prior = old[i]
@@ -104,6 +126,11 @@ def intercept(state: AgentState, calls: list[ToolCall], specs: dict[str, ToolSpe
         try:
             update["plan"] = revise(state, calls[0], specs)
             notice = "계획을 저장했습니다. 실제 도구를 호출하세요."
+        except UnknownPlanTool:
+            names = json.dumps(sorted(specs), ensure_ascii=False)
+            notice = (
+                f"미등록 도구입니다. 각 단계의 tool에는 다음 이름 중 하나를 그대로 쓰세요. {names}"
+            )
         except (ValueError, KeyError):
             notice = "계획을 변경하지 않았습니다. 도구, 선행 번호, 기존 목적과 순서를 확인하세요."
     else:
@@ -245,7 +272,10 @@ def guidance(state: AgentState) -> str:
         last = attempts[-1]["outcome"]
         if last == "failed":
             lines.append(
-                "이전 시도는 실패했습니다. 허용된 다른 후보가 있으면 새 승인안을 제안하세요."
+                "도구가 실패를 확정했습니다. 사용자가 허용한 대안이 남아 있으면 지금 같은 단계에서 대상을 "
+                "바꿔 도구를 호출하세요. 서버가 별도로 새 승인을 받습니다. 말로만 승인을 묻거나 "
+                "별도 계획 단계를 추가하지 마세요. 같은 대상은 다시 요청할 수 없습니다. "
+                "허용한 대안이 없으면 실패 사실을 알리세요."
             )
         elif last != "succeeded":
             lines.append("추가 변경을 중단하고 거절 또는 미확인 결과를 구분해 안내하세요.")
