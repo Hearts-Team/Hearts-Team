@@ -896,6 +896,8 @@ def test_planned_reads_reach_the_sdk_and_return_only_verified_progress(client, a
     assert "첫째 날 확인" not in str(result)
     schema = next(tool["parameters"] for tool in sent[0]["tools"] if tool["name"] == "plan_task")
     assert schema["required"] == ["steps"]
+    item = schema["properties"]["steps"]["items"]
+    assert item["properties"]["tool"]["enum"] == ["get_schedule"]
     assert "확인하지 않은 둘째" not in str(sent[-1])
     assert "2 pending" in str(sent[-2])
     assert "2 succeeded" in str(sent[-1])
