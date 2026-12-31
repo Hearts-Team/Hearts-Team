@@ -785,7 +785,7 @@ class CheckExecution:
 
         if step.observed_at:
             return await respond()
-        return await self.run.trace.invoke_tool(call["name"], respond())
+        return await self.run.trace.invoke_tool(call["name"], respond(), call["args"])
 
     def _target(self, phase: str, until: datetime) -> TargetChange:
         previous = self._previous_phone()

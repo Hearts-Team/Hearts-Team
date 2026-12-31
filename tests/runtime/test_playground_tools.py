@@ -32,6 +32,7 @@ from .test_playground_hybrid import wire as wire
 from .test_playground_queue import QUEUE, assert_completed_turns, turns
 from .test_playground_queue import postgres as postgres
 from .test_playground_websocket import SESSION, connect, result, snapshot
+from .test_run_records import rows as record_rows
 
 TOOLS = "/runs/tools"
 TITLE = f"{DOCUMENT} 문서 제목 알려줘"
@@ -356,6 +357,10 @@ def test_personal_calendar_uses_web_scope_without_exposing_titles_to_models(
         assert timeline["view"] == stream_result(client.get(path + "/events").text) == view
         assert "타인 회의" not in str(timeline) and "앱 전용 회의" not in str(timeline)
         assert client.portal.call(store.aget, RUNS, view["run_id"]) is None
+        # 웹 소유자가 별도로 동의하지 않은 실행은 개선용 원문 기록도 남기지 않는다.
+        assert (
+            client.portal.call(record_rows, client.app_state["storage"], UUID(view["run_id"])) == []
+        )
 
         login(client, other)
         for suffix in ("", "/timeline", "/events"):
