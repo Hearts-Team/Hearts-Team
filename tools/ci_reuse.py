@@ -28,13 +28,15 @@ def successful_step(job, pattern):
     return None
 
 
-def reuse(repo, branch, sha, before, get=github, *, event="push"):
+def reuse(repo, branch, sha, before, get=None, *, event="push"):
     """근거가 불완전하면 빈 결과를 반환해 기존 CI를 모두 실행한다."""
     if event == "workflow_dispatch":
         if branch != "dev":
             return {}
     elif event != "push":
         return {}
+    if get is None:
+        get = github
     prs = [
         pr
         for pr in get(f"commits/{sha}/pulls")

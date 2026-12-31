@@ -130,7 +130,14 @@ def test_auto_merge_dispatch_reuses_all_checks_only_for_exact_dev_merge(monkeypa
 
     output = tmp_path / "out"
     summary = tmp_path / "summary"
-    monkeypatch.setattr(ci_reuse, "github", responses.__getitem__)
+    lookups = []
+
+    def lookup(path):
+        lookups.append(path)
+        return responses[path]
+
+    monkeypatch.setattr(ci_reuse, "github", lookup)
+    monkeypatch.setenv("PATH", str(tmp_path))  # 대역이 빠져도 실제 gh를 호출하지 않는다.
     monkeypatch.delenv("BEFORE", raising=False)
     monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
     monkeypatch.setenv("GITHUB_REF", "refs/tags/dev")
@@ -142,9 +149,11 @@ def test_auto_merge_dispatch_reuses_all_checks_only_for_exact_dev_merge(monkeypa
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
     ci_reuse.main()
     assert not output.exists()
+    assert not lookups
 
     monkeypatch.setenv("GITHUB_REF", "refs/heads/dev")
     ci_reuse.main()
+    assert set(lookups) == responses.keys()
     lines = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
     assert lines == expected
     assert "https://github.com/team/project/actions/runs/12/attempts/2" in summary.read_text(
