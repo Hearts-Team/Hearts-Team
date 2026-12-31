@@ -86,11 +86,14 @@ def test_erasure_and_reports(proxy, monkeypatch):
             client.delete(ADMIN + "/" + first.json()["report_id"], headers=web("dev2")).status_code
             == 403
         )
+        kept_prefixes = set()
         for person in (one, two):
             for kind in ("api", "session"):
                 scope = scope_for(kind, person)
                 for table in ("memories", "ws_commands_v1"):
                     prefix = f"{table}.{scope.user_id}.{scope.assistant_id}.none"
+                    if person == two:
+                        kept_prefixes.add(prefix)
                     conn.execute(
                         "insert into runtime.store(prefix,key,value) values(%s,'fake-private','{}')",
                         (prefix,),
@@ -110,9 +113,10 @@ def test_erasure_and_reports(proxy, monkeypatch):
         assert client.get("/api/config", headers=key(b)).status_code == 401
         assert client.get("/config").status_code == 401
         assert client.get("/api/config", headers=key(other)).status_code == 200
-        assert conn.execute(
-            "select count(*) from runtime.store where key='fake-private'"
-        ).fetchone() == (4,)
+        retained = conn.execute(
+            "select prefix from runtime.store where key='fake-private'"
+        ).fetchall()
+        assert {row[0] for row in retained} == kept_prefixes
         rows = client.get(ADMIN, headers=web()).json()
         assert [r["report_id"] for r in rows] == [second.json()["report_id"]]
         assert client.delete(ADMIN + "/" + rows[0]["report_id"], headers=web()).status_code == 204

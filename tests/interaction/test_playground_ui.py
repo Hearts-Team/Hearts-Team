@@ -473,19 +473,34 @@ def test_websocket_command_fallback_never_posts_the_command(websocket, cause):
     assert [p for method, p in requests if method == "POST"] == ["/runs"]
 
 
-def test_websocket_unconfirmed_stop_offers_manual_http_stop_only(websocket):
+@pytest.mark.parametrize("cause", ["unknown", "no_response", "stalled_lookup"])
+def test_websocket_unconfirmed_stop_offers_manual_http_stop_only(websocket, cause):
     from playwright.sync_api import expect
 
     page, view, _, _, requests = websocket
+    page.clock.install()
     start_socket(page, commands=True)
     sub = socket_hello(page, commands=True)
     apply_frame(page, sub, view)
+    held = []
+    page.route("**/runs/r1", held.append)
     page.locator("#send").click()
     ids = sent_command(page, sub, "cancel", {})
-    page.evaluate(
-        "ids => socket.receive({...ids,type:'error',code:'unknown_outcome',retryable:false})", ids
-    )
+    if cause == "stalled_lookup":
+        with page.expect_request("**/runs/r1"):
+            page.evaluate("ids => socket.receive({...ids,type:'ack',status:'accepted'})", ids)
+        page.clock.fast_forward(4000)
+    elif cause == "no_response":
+        page.clock.fast_forward(11000)
+        page.clock.fast_forward(11000)
+    else:
+        page.evaluate(
+            "ids => socket.receive({...ids,type:'error',code:'unknown_outcome',retryable:false})",
+            ids,
+        )
     expect(page.locator("#transportNotice")).to_contain_text("다시 중지")
+    expect(page.locator("#send")).to_be_enabled()
+    assert len(held) == int(cause == "stalled_lookup")
     expect(page.locator("#sseTransport")).to_be_checked()
     assert [p for method, p in requests if method == "POST"] == ["/runs"]
     view.update(status="cancelled", message="중지 확인")

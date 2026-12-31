@@ -1464,16 +1464,21 @@ form.onsubmit = async event => {
   const run = current;
   if (!run.path || send.disabled || run.confirmed) return;
   send.disabled = true;
+  const commandStream = run.commands ? run.stream : null;
   try {
     let result;
-    if (run.commands) {
+    if (commandStream) {
+      await commandStream.command("cancel", {});
+      if (current !== run || !busy || run.confirmed) return;
+      // 접수 응답을 받은 뒤에도 결과 조회가 멈추면 수동 중지를 다시 열어 둔다.
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 3000);
       try {
-        await run.stream.command("cancel", {});
-      } catch (err) {
-        if (err.status !== 503 && err.status !== 409) throw err;
+        result = await api(run.path, {signal:controller.signal, cache:"no-store"});
+      } finally {
+        clearTimeout(timer);
       }
       if (current !== run || !busy || run.confirmed) return;
-      result = await api(run.path);
       if (activeStatuses.includes(result.status)) throw Object.assign(new Error(), {status:503});
     } else {
       result = await api(run.path + "/cancel", {method:"POST"});
@@ -1484,8 +1489,8 @@ form.onsubmit = async event => {
     if (busy && run === current && !run.confirmed) {
       // 명령 저장소에 장애가 있어도 다음 사용자 중지는 기존 HTTP로 보낼 수 있다.
       // 이번 동작을 HTTP로 자동 재제출하지 않는다.
-      if (run.commands) {
-        run.stream.switchToSse();
+      if (commandStream) {
+        commandStream.switchToSse();
         transportNotice.textContent = "중지 여부가 확인되지 않아 SSE로 전환했습니다. 다시 중지를 누르면 HTTP로 요청합니다.";
       }
       showHint(err.status === 503
