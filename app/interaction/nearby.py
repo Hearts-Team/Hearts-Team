@@ -52,6 +52,10 @@ def _meters(a: Point, b: Point) -> int:
     return round(EARTH_RADIUS * hypot(north, east) / 10) * 10
 
 
+def _link(url: str) -> str:
+    return url.replace("http://", "https://", 1)
+
+
 def nearby_tool(locate: Callable[[], Awaitable[Point | None]] | None = None):
     """locate는 이 기기에서 위치 사용을 허용한 경우에만 넘긴다. 좌표는 이 도구 밖에 남기지 않는다."""
     lock = asyncio.Lock()
@@ -76,15 +80,15 @@ def nearby_tool(locate: Callable[[], Awaitable[Point | None]] | None = None):
             )
         center = "현재 위치"
         if near:
-            found = await kakao_local.search(near)
-            if found is None:
+            bases = await kakao_local.search(near)
+            if bases is None:
                 return "장소 검색에 실패했습니다. 확인할 수 없습니다.", ToolOutcome.FAILED
-            if not found:
+            if not bases:
                 return (
                     "기준 장소를 찾지 못했습니다. ask_user로 지역을 다시 물으세요.",
                     ToolOutcome.FAILED,
                 )
-            base = found[0]
+            base = bases[0]
             point = base.latitude, base.longitude
             center = {
                 "name": base.place_name,
@@ -107,7 +111,7 @@ def nearby_tool(locate: Callable[[], Awaitable[Point | None]] | None = None):
                 "address": place.road_address_name or place.address_name,
                 "distance_m": distance,
                 "phone": place.phone,
-                "url": place.place_url.replace("http://", "https://", 1),
+                "url": _link(place.place_url),
             }
             for distance, place in ranked[:PLACE_LIMIT]
         ]
