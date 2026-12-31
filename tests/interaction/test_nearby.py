@@ -124,6 +124,7 @@ def test_map_keeps_only_places_in_the_answer(send):
     assert "latitude" not in text and maps[0].center is None
     shown = maps[0].shown("가상 카페 3과 가상 카페 1을 추천해요.")
     assert [p.name for p in shown.places] == ["가상 카페 1", "가상 카페 3"]
+    assert shown.places[0].url == "https://place.map.kakao.com/1"
 
 
 def test_two_searches_share_one_location_request(send):
