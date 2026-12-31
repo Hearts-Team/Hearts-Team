@@ -23,8 +23,12 @@ def routing(proxy, engine):
         yield client, {"X-API-Key": issue(client)["api_key"]}
 
 
-def test_route_uses_current_text_and_optional_previous_request(routing, api, monkeypatch):
+@pytest.mark.parametrize("platform", ["android", "ios"])
+def test_route_uses_current_text_and_optional_previous_request(routing, api, monkeypatch, platform):
     client, headers = routing
+    monkeypatch.delenv("HEARTS_IPHONE_USE", raising=False)
+    if platform == "ios":
+        headers |= {"X-Hearts-Platform": "ios", "X-Hearts-Mobile-Use": "1"}
     sent, replies = api
     monkeypatch.setenv("OPENAI_API_KEY", "offline-test")
     previous = {"app": "테스트 가게", "message": "테스트 가게에서 딸기를 찾아"}
