@@ -31,6 +31,7 @@ from app.contracts import (
     BookingApprovalView,
     BookingDecision,
     ClarificationAnswer,
+    LocationReply,
     ProposalCheck,
 )
 from app.contracts.files import MAX_FILES, FileProblem
@@ -969,7 +970,7 @@ async def get_status(
             "headers": BOOKING_HEADERS,
             "description": (
                 "실행 이벤트와 최종 result를 전송합니다. 공개 검색 시 search를, "
-                "추가 질문에는 clarification을, 승인이 필요하면 approval을, "
+                "현재 위치가 필요하면 location_request를, 추가 질문에는 clarification을, 승인이 필요하면 approval을, "
                 "voice 요청 시 sentence, audio, audio_end, audio_error를 추가로 전송합니다."
             ),
             "content": {"text/event-stream": {"schema": {"type": "string"}}},
@@ -1116,6 +1117,22 @@ async def answer_run(
     except AnswerSaveError:
         raise HTTPException(503, ANSWER_UNCONFIRMED) from None
     return run.view(booking_v2=v2)
+
+
+@router.post(
+    "/{run_id}/location",
+    status_code=204,
+    summary="요청받은 현재 위치 한 번 보내기",
+    description=(
+        "실행 조회나 이벤트의 location_request에 있는 request_id로 한 번만 보냅니다. "
+        "거부했거나 읽지 못했으면 위도와 경도를 모두 생략합니다. 좌표는 저장하지 않습니다."
+    ),
+    responses={**NOT_FOUND, 409: {"description": "이미 받았거나 만료된 위치 요청"}},
+)
+async def send_location(body: LocationReply, run: ConversationRun) -> Response:
+    if not run.submit_location(body):
+        raise HTTPException(409, "현재 기다리는 위치 요청이 아닙니다.")
+    return Response(status_code=204)
 
 
 @router.post(
