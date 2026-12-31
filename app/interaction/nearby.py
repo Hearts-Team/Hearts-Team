@@ -8,7 +8,7 @@ from math import cos, hypot, radians
 from langchain_core.tools import tool
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.contracts import MapPlace, ToolOutcome
+from app.contracts import MapPlace, MapPoint, ToolOutcome
 from app.integration.connectors import kakao_local
 
 from .web_search import PRIVATE, SECRET
@@ -59,6 +59,7 @@ def _link(url: str) -> str:
 class Found(BaseModel):
     """지도에 그릴 후보. 답변이 정해지면 그 안에 나온 장소만 남긴다."""
 
+    center: MapPoint | None
     places: list[MapPlace]
 
 
