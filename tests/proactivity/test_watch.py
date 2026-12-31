@@ -7,10 +7,10 @@ import pytest
 import sqlalchemy as sa
 
 from app.contracts import Scope
+from app.core.bedrock_limiter import BedrockQueueTimeout
 from app.proactivity.detection import Meaning
 from app.proactivity.inbox import (
     DEFAULT_WAIT,
-    MAX_ATTEMPTS,
     OPEN_FOR,
     PAYLOAD_RETENTION,
     STALE_AFTER,
@@ -29,7 +29,7 @@ from app.proactivity.watch import (
 )
 
 from .conftest import NOW
-from .test_detection import BROKEN, THROTTLED, ScriptedModel, no_wait
+from .test_detection import BROKEN, REJECTED, THROTTLED, TIMEOUT, ScriptedModel, http_error, no_wait
 from .test_grouping import NEW, add, answer, shown
 from .test_inbox import SCOPE, Clock, judge, make_event, says
 
@@ -249,26 +249,54 @@ def test_past_plans_and_other_users_are_not_compared(inbox, watcher, clock):
     assert compare(watcher) == []
 
 
-def test_unanswered_comparison_is_kept_as_unsure(inbox, watcher):
+@pytest.mark.parametrize(
+    "result,reason",
+    [
+        (BROKEN, "답의 형식이 틀림"),
+        (http_error(413, wrapped=True), "요청 크기 한도 초과"),
+        (TIMEOUT, "모델이 응답하지 않음"),
+    ],
+)
+def test_unanswered_comparison_is_kept_as_unsure(inbox, watcher, result, reason):
     plan("가", TOMORROW)(inbox)
     plan("나", TOMORROW, NEW)(inbox)
-    for _ in range(MAX_ATTEMPTS):
-        assert found(watcher) == []
-        compare(watcher, BROKEN, BROKEN)
+    plan("다", TOMORROW + DAY, NEW)(inbox)
+    plan("라", TOMORROW + DAY, NEW)(inbox)
+    assert len(compare(watcher, result, clash("fine"))) == 2
     assert compare(watcher) == []
     [signal] = watcher.open(SCOPE.user_id, SCOPE.assistant_id)
     assert signal.verdict is Verdict.UNSURE
-    assert "시간이 겹침" in signal.reason
+    assert "시간이 겹침" in signal.reason and reason in signal.reason
 
 
-def test_outage_leaves_the_comparison_for_later(inbox, watcher, caplog):
-    plan("비밀", TOMORROW)(inbox)
-    plan("비밀", TOMORROW, NEW)(inbox)
-    for _ in range(MAX_ATTEMPTS + 1):
-        compare(watcher, *[THROTTLED] * 4)
-    assert "일정 비교를 멈춤" in caplog.text and "비밀" not in caplog.text
-    compare(watcher, clash())
-    assert len(found(watcher)) == 1
+@pytest.mark.parametrize(
+    "error,reason",
+    [(THROTTLED, "모델 서비스 사용 불가"), (REJECTED, "모델 요청이 거절됨")],
+)
+def test_stopped_batch_defers_only_unstarted_comparisons(inbox, watcher, caplog, error, reason):
+    plan("비밀 가", TOMORROW)(inbox)
+    plan("비밀 나", TOMORROW, NEW)(inbox)
+    plan("비밀 다", TOMORROW + DAY, NEW)(inbox)
+    plan("비밀 라", TOMORROW + DAY, NEW)(inbox)
+    [first] = compare(watcher, error)
+    if error is THROTTLED:
+        assert "일정 비교를 멈춤: ThrottlingException" in caplog.text
+    assert "비밀" not in caplog.text
+    [signal] = watcher.open(SCOPE.user_id, SCOPE.assistant_id)
+    assert signal.verdict is Verdict.UNSURE and reason in signal.reason
+    [second] = compare(watcher, clash())
+    assert first != second
+    assert {verdict for _, verdict, *_ in found(watcher)} == {Verdict.UNSURE, Verdict.RAISED}
+    assert compare(watcher) == []
+
+
+def test_queue_timeout_leaves_the_unsent_comparison_for_later(inbox, watcher):
+    plan("가", TOMORROW)(inbox)
+    plan("나", TOMORROW, NEW)(inbox)
+    [waiting] = compare(watcher, BedrockQueueTimeout())
+    assert found(watcher) == []
+    assert compare(watcher, clash()) == [waiting]
+    assert compare(watcher) == []
 
 
 def test_account_removed_while_waiting_leaves_nothing(inbox, watcher, url):
@@ -721,7 +749,7 @@ def test_outage_does_not_hold_back_problems_that_need_no_model(inbox, watcher):
     add(inbox, "청구 3만 원", NEW, scope=stranger)
     wrong = answer("same", 1, mismatch="금액이 다름")
     add(inbox, "청구 5만 원", wrong, scope=stranger, at=NOW + HOUR)
-    compare(watcher, *[THROTTLED] * 4)
+    compare(watcher, THROTTLED)
     assert [kind for kind, *_ in found(watcher, stranger)] == [Kind.MISMATCH]
 
 

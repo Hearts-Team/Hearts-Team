@@ -2,12 +2,15 @@
 
 import json
 from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock, Mock
 from uuid import UUID, uuid4
 
 import pytest
 import sqlalchemy as sa
+from fastapi import HTTPException
 
 from app.contracts.agenda import AgendaWrite
+from app.contracts.operations import ResourceReadError
 from app.integration.notice_times import SEOUL
 from app.interaction import booking
 from app.proactivity.booking_store import BookingStore
@@ -61,6 +64,17 @@ def put_event(client, owner, title, start, **fields):
 
 def submit(client, owner, body):
     return client.post("/api/notifications", headers=owner, json=body)
+
+
+def submit_before_calendar(client, owner, body, monkeypatch):
+    """글은 읽고 접수했지만 일정 조회가 실패해 겹치는지 묻지 못한 상태를 만든다."""
+    snapshot = AsyncMock(side_effect=ResourceReadError("unavailable"))
+    with monkeypatch.context() as blocked:
+        blocked.setattr(booking.Agenda, "snapshot", snapshot)
+        received = submit(client, owner, body).raise_for_status().json()
+    snapshot.assert_awaited_once()
+    assert received["proposal_ids"] == []
+    return received
 
 
 def offered(client, owner):
@@ -134,7 +148,7 @@ def test_nothing_to_help_with_stays_silent(proxy, live, api, reason):
         assert not live[0].messages
 
 
-def test_an_outage_is_retried_instead_of_being_forgotten(proxy, live, api):
+def test_an_unconfirmed_read_keeps_the_failure_without_resending(proxy, live, api):
     sent, replies = api
     at = soon(3)
     with shared_client(proxy) as client:
@@ -145,9 +159,93 @@ def test_an_outage_is_retried_instead_of_being_forgotten(proxy, live, api):
         replies.append({"status_code": 401, "json": {"error": {"message": "expired"}}})
         failed = submit(client, owner, body)
         assert failed.status_code == 503 and "도예" not in failed.text
-        # 앱이 같은 요청을 다시 보내면 처음부터 읽는다.
+        # 같은 ID로 재접수해도 실패 결과만 돌려준다. 다른 본문으로 바꾸면 거부한다.
         replies.extend([reads("도예 수업", starts=at), judges()])
-        assert len(submit(client, owner, body).raise_for_status().json()["proposal_ids"]) == 1
+        assert submit(client, owner, body).status_code == 503
+        assert submit(client, owner, body | {"excerpt": text + " 안내"}).status_code == 409
+        assert len(sent) == 1 and not offered(client, owner)
+
+
+@pytest.mark.parametrize("status", [409, 422, 503])
+def test_failed_calendar_lookup_after_read_does_not_repeat_the_read(
+    proxy, live, api, monkeypatch, status
+):
+    sent, replies = api
+    at = soon(3)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        body = _notice(_device(client, owner), f"{spoken(at)} 도예 수업 예약입니다")
+        replies.append(reads("도예 수업", starts=at))
+        error = (
+            ResourceReadError("unavailable")
+            if status == 503
+            else HTTPException(status, booking._READ_ERRORS[status])
+        )
+        lookup = AsyncMock(side_effect=error)
+        with monkeypatch.context() as blocked:
+            blocked.setattr(booking, "_registered", lookup)
+            failed = submit(client, owner, body)
+        lookup.assert_awaited_once()
+        assert lookup.await_args.args[1].starts_at == at
+        assert failed.status_code == status and "도예" not in failed.text
+        assert len(sent) == 1 and not replies
+
+        replies.append(reads("도예 수업", starts=at))
+        retried = submit(client, owner, body)
+        assert retried.status_code == status and retried.json() == failed.json()
+        changed = body | {"excerpt": body["excerpt"] + " 안내"}
+        assert submit(client, owner, changed).status_code == 409
+        assert len(sent) == 1 and not offered(client, owner)
+
+
+@pytest.mark.parametrize("status", [409, 422])
+def test_calendar_error_before_read_leaves_first_send_available(
+    proxy, live, api, monkeypatch, status
+):
+    sent, replies = api
+    at = soon(3)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        body = _notice(_device(client, owner), f"{spoken(at)} 도예 수업 예약입니다")
+        replies.append(reads("도예 수업", starts=at))
+        with monkeypatch.context() as blocked:
+            blocked.setattr(
+                booking.Booking, "_accept", AsyncMock(side_effect=HTTPException(status))
+            )
+            assert submit(client, owner, body).status_code == status
+        assert not sent
+        assert submit(client, owner, body).status_code == 202
+        assert len(sent) == 1 and not replies
+
+
+def test_failed_offer_after_background_judgment_ends_the_review(proxy, live, api, monkeypatch):
+    sent, replies = api
+    at = soon(3)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        put_event(client, owner, "발표 준비", at - timedelta(minutes=10))
+        body = _notice(_device(client, owner), f"{spoken(at)} 도예 수업 예약입니다")
+        replies.append(reads("도예 수업", starts=at))
+        received = submit_before_calendar(client, owner, body, monkeypatch)
+        (scope,) = live[0].owners
+        store = client.app_state["booking"].store
+        event_id = UUID(received["event_id"])
+        (waiting,) = store.receive(scope, event_id)
+        assert waiting.review_at is not None and len(sent) == 1
+
+        replies.append(judges())
+        write = Mock(side_effect=sa.exc.OperationalError("stop", {}, Exception()))
+        with monkeypatch.context() as blocked:
+            blocked.setattr(store, "offer", write)
+            review(client)
+        write.assert_called_once()
+        (closed,) = store.receive(scope, event_id)
+        assert closed.review_at is None and len(sent) == 2 and not replies
+
+        replies.append(judges())
+        review(client)
+        assert submit(client, owner, body).raise_for_status().json() == received
+        assert len(sent) == 2 and not offered(client, owner)
 
 
 def test_reading_is_charged_to_the_key_that_sent_it(budget_path, proxy, live, api, monkeypatch):
@@ -813,10 +911,11 @@ def test_a_taken_preferred_time_does_not_hide_the_visit_forever(proxy, live, api
 
 
 @pytest.mark.parametrize("between", ["message", "review"])
-def test_a_hidden_visit_comes_back_when_its_time_is_free_again(proxy, live, api, between):
+def test_a_hidden_visit_comes_back_when_its_time_is_free_again(
+    proxy, live, api, between, monkeypatch
+):
     """희망 시간에 넣은 점심을 곧 지웠다. 그사이 다른 일을 판단했어도 제안이 그대로 돌아온다."""
     at, another = soon(3), soon(26)
-    expired = {"status_code": 401, "json": {"error": {"message": "expired"}}}
     with shared_client(proxy) as client:
         owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
         put_event(client, owner, "발표 준비", at - timedelta(minutes=10))
@@ -828,9 +927,9 @@ def test_a_hidden_visit_comes_back_when_its_time_is_free_again(proxy, live, api,
         first = submit(client, owner, _notice(device, "도예 수업 안내")).raise_for_status().json()
         other = _notice(device, f"{spoken(another)} 목공 수업 예약입니다")
         if between == "review":
-            # 겹치는지 묻지 못해 뒤에서 다시 볼 접수다.
-            api[1].extend([reads("목공 수업", starts=another), expired])
-            submit(client, owner, other).raise_for_status()
+            api[1].append(reads("목공 수업", starts=another))
+            submit_before_calendar(client, owner, other, monkeypatch)
+            assert len(api[0]) == 1
         uri, _, lunch = put_event(client, owner, "점심", at + timedelta(hours=5))
         assert offered(client, owner) == []
         if between == "message":
@@ -839,7 +938,7 @@ def test_a_hidden_visit_comes_back_when_its_time_is_free_again(proxy, live, api,
         else:
             api[1].append(judges("no"))
             client.portal.call(client.app_state["booking"].review_due)
-        assert api[1] == []
+        assert api[1] == [] and len(api[0]) == 2
         client.delete(uri, headers=owner, params={"revision": lunch["revision"]}).raise_for_status()
         assert [item["proposal_id"] for item in offered(client, owner)] == first["proposal_ids"]
 
@@ -1453,8 +1552,9 @@ def test_a_visit_put_back_at_the_same_time_is_still_offered(proxy, live, api, ch
         assert shown["inquiry_needed"]["ends_at"] is False and api[1] == []
 
 
-def test_only_an_all_day_entry_is_asked_about_before_telling(proxy, live, api):
-    """문의처까지 등록한 예약과 종일 일정만 겹쳤다. 묻지 못하면 접수만 하고 뒤에서 다시 묻는다."""
+@pytest.mark.parametrize("expired", [False, True])
+def test_only_an_all_day_entry_is_asked_about_before_telling(proxy, live, api, expired):
+    """종일 일정의 충돌을 확인하지 못해도 이후 새로 생긴 확실한 충돌은 알린다."""
     sent, replies = api
     at = soon(3)
     midnight = at.astimezone(SEOUL).replace(hour=0, minute=0)
@@ -1465,24 +1565,26 @@ def test_only_an_all_day_entry_is_asked_about_before_telling(proxy, live, api):
         late = inquiry_at(midnight + timedelta(days=1, hours=2))
         put_event(client, owner, "도예 수업", at, inquiry=late)
         device = _device(client, owner)
-        replies.append({"status_code": 401, "json": {"error": {"message": "expired"}}})
+        if expired:
+            replies.append({"status_code": 401, "json": {"error": {"message": "expired"}}})
+        else:
+            answer = [{"number": 1, "same": "no", "busy": "no"}]
+            asked = call("Reading", steering=False, mine="yes", minutes=None, events=answer)
+            replies.append(response(asked))
         first = submit(client, owner, _notice(device, "도예 수업 안내"))
         assert first.status_code == 202 and first.json()["proposal_ids"] == []
-        answer = [{"number": 1, "same": "no", "busy": "no"}]
-        asked = call("Reading", steering=False, mine="yes", minutes=None, events=answer)
-        replies.append(response(asked))
         review(client)
-        assert offered(client, owner) == [] and len(sent) == 2
+        assert offered(client, owner) == [] and len(sent) == 1
         # 팀 약속이 생기면 묻지 않고 그 약속과 겹친다고 알린다.
         put_event(client, owner, "발표 준비", at - timedelta(minutes=10))
         again = submit(client, owner, _notice(device, "도예 수업 알림")).raise_for_status().json()
         (shown,) = offered(client, owner)
         assert again["proposal_ids"] == [shown["proposal_id"]]
-        assert "발표 준비" in shown["message"] and len(sent) == 2
+        assert "발표 준비" in shown["message"] and len(sent) == 1
 
 
-def test_an_all_day_entry_is_not_asked_about_every_minute(proxy, live, api):
-    """모델 장애가 이어지면 문의처를 등록한 예약도 글에서 읽은 일처럼 간격을 두고 묻는다."""
+def test_an_unanswered_all_day_entry_ends_the_review(proxy, live, api):
+    """문의처를 등록한 예약도 이미 전송한 판단은 재확인과 중복 접수 때 다시 묻지 않는다."""
     at = soon(3)
     midnight = at.astimezone(SEOUL).replace(hour=0, minute=0)
     with shared_client(proxy) as client:
@@ -1490,15 +1592,16 @@ def test_an_all_day_entry_is_not_asked_about_every_minute(proxy, live, api):
         put_event(client, owner, "엄마 생일", at, window=period(midnight, 24))
         late = inquiry_at(midnight + timedelta(days=1, hours=2))
         put_event(client, owner, "도예 수업", at, inquiry=late)
-        api[1].extend([{"status_code": 401, "json": {"error": {"message": "expired"}}}] * 2)
+        api[1].append({"status_code": 401, "json": {"error": {"message": "expired"}}})
         body = _notice(_device(client, owner), "도예 수업 안내")
         received = submit(client, owner, body).raise_for_status().json()
         review(client)
-        assert len(api[0]) == 2
+        assert submit(client, owner, body).raise_for_status().json() == received
+        assert len(api[0]) == 1 and not offered(client, owner)
         (scope,) = live[0].owners
         store = client.app_state["booking"].store
-        (waiting,) = store.receive(scope, UUID(received["event_id"]))
-        assert waiting.review_at > datetime.now(UTC) + timedelta(minutes=5)
+        (closed,) = store.receive(scope, UUID(received["event_id"]))
+        assert closed.review_at is None
 
 
 @pytest.mark.parametrize("halfway", [False, True])
@@ -1574,8 +1677,8 @@ def test_a_meeting_edited_while_it_still_overlaps_is_told_again(proxy, live, api
         assert "발표 연습" in shown["message"]
 
 
-def test_an_unanswered_question_is_asked_again_later(proxy, live, api):
-    """글은 읽었지만 겹치는지 묻지 못했다. 접수는 성공이고 뒤에서 다시 묻는다."""
+def test_an_unanswered_question_is_not_resent_on_review(proxy, live, api):
+    """알림은 읽었지만 겹치는지 확인되지 않았다. 접수만 성공하고 같은 판단은 다시 보내지 않는다."""
     sent, replies = api
     at = soon(3)
     expired = {"status_code": 401, "json": {"error": {"message": "expired"}}}
@@ -1591,8 +1694,8 @@ def test_an_unanswered_question_is_asked_again_later(proxy, live, api):
         replies.append(response(long))
         asked = len(sent)
         client.portal.call(client.app_state["booking"].review_due)
-        # 이미 읽은 글은 다시 읽지 않고, 묻지 못한 것만 묻는다.
-        assert len(offered(client, owner)) == 1 and len(sent) == asked + 1
+        assert submit(client, owner, body).raise_for_status().json()["proposal_ids"] == []
+        assert not offered(client, owner) and len(sent) == asked == 2
 
 
 def test_a_long_trip_in_the_calendar_is_compared_to_its_end(proxy, live, api):

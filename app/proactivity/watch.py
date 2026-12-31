@@ -23,10 +23,10 @@ from pydantic import BaseModel, Field
 
 from app.contracts import Scope
 from app.core.config import ModelRole
+from app.core.structured_gateway import observe_submission
 from app.core.usage import UsageTracker, log_phase
 
 from .detection import (
-    RETRYABLE,
     ModelUnavailable,
     Mute,
     Sleep,
@@ -36,7 +36,6 @@ from .detection import (
 )
 from .inbox import (
     GROUPED,
-    MAX_ATTEMPTS,
     STALE_AFTER,
     Case,
     Inbox,
@@ -229,6 +228,7 @@ class Watcher:
         self._engine = engine
         self._now = now
         self._inbox = Inbox(engine, now)
+        self._comparing = asyncio.Lock()
 
     def _people(self, *conditions) -> Sequence[tuple[UUID, UUID]]:
         query = sa.select(notices.c.user_id, notices.c.assistant_id).distinct()
@@ -263,6 +263,10 @@ class Watcher:
         self, model: BaseChatModel | None, sleep: Sleep = asyncio.sleep
     ) -> UsageTracker:
         """서로 맞지 않는 소식과 함께 할 수 없는 일정을 찾아 한 번씩만 남긴다."""
+        async with self._comparing:
+            return await self._compare_pending(model, sleep)
+
+    async def _compare_pending(self, model, sleep) -> UsageTracker:
         now = self._now()
         recent = now - STALE_AFTER
         people = self._people(
@@ -291,25 +295,50 @@ class Watcher:
         # 모델을 부를 수 없어도 위의 문제는 모두 남도록 LLM이 필요한 것은 나중에 한다.
         with track_usage() as usage:
             for person, problem, row in clashes:
+                cancelled = None
                 try:
-                    result = await self._judge(problem, row, model, sleep)
+                    with observe_submission() as submitted:
+                        result = await self._judge(problem, row, model, sleep)
+                    stop = submitted.rejected
+                except asyncio.CancelledError as error:
+                    if not submitted.attempted:
+                        raise
+                    cancelled = error
+                    result = self._unsure(problem, UnknownReason.NO_RESPONSE)
+                    stop = True
                 except ModelUnavailable as error:
                     logger.error("모델을 부를 수 없어 일정 비교를 멈춤: %s", error)
-                    break
+                    if error.unsent:
+                        break
+                    result = self._unsure(problem, UnknownReason.UNAVAILABLE)
+                    stop = True
                 left = _find(self._inbox.cases(*person), now, mode="untimed")
                 # 분 단위 키가 겹치면 open과 같이 마지막 문제를 쓴다.
                 current = None
                 for candidate in left:
                     if candidate.key == problem.key:
                         current = candidate
-                if current is None or current.basis != problem.basis:
-                    # LLM의 답을 기다리는 동안 계정 연결을 끊었거나 일정이 바뀌었다.
-                    continue
-                self._save(problem, **result)
+                # 기다리는 동안 계정 연결을 끊었거나 일정이 바뀌었으면 저장하지 않는다.
+                if current is not None and current.basis == problem.basis:
+                    self._save(problem, **result)
+                if cancelled is not None:
+                    raise cancelled
+                if stop:
+                    break
         return usage
 
+    @staticmethod
+    def _unsure(problem: Problem, reason: UnknownReason, attempts: int = 1) -> dict[str, object]:
+        # 시간이 부딪히는 것은 계산으로 확인했으므로 버리지 않는다.
+        return {
+            "attempts": attempts,
+            "verdict": Verdict.UNSURE,
+            "reason": f"{problem.detail} (확인하지 못함: {reason.value})",
+        }
+
     async def _judge(self, problem: Problem, row, model, sleep) -> dict[str, object]:
-        attempts = (row["attempts"] if row else 0) + 1
+        if row and row["attempts"]:
+            return self._unsure(problem, UnknownReason.NO_RESPONSE, row["attempts"])
         human = "\n".join(
             [_plan(problem.record), _plan(problem.other), f"계산한 결과: {problem.detail}"]
         )
@@ -317,18 +346,14 @@ class Watcher:
             model, Clash, [("system", RULES), ("human", human)], sleep, role=ModelRole.MAIL_COMPARE
         )
         if isinstance(answer, UnknownReason):
-            if answer in RETRYABLE and attempts < MAX_ATTEMPTS:
-                return {"attempts": attempts, "verdict": None, "reason": None}
-            # 시간이 부딪히는 것은 계산으로 확인했으므로 버리지 않는다.
-            reason = f"{problem.detail} (확인하지 못함: {answer.value})"
-            return {"attempts": attempts, "verdict": Verdict.UNSURE, "reason": reason}
+            return self._unsure(problem, answer)
         verdict = {
             "clash": Verdict.RAISED,
             "unsure": Verdict.UNSURE,
             "fine": Verdict.DISMISSED,
         }[answer.verdict]
         reason = f"{problem.detail}. {answer.reason}"
-        return {"attempts": attempts, "verdict": verdict, "reason": reason}
+        return {"attempts": 1, "verdict": verdict, "reason": reason}
 
     def check_time(self, collected_until: CollectedUntil) -> None:
         """시각이 되어 문제가 된 것을 한 번씩만 남긴다. 모델은 부르지 않는다.

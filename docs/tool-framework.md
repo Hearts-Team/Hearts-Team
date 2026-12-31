@@ -222,7 +222,7 @@ def reservation_spec(service):
 ### 내부에서 Bedrock을 호출한다면
 
 - [공통 모델](../app/core/llm.py)의 `create_bedrock_model()`을 사용하고 `await model.ainvoke(...)` 등 비동기 경로를 따릅니다. 같은 이벤트 루프에서 [호출 제한](../app/core/bedrock_limiter.py)을 공유합니다. 공통 모델을 감싸는 별도 세마포어나 차단형 `time.sleep()`을 추가하지 마세요.
-- [사용량 집계](../app/core/usage.py)는 실행의 `active_usage`와 판단 단위의 `model_step()`이 필요합니다. 한 판단의 재시도는 같은 단계로 묶습니다. 브라우저 판단은 `model_step(browser=True)`를 씁니다. 새 도구의 모델 호출을 브라우저로 분류하지 마세요.
+- [사용량 집계](../app/core/usage.py)는 실행의 `active_usage`와 판단 단위의 `model_step()`이 필요합니다. 한 판단의 재시도는 같은 단계로 묶습니다. [브라우저 행동 계획](../app/core/browser_gateway.py)은 Gateway가 `browser_plan` 역할로 집계합니다. 새 도구의 모델 호출을 브라우저로 분류하지 마세요.
 - `summary.model_calls`는 상위 모델 기준입니다. 통합 전송 수는 `summary.bedrock.total_requests = agent_calls + browser_calls + retries`입니다. 모델별 `requests` 합과 대조하세요. 토큰 또는 예상 비용이 `null`이면 미확인으로 표시하세요. 특히 캐시가 포함되면 비용 추정값이 없을 수 있습니다.
 
 ## 6. PR을 올리기 전 확인할 것

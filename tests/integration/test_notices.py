@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
 
@@ -9,6 +10,7 @@ import pytest
 
 from app.contracts import NotificationFacts
 from app.contracts.operations import ResourceReadError
+from app.core.usage import track_request
 from app.integration import notices
 from app.integration.notices import MAX_SUBJECT, NoticeReading, Unread, read_notice
 from tests.proactivity.test_detection import (
@@ -16,6 +18,7 @@ from tests.proactivity.test_detection import (
     REJECTED,
     ScriptedModel,
     aws_error,
+    http_error,
     no_wait,
 )
 
@@ -173,25 +176,30 @@ def test_the_message_cannot_close_its_own_section():
 
 
 def test_an_outage_is_not_the_same_as_nothing_to_do():
-    for results in ([aws_error("ExpiredTokenException")], [BROKEN, BROKEN]):
+    for results in ([aws_error("ExpiredTokenException")], [BROKEN]):
         with pytest.raises(ResourceReadError) as failed:
             read("내일 오후 3시 예약", *results)
         assert failed.value.code == "unavailable"
 
 
-def test_a_message_the_model_refuses_is_dropped_without_logging_it(caplog):
+def test_ambiguous_rejection_is_not_attributed_to_message_content(caplog):
     caplog.set_level("INFO")
-    # 짧은 입력은 받아들이므로 이 알림 때문에 거절한 것이다.
-    assert read("내일 오후 3시 비밀 모임", REJECTED, answer())[0] is Unread.IGNORED
-    assert "해석하지 못함" in caplog.text and "비밀 모임" not in caplog.text
+    with pytest.raises(notices.UnconfirmedRead):
+        read("내일 오후 3시 비밀 모임", REJECTED, answer())
+    result, sent = read("내일 오후 3시 비밀 모임", http_error(413), answer())
+    assert result is Unread.IGNORED and len(sent) == 1
+    assert "요청 크기 한도 초과" in caplog.text and "비밀 모임" not in caplog.text
 
 
-def test_a_slow_answer_does_not_keep_the_app_waiting(monkeypatch):
+@pytest.mark.parametrize("sent", [False, True])
+def test_a_slow_answer_does_not_keep_the_app_waiting(monkeypatch, sent):
     monkeypatch.setattr(notices, "READ_TIMEOUT", 0.01)
 
     class Slow(ScriptedModel):
         async def ainvoke(self, prompt):
-            await asyncio.sleep(5)
+            with track_request("openai", "gpt-6.1-terra") if sent else nullcontext():
+                await asyncio.sleep(5)
 
-    with pytest.raises(ResourceReadError):
+    with pytest.raises(ResourceReadError) as failed:
         asyncio.run(read_notice("내일 오후 3시 예약", RECEIVED, Slow(schema=NoticeReading)))
+    assert isinstance(failed.value, notices.UnconfirmedRead) is sent

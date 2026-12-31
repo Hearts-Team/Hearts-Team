@@ -1,7 +1,6 @@
 """받은 소식을 먼저 저장하고, 저장된 것을 하나씩 꺼내 판단한 뒤 사건으로 묶는다.
 
-판단과 묶기는 한 번에 하나씩만 실행한다. 모델을 기다리는 동안 다른 실행이 시작되면, 같은 프로그램
-안에서도 같은 소식을 두 번 처리할 수 있다.
+한 스케줄러에서는 각 단계의 중복 시작을 막는다. 서버 간 실행권과 복구는 이 잠금으로 보장하지 않는다.
 """
 
 import asyncio
@@ -16,11 +15,11 @@ import sqlalchemy as sa
 from langchain_core.language_models import BaseChatModel
 
 from app.contracts import Event, Scope
+from app.core.structured_gateway import observe_submission
 from app.core.usage import UsageTracker
 
 from .columns import UtcDateTime
 from .detection import (
-    RETRYABLE,
     ModelUnavailable,
     Mute,
     Sleep,
@@ -35,9 +34,6 @@ from .grouping import Candidate, Entry, match
 
 logger = logging.getLogger(__name__)
 
-# 모델이 그 소식에만 응답하지 않거나 형식이 틀린 답을 줄 때 판단해 보는 횟수. judge 한 번에 1회씩
-# 센다. 장애처럼 어떤 소식을 보내도 실패할 때는 세지 않는다.
-MAX_ATTEMPTS = 3
 # 원본에는 다른 사람의 개인정보도 들어 있다. 잘못된 판단을 찾아 고칠 동안만 둔다(임시값).
 # 요약(what)은 진행 중인 사건에 새 소식을 이어 붙이는 데 필요해 사건이 끝날 때까지 더 둔다.
 PAYLOAD_RETENTION = timedelta(days=30)
@@ -296,10 +292,22 @@ def _cursor_key(scope: Scope, source: str) -> str:
     return f"{scope.user_id}/{scope.assistant_id}/{scope.account_id}/{source}"
 
 
+def _apart(reason: UnknownReason, attempts: int) -> dict[str, object]:
+    # 잘못 묶으면 소식이 묻히므로 모르면 새 사건으로 둔다.
+    return {
+        "case_id": uuid4(),
+        "group_attempts": attempts,
+        "case_reason": f"묶지 못함: {reason.value}",
+        "ended": False,
+    }
+
+
 class Inbox:
     def __init__(self, engine: sa.Engine, now: Callable[[], datetime] = lambda: datetime.now(UTC)):
         self._engine = engine
         self._now = now
+        self._judging = asyncio.Lock()
+        self._grouping = asyncio.Lock()
 
     def receive(self, events: Iterable[Event]) -> int:
         """처음 받은 소식만 저장하고 그 수를 돌려준다.
@@ -389,6 +397,10 @@ class Inbox:
 
         하나가 끝날 때마다 저장하므로 도중에 멈춰도 끝난 것은 다시 판단하지 않는다.
         """
+        async with self._judging:
+            return await self._judge_pending(model, mutes_of, sleep)
+
+    async def _judge_pending(self, model, mutes_of, sleep) -> UsageTracker:
         with self._engine.connect() as conn:
             pending = conn.scalars(
                 sa.select(notices.c.event_id)
@@ -401,33 +413,71 @@ class Inbox:
                 if (loaded := self._load(event_id)) is None:
                     continue
                 event, attempts = loaded
+                cancelled = None
                 try:
-                    result = await self._judge_one(event, attempts, model, mutes_of, sleep)
+                    with observe_submission() as submitted:
+                        result = await self._judge_one(event, attempts, model, mutes_of, sleep)
+                    stop = submitted.rejected
+                except asyncio.CancelledError as error:
+                    if not submitted.attempted:
+                        raise
+                    cancelled = error
+                    result = {
+                        "attempts": 1,
+                        "outcome": Outcome.UNKNOWN,
+                        "reason": UnknownReason.NO_RESPONSE.value,
+                        "judged_at": self._now(),
+                    }
+                    stop = True
                 except ModelUnavailable as error:
                     logger.error(
-                        "모델을 부를 수 없어 소식 %d개를 남겨 둠: %s", len(pending) - index, error
+                        "모델을 부를 수 없어 소식 %d개를 남겨 둠: %s",
+                        len(pending) - index - int(not error.unsent),
+                        error,
                     )
-                    break
+                    if error.unsent:
+                        break
+                    result = {
+                        "attempts": attempts + 1,
+                        "judged_at": self._now(),
+                        "outcome": Outcome.UNKNOWN,
+                        "reason": UnknownReason.UNAVAILABLE.value,
+                    }
+                    stop = True
                 with self._engine.begin() as conn:
                     conn.execute(
                         notices.update()
                         .where(notices.c.event_id == event_id, notices.c.outcome.is_(None))
                         .values(**result)
                     )
+                if cancelled is not None:
+                    raise cancelled
+                if stop:
+                    break
         return usage
 
     def _load(self, event_id: UUID) -> tuple[Event, int] | None:
         """앞의 소식을 판단하는 동안 계정 연결을 끊어 지워졌으면 None을 돌려준다."""
         with self._engine.connect() as conn:
             row = (
-                conn.execute(sa.select(notices).where(notices.c.event_id == event_id))
+                conn.execute(
+                    sa.select(notices).where(
+                        notices.c.event_id == event_id, notices.c.outcome.is_(None)
+                    )
+                )
                 .mappings()
                 .one_or_none()
             )
         return row and (_event(row), row["attempts"])
 
     async def _judge_one(self, event, attempts, model, mutes_of, sleep) -> dict[str, object]:
-        """저장할 값을 돌려준다. outcome이 없으면 다음 judge에서 다시 판단한다."""
+        # 이전 버전에서 이미 시도하고 결과를 확정하지 못한 판단도 다시 보내지 않는다.
+        if attempts:
+            return {
+                "judged_at": self._now(),
+                "outcome": Outcome.UNKNOWN,
+                "reason": UnknownReason.NO_RESPONSE.value,
+            }
         done = {"attempts": attempts + 1, "judged_at": self._now()}
         try:
             notice = read(event)
@@ -438,8 +488,6 @@ class Inbox:
             return done | {"outcome": Outcome.SKIPPED, "reason": reason}
         result = await understand(notice, model, sleep)
         if isinstance(result, Unknown):
-            if result.retryable and attempts + 1 < MAX_ATTEMPTS:
-                return {"attempts": attempts + 1}
             return done | {"outcome": Outcome.UNKNOWN, "reason": result.reason.value}
         wait_until = result.awaiting and (result.awaited_by or event.occurred_at + DEFAULT_WAIT)
         return done | {
@@ -461,6 +509,10 @@ class Inbox:
 
         하나가 끝날 때마다 저장하므로 도중에 멈춰도 이어서 한다. 소식의 판단 결과는 바꾸지 않는다.
         """
+        async with self._grouping:
+            return await self._group_pending(model, sleep)
+
+    async def _group_pending(self, model, sleep) -> UsageTracker:
         with self._engine.connect() as conn:
             pending = conn.scalars(
                 sa.select(notices.c.event_id)
@@ -470,22 +522,36 @@ class Inbox:
         with track_usage() as usage:
             for index, event_id in enumerate(pending):
                 with self._engine.connect() as conn:
-                    query = sa.select(*_GROUP_COLUMNS).where(notices.c.event_id == event_id)
+                    query = sa.select(*_GROUP_COLUMNS).where(
+                        notices.c.event_id == event_id, notices.c.case_id.is_(None)
+                    )
                     row = conn.execute(query).mappings().one_or_none()
                     if row is None:
                         continue
                     candidates = self._open_cases(conn, row)
+                cancelled = None
                 try:
-                    result = await self._group_one(row, candidates, model, sleep)
+                    with observe_submission() as submitted:
+                        result = await self._group_one(row, candidates, model, sleep)
+                    stop = submitted.rejected
+                except asyncio.CancelledError as error:
+                    if not submitted.attempted:
+                        raise
+                    cancelled = error
+                    result = _apart(UnknownReason.NO_RESPONSE, 1)
+                    stop = True
                 except ModelUnavailable as error:
                     logger.error(
                         "모델을 부를 수 없어 묶을 소식 %d개를 남겨 둠: %s",
-                        len(pending) - index,
+                        len(pending) - index - int(not error.unsent),
                         error,
                     )
-                    break
+                    if error.unsent:
+                        break
+                    result = _apart(UnknownReason.UNAVAILABLE, 1)
+                    stop = True
                 with self._engine.begin() as conn:
-                    if self._open_cases(conn, row) != candidates:
+                    if not stop and self._open_cases(conn, row) != candidates:
                         # 기다리는 동안 지운 계정의 내용이 답의 이유에 남아 있을 수 있다.
                         continue
                     if case_id := result.get("case_id"):
@@ -497,6 +563,10 @@ class Inbox:
                         .where(notices.c.event_id == event_id, notices.c.case_id.is_(None))
                         .values(**result)
                     )
+                if cancelled is not None:
+                    raise cancelled
+                if stop:
+                    break
         return usage
 
     def _open_cases(self, conn: sa.Connection, new) -> list[Candidate]:
@@ -537,19 +607,16 @@ class Inbox:
         ]
 
     async def _group_one(self, row, candidates, model, sleep) -> dict[str, object]:
-        """저장할 값을 돌려준다. case_id가 없으면 다음 group에서 다시 묶는다."""
-        attempts = row["group_attempts"] + 1
-        alone = {"group_attempts": attempts, "case_id": uuid4()}
+        if row["group_attempts"]:
+            return _apart(UnknownReason.NO_RESPONSE, row["group_attempts"])
+        alone = {"group_attempts": 1, "case_id": uuid4()}
         upcoming = row["starts"] and row["starts"] > row["occurred_at"] and not row["cancelled"]
         # 후보가 없으면 새 사건이며, 아래의 종료 조건도 이미 거짓으로 정해져 있다.
         if not candidates and (upcoming or row["awaiting"]):
             return alone | {"case_reason": "비교할 사건이 없고 남은 일이 있음", "ended": False}
         answer = await match(_entry(row), candidates, model, sleep)
         if isinstance(answer, UnknownReason):
-            if answer in RETRYABLE and attempts < MAX_ATTEMPTS:
-                return {"group_attempts": attempts}
-            # 잘못 묶으면 소식이 묻히므로 모르면 새 사건으로 둔다.
-            return alone | {"case_reason": f"묶지 못함: {answer.value}", "ended": False}
+            return _apart(answer, 1)
         same = answer.verdict == "same" and candidates[answer.case - 1]
         # 사건에 더 나중에 일어난 소식이 있으면, 이 소식이 바라던 일은 이미 해결됐을 수 있다.
         late = same and same.entries[-1].occurred_at > row["occurred_at"]

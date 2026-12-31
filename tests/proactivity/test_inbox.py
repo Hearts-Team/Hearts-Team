@@ -6,8 +6,10 @@ import pytest
 import sqlalchemy as sa
 
 from app.contracts import Event, Scope
+from app.core.bedrock_limiter import BedrockQueueTimeout
+from app.core.usage import track_request
 from app.proactivity.detection import Meaning, Mute
-from app.proactivity.inbox import MAX_ATTEMPTS, PAYLOAD_RETENTION, Outcome, notices
+from app.proactivity.inbox import PAYLOAD_RETENTION, Outcome, notices
 
 from .conftest import NOW
 from .test_detection import (
@@ -16,9 +18,12 @@ from .test_detection import (
     OK,
     OUTAGES,
     REJECTED,
+    TIMEOUT,
     ScriptedModel,
     aws_error,
+    http_error,
     no_wait,
+    openai_error,
 )
 
 SCOPE = Scope(user_id=uuid4(), assistant_id=uuid4(), account_id=uuid4())
@@ -160,74 +165,136 @@ def test_restart_continues_with_what_was_not_finished(open_inbox, url):
     assert [row["outcome"] for row in rows(url)] == [Outcome.NEEDED] * 3
 
 
-def test_answer_that_may_come_later_is_asked_again_only_a_few_times(open_inbox, url):
-    open_inbox().receive([make_event()])
-    for attempt in range(1, MAX_ATTEMPTS + 1):
-        assert rows(url)[0]["outcome"] is None
-        assert judge(open_inbox(), BROKEN, BROKEN) == 2
-        assert rows(url)[0]["attempts"] == attempt
-    [row] = rows(url)
-    assert (row["outcome"], row["reason"]) == (Outcome.UNKNOWN, "답의 형식이 틀림")
+@pytest.mark.parametrize(
+    "result,reason",
+    [
+        (BROKEN, "답의 형식이 틀림"),
+        ((OK[0], "max_tokens"), "답이 출력 한도에서 끊김"),
+        (http_error(413), "요청 크기 한도 초과"),
+        (MODEL_ERROR, "모델이 응답하지 않음"),
+        (TIMEOUT, "모델이 응답하지 않음"),
+    ],
+)
+def test_unknown_is_saved_once_and_the_batch_continues(open_inbox, url, caplog, result, reason):
+    inbox = open_inbox()
+    inbox.receive([make_event("비밀"), make_event("다음", at=NOW)])
+    model = ScriptedModel(result, says("다음"))
+    asyncio.run(inbox.judge(model, sleep=no_wait))
+    first, second = model.prompts
+    assert "비밀" in first[1][1] and "다음" in second[1][1]
+    assert "비밀" not in caplog.text
+    failed, done = rows(url)
+    assert (failed["outcome"], failed["reason"]) == (Outcome.UNKNOWN, reason)
+    assert failed["attempts"] == 1 and failed["what"] is None
+    assert (done["outcome"], done["what"], done["attempts"]) == (Outcome.NEEDED, "다음", 1)
     assert judge(open_inbox()) == 0
 
 
-def test_notice_that_failed_once_can_still_succeed(open_inbox, url):
-    open_inbox().receive([make_event()])
-    judge(open_inbox(), BROKEN, BROKEN)
-    judge(open_inbox(), OK)
+def test_two_ticks_cannot_send_the_same_notice_while_it_is_pending(open_inbox, url):
+    inbox = open_inbox()
+    inbox.receive([make_event()])
+
+    class Concurrent(ScriptedModel):
+        async def ainvoke(self, prompt):
+            await asyncio.sleep(0)
+            return await super().ainvoke(prompt)
+
+    async def run():
+        model = Concurrent(TIMEOUT, OK)
+        await asyncio.gather(inbox.judge(model), inbox.judge(model))
+        assert len(model.prompts) == 1
+
+    asyncio.run(run())
+    assert rows(url)[0]["outcome"] == Outcome.UNKNOWN
+
+
+@pytest.mark.parametrize("sent", [False, True])
+def test_cancel_only_allows_a_later_first_send(open_inbox, url, sent):
+    inbox = open_inbox()
+    inbox.receive([make_event()])
+
+    class Cancels(ScriptedModel):
+        async def ainvoke(self, prompt):
+            if sent:
+                with track_request("openai", "gpt-6.1-terra"):
+                    raise asyncio.CancelledError
+            raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(inbox.judge(Cancels()))
+    (row,) = rows(url)
+    assert row["attempts"] == int(sent)
+    assert row["outcome"] == (Outcome.UNKNOWN if sent else None)
+    assert judge(open_inbox(), OK) == (0 if sent else 1)
+
+
+def test_attempts_left_by_an_older_version_are_not_sent_again(open_inbox, url):
+    previous = make_event()
+    open_inbox().receive([previous, make_event("새 소식", at=NOW)])
+    # 구버전은 실패한 횟수만 저장하고 다음 회차에 다시 물었다.
+    engine = sa.create_engine(url)
+    with engine.begin() as conn:
+        update = notices.update().where(notices.c.event_id == previous.event_id)
+        conn.execute(update.values(attempts=2))
+    engine.dispose()
+
+    assert judge(open_inbox(), says("새 소식")) == 1
+    failed, done = rows(url)
+    assert (failed["outcome"], failed["attempts"]) == (Outcome.UNKNOWN, 2)
+    assert (done["outcome"], done["what"]) == (Outcome.NEEDED, "새 소식")
+    assert judge(open_inbox()) == 0
+
+
+STOPPING_FAILURES = [
+    (REJECTED, "모델 요청이 거절됨"),
+    (http_error(400), "모델 요청이 거절됨"),
+    (openai_error(422), "모델 요청이 거절됨"),
+    (aws_error("ExpiredTokenException"), "모델 서비스 사용 불가"),
+    *((error, "모델 서비스 사용 불가") for error in OUTAGES),
+]
+
+
+@pytest.mark.parametrize("error,reason", STOPPING_FAILURES)
+def test_stopped_batch_defers_only_unsent_notices(open_inbox, url, caplog, error, reason):
+    open_inbox().receive([make_event("비밀"), make_event("다음", at=NOW)])
+    assert judge(open_inbox(), error) == 1
+    failed, waiting = rows(url)
+    assert (failed["outcome"], failed["attempts"]) == (Outcome.UNKNOWN, 1)
+    assert failed["reason"] == reason
+    assert (waiting["outcome"], waiting["attempts"]) == (None, 0)
+    if reason == "모델 서비스 사용 불가":
+        assert "소식 1개를 남겨 둠" in caplog.text
+    assert "비밀" not in caplog.text and "synthetic-private" not in caplog.text
+
+    assert judge(open_inbox(), says("다음")) == 1
+    assert [row["outcome"] for row in rows(url)] == [Outcome.UNKNOWN, Outcome.NEEDED]
+    assert judge(open_inbox()) == 0
+
+
+def test_queue_timeout_before_send_keeps_all_notices_pending(open_inbox, url, caplog):
+    open_inbox().receive([make_event(), make_event(at=NOW)])
+    assert judge(open_inbox(), BedrockQueueTimeout()) == 1
+    assert [(row["outcome"], row["attempts"]) for row in rows(url)] == [(None, 0)] * 2
+    assert "소식 2개를 남겨 둠: BedrockQueueTimeout" in caplog.text
+    assert judge(open_inbox(), OK, OK) == 2
+    assert [row["outcome"] for row in rows(url)] == [Outcome.NEEDED] * 2
+
+
+def test_initialization_failure_does_not_consume_an_attempt(open_inbox, url, caplog):
+    class BrokenSetup(ScriptedModel):
+        def with_structured_output(self, schema, include_raw):
+            raise RuntimeError("가상 비밀")
+
+    inbox = open_inbox()
+    inbox.receive([make_event()])
+    model = BrokenSetup()
+    asyncio.run(inbox.judge(model, sleep=no_wait))
+    assert model.prompts == []
+    [row] = rows(url)
+    assert (row["outcome"], row["attempts"]) == (None, 0)
+    assert "RuntimeError" in caplog.text and "가상 비밀" not in caplog.text
+    assert judge(open_inbox(), OK) == 1
     assert rows(url)[0]["outcome"] == Outcome.NEEDED
-
-
-def test_unavailable_model_leaves_notices_without_using_up_attempts(open_inbox, url, caplog):
-    open_inbox().receive([make_event("비밀"), make_event("비밀", "2030-04-08T12:00:00+09:00")])
-    for _ in range(MAX_ATTEMPTS + 1):
-        assert judge(open_inbox(), aws_error("ExpiredTokenException")) == 1
-    assert [(row["outcome"], row["attempts"]) for row in rows(url)] == [(None, 0)] * 2
-    assert "소식 2개를 남겨 둠: ExpiredTokenException" in caplog.text
-    assert "비밀" not in caplog.text
-
-    judge(open_inbox(), OK, OK)
-    assert [row["outcome"] for row in rows(url)] == [Outcome.NEEDED] * 2
-
-
-def test_wrong_model_setting_leaves_every_notice_to_be_judged_after_the_fix(
-    open_inbox, url, caplog
-):
-    open_inbox().receive([make_event("비밀"), make_event("비밀", "2030-04-08T12:00:00+09:00")])
-    for _ in range(MAX_ATTEMPTS + 1):
-        assert judge(open_inbox(), REJECTED, REJECTED) == 2
-    assert [(row["outcome"], row["attempts"]) for row in rows(url)] == [(None, 0)] * 2
-    assert "소식 2개를 남겨 둠: ValidationException" in caplog.text
-    assert "비밀" not in caplog.text
-
-    judge(open_inbox(), OK, OK)
-    assert [row["outcome"] for row in rows(url)] == [Outcome.NEEDED] * 2
-
-
-@pytest.mark.parametrize("error", OUTAGES)
-def test_long_outage_leaves_every_notice_to_be_judged_after_the_recovery(open_inbox, url, error):
-    open_inbox().receive([make_event(), make_event(at="2030-04-08T12:00:00+09:00")])
-    for _ in range(MAX_ATTEMPTS + 1):
-        assert judge(open_inbox(), *[error] * 4) == 4
-    assert [(row["outcome"], row["attempts"]) for row in rows(url)] == [(None, 0)] * 2
-
-    judge(open_inbox(), OK, OK)
-    assert [row["outcome"] for row in rows(url)] == [Outcome.NEEDED] * 2
-
-
-def test_notice_that_always_breaks_the_model_does_not_block_the_rest(open_inbox, url):
-    open_inbox().receive([make_event(), make_event(at="2030-04-08T12:00:00+09:00")])
-    assert judge(open_inbox(), *[MODEL_ERROR] * 4, OK, OK) == 6
-    assert [(row["outcome"], row["attempts"]) for row in rows(url)] == [
-        (None, 1),
-        (Outcome.NEEDED, 1),
-    ]
-    for _ in range(MAX_ATTEMPTS - 1):
-        judge(open_inbox(), *[MODEL_ERROR] * 4, OK)
-    assert (rows(url)[0]["outcome"], rows(url)[0]["reason"]) == (
-        Outcome.UNKNOWN,
-        "모델이 응답하지 않음",
-    )
 
 
 def test_account_can_be_disconnected_while_waiting_for_the_model(open_inbox, url):
@@ -245,15 +312,6 @@ def test_account_can_be_disconnected_while_waiting_for_the_model(open_inbox, url
     asyncio.run(inbox.judge(Model(OK, OK), sleep=no_wait))
     assert [(row["event_id"], row["outcome"]) for row in rows(url)] == [
         (kept.event_id, Outcome.NEEDED)
-    ]
-
-
-def test_one_rejected_notice_does_not_block_the_rest(open_inbox, url):
-    open_inbox().receive([make_event(), make_event(at="2030-04-08T12:00:00+09:00")])
-    assert judge(open_inbox(), REJECTED, OK, OK) == 3
-    assert [(row["outcome"], row["reason"]) for row in rows(url)] == [
-        (Outcome.UNKNOWN, "모델이 입력을 거절함"),
-        (Outcome.NEEDED, None),
     ]
 
 
