@@ -22,6 +22,32 @@ git switch -c feature/reschedule-interview
 
 앱에서 시작하면 [클라이언트 작업 규칙](https://github.com/Hearts-Team/hearts-client/blob/dev/AGENTS.md)도 확인합니다. 각 저장소에서 `gh pr list --base dev`로 겹치는 작업을 찾습니다. 작업 브랜치에서 `dev`로 PR을 열고 통합한 뒤 `dev`에서 `main`으로 반영합니다. 머지 절차는 각 저장소의 규칙을 따릅니다.
 
+### 개인 PR 자동 머지
+
+[Auto-merge personal dev PR](../.github/workflows/auto-merge-dev.yml)은 같은 저장소에서
+`kimhyungwang` 계정이 작성한 `dev` 대상 PR만 자동 머지합니다. [판정 코드](../tools/auto_merge_dev.py)는
+PR 작성자의 GitHub 계정 ID를 확인합니다. 다른 팀원의 머지 절차는 그대로입니다.
+자동 머지를 보류하려면 PR을 초안으로 열어 두세요. 준비가 끝나면 **Ready for review**로 전환합니다.
+
+- `Backend CI` 또는 `PR body`가 성공하면 두 워크플로의 최신 실행을 대조합니다.
+  같은 PR과 커밋의 `CI plan`, [여섯 검사](#테스트), `Door`가 모두 성공해야 합니다.
+  CI에서 검사한 임시 머지 커밋의 두 부모가 현재 `dev`와 PR 브랜치 끝에 일치해야 합니다.
+- PR 본문과 `One-way` 상태가 둘 다 `two-way`이고, 전체 검사와 저장소 머지 조건을 충족해야 합니다.
+  리뷰 요청, 변경 요청, 미해결 리뷰 대화가 있으면 보류합니다. 분류와 상태 갱신은 약 11분까지 기다립니다.
+  보류 후 리뷰나 판정이 정리되면 해당 PR의 `PR body` 작업을 다시 실행해 판정을 요청할 수 있습니다.
+  최신 회차에서 필수 검사 결과가 빠졌다면 `Backend CI`를 다시 실행합니다. `dev`가 앞서면 브랜치를 먼저 동기화합니다.
+- 자동 머지 작업은 기본 브랜치의 코드만 실행합니다. 검사와 PR을 조회하고 머지 커밋을 만들고
+  배포를 요청하는 권한은 이 작업의 `GITHUB_TOKEN`에만 부여합니다. 개인 토큰은 필요 없습니다.
+
+이 토큰으로 머지하면 `push` 워크플로가 시작되지 않으므로 `Backend CI`를 `dev`에서 직접 호출합니다.
+`auto_merge_sha`와 실행 커밋이 다르면 중단합니다. 이 경로는 수동 실행처럼 여섯 검사를 다시 거쳐
+[개발 서버에 배포](#개발-서버-배포)합니다. 별도의 의존성 캐시 갱신은 다음 일반 푸시 때 실행됩니다.
+
+자동 머지 작업의 성공만으로 배포가 끝났다고 판단하지 않습니다. 머지 커밋의 `Backend CI`에서
+마지막 배포 작업까지 확인하세요. 머지 직후 중단되거나 응답이 끊기면 같은 쓰기 요청을 자동 반복하지 않습니다.
+이미 머지됐다면 기존 배포 실행과 서버 반영 여부부터 확인합니다. 최신 `dev`에 미배포 상태이고
+진행 중인 배포가 없을 때만 `Backend CI`를 `dev`에서 수동 실행합니다.
+
 ## Python으로 실행
 
 Python 3.12 이상과 uv를 사용합니다. CI에서는 Python 3.13으로 검사합니다.
@@ -93,7 +119,7 @@ HEARTS_CHROMIUM_TESTS=1 uv run --locked --extra browser pytest -q tests/interact
 `dev`와 `main`에는 직접 푸시할 수 없습니다. PR에서 `check`, `Gitleaks`, `Docker`가 모두 통과해야
 머지할 수 있고, `dev`로 가는 PR은 최신 `dev`도 합쳐져 있어야 합니다.
 작성자가 one-way로 적은 PR에서 팀원을 지목하면 Slack에 PR 번호와 멘션만 보냅니다. PR 하나에서 한 사람은 한 번만 부르며, 부른 기록은 `refs/slack/<PR 번호>/<로그인>`에 남습니다. one-way의 기준은 [PR 스킬](../.agents/skills/pr/SKILL.md)의 Merge Danger에 있습니다.
-Bedrock의 Ergo 1.0도 커밋마다 바뀐 내용을 판정해 PR 검사 목록의 `One-way`에 남깁니다. 참고용이라 Slack에 보내지 않고 머지도 막지 않습니다.
+Bedrock의 Ergo 1.0도 커밋마다 바뀐 내용을 판정해 PR 검사 목록의 `One-way`에 남깁니다. Slack에 보내지 않으며 수동 머지에서는 참고용입니다. [개인 PR 자동 머지](#개인-pr-자동-머지)는 이 판정도 확인합니다.
 `dev`로 가는 PR이 마이그레이션을 더하면 [서버 DB에 먼저 적용](../migrations/README.md)하고 본문에 `**서버 DB:** <리비전> 적용함`을 적습니다. 없으면 필수 검사 `Door`가 실패합니다. 적용하지 않고 머지하면 그 뒤의 `dev` 배포가 모두 멈춥니다.
 `Docker`는 빌드한 이미지와 일회용 PostgreSQL에서 [배포 전 저장소 검사](#배포-전-저장소-검사)를 실행합니다.
 테스트용 전용 계정으로 빈 키 테이블을 사용하고, 기동 후에는 사용 시각 갱신 권한을 회수해 검사 실패도 확인합니다.

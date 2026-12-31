@@ -6,6 +6,11 @@ on:
   push:
     branches: [main, dev]
   workflow_dispatch:
+    inputs:
+      auto_merge_sha:
+        description: 자동 머지가 요청한 배포 커밋 (수동 재배포는 비워 둠)
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -26,6 +31,11 @@ jobs:
       image_sha: ${{ steps.reuse.outputs.image_sha }}
       openapi_sha: ${{ steps.reuse.outputs.openapi_sha }}
     steps:
+      - name: Reject a superseded auto-merge deployment
+        if: github.event_name == 'workflow_dispatch' && inputs.auto_merge_sha != ''
+        env:
+          EXPECTED_SHA: ${{ inputs.auto_merge_sha }}
+        run: test "$GITHUB_SHA" = "$EXPECTED_SHA"
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
