@@ -63,7 +63,7 @@ class _Jobs(JobQueue):
         if now >= self._next_prune:
             self._next_prune = now + 60
             await self.prune_turns()
-        return 0
+        return await self.recover(handler=_KEY)
 
     async def prune_turns(self):
         # 종료된 자체 턴과 그 영수증만 정리한다. 실행권 반납이 불명인 행은 남긴다.
@@ -101,6 +101,47 @@ class _Jobs(JobQueue):
                 """,
                 (_KEY,),
             )
+
+
+async def erase_turns(conn, scope: Scope) -> bool:
+    """계정 삭제 거래에서 웹 전용 턴만 정리한다. 처리 중이면 거래를 보류한다."""
+    if not await (
+        await conn.execute("SELECT 1 WHERE to_regclass('runtime.rt_task') IS NOT NULL")
+    ).fetchone():
+        return True
+    pair = (_KEY, str(scope.user_id), str(scope.assistant_id))
+    pending = await conn.execute(
+        """
+        SELECT 1 FROM runtime.rt_task t JOIN runtime.rt_run r USING(task_id)
+        WHERE handler=%s AND user_id=%s AND owner->>'assistant_id'=%s
+          AND (r.state <> 'ended' OR EXISTS (
+              SELECT FROM runtime.rt_ticket h WHERE h.run_id=r.run_id AND NOT h.released))
+        LIMIT 1
+        """,
+        pair,
+    )
+    if await pending.fetchone():
+        return False
+    await conn.execute(
+        """
+        WITH owned AS (
+            SELECT t.task_id, r.run_id FROM runtime.rt_task t JOIN runtime.rt_run r USING(task_id)
+            WHERE handler=%s AND user_id=%s AND owner->>'assistant_id'=%s
+        ), receipts AS (
+            DELETE FROM runtime.rt_receipt WHERE run_id IN (SELECT run_id FROM owned)
+        )
+        DELETE FROM runtime.rt_task WHERE task_id IN (SELECT task_id FROM owned)
+        """,
+        pair,
+    )
+    await conn.execute(
+        """
+        DELETE FROM runtime.rt_turn p WHERE user_id=%s AND lane='user'
+          AND NOT EXISTS (SELECT FROM runtime.rt_task t WHERE t.user_id=p.user_id)
+        """,
+        (str(scope.user_id),),
+    )
+    return True
 
 
 class TurnQueue:
@@ -214,6 +255,15 @@ class TurnQueue:
                 turn.queue_id = receipt.run_id
                 turn.admitted.set()
                 await self._wait(turn)
+            except asyncio.CancelledError:
+                # 대기 카드 공개 직후 서버가 종료돼도 Worker의 정산이 끝날 때까지
+                # 해당 턴의 입력·결과 참조를 유효하게 유지한다.
+                if turn.finished.is_set():
+                    try:
+                        await self._wait(turn)
+                    except Exception as exc:
+                        logger.warning("7a 종료 정산 미확정 (%s)", type(exc).__name__)
+                raise
             except Exception as exc:
                 logger.warning("7a 처리 미확정 (%s)", type(exc).__name__)
                 raise QueueUnavailable from None

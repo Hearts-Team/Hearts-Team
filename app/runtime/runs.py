@@ -106,7 +106,14 @@ from .check_state import (
 )
 from .check_store import CheckConflict, CheckCorrupt
 from .check_tools import CheckFindings, read_issue
-from .checkpoint import RUNS, RuntimeStore, Storage, decode_run_entry, memory_storage
+from .checkpoint import (
+    RUNS,
+    RuntimeStore,
+    Storage,
+    decode_run_entry,
+    memory_storage,
+    queue_identity,
+)
 from .checks import ProposalNotRegistered, read_deadline
 from .clarification import public_check_question
 from .demo import DemoModel, schedule_answer, schedule_day, schedule_tool
@@ -1316,7 +1323,11 @@ class Run:
                             self.request_id,
                             self.id,
                             self.routes.llm_gateway,
-                            self.queued,
+                            queue_identity(
+                                self.task.goal, self.mode, self._prior_id, self.usage_key_id
+                            )
+                            if self.queued
+                            else None,
                         )
                 if self.trace:
                     self.trace.log.event("checkpoint", "failed", error_code="SAVE_FAILED")
@@ -2197,11 +2208,16 @@ class Run:
         if turns is None or self._turn_key is None:
             raise QueueUnavailable
 
+        # 배정 순서는 7a가 정한다. 대기하는 동안 기존 실행과 외부 결과 재개의
+        # 공통 자리를 막지 않도록 Worker를 받은 뒤에만 자리를 다시 얻는다.
+        self._release(self._slot)
+
         async def perform():
-            self._queued_wait = False
             self._turn_task = asyncio.current_task()
-            self.changed.set()
             try:
+                await self._reacquire()
+                self._queued_wait = False
+                self.changed.set()
                 self.trace.raise_if_stopped()
                 if not self.suspending and await self._can_resume():
                     await self._drive(load_file_tools, tracker)

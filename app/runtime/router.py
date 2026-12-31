@@ -82,7 +82,14 @@ from .check_openapi import (
 from .check_requests import CheckRequests
 from .check_state import ClosedCheck
 from .check_store import CheckConflict
-from .checkpoint import RUNS, decode_run_entry, memory_storage, open_storage, runtime_owner
+from .checkpoint import (
+    RUNS,
+    decode_run_entry,
+    memory_storage,
+    open_storage,
+    queue_identity,
+    runtime_owner,
+)
 from .file_tools import NO_TEXT
 from .queue.commands import Rejected
 from .queue.receipts import Intake, Status
@@ -631,8 +638,19 @@ async def begin_run(
             return None
         # 저장 응답과 직후 조회를 모두 잃으면 실행 객체가 없어도 첫 선택은 유지한다.
         pending = request.state.storage.unconfirmed.get((request.state.scope, body.request_id))
-        if pending and (pending.llm_gateway != llm_gateway or pending.queued != queued):
-            raise HTTPException(409, "다른 요청에 사용한 request_id입니다.")
+        if pending:
+            identity = (
+                queue_identity(
+                    body.message,
+                    body.mode,
+                    body.previous_run_id,
+                    getattr(request.state, "usage_key_id", None),
+                )
+                if queued
+                else None
+            )
+            if pending.llm_gateway != llm_gateway or pending.queued != identity:
+                raise HTTPException(409, "다른 요청에 사용한 request_id입니다.")
         for run in runs.values():
             if (
                 run.checks is not None

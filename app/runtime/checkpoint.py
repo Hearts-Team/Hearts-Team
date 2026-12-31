@@ -193,12 +193,22 @@ async def _delete_expired_runs(conn: AsyncConnection) -> int:
     return removed
 
 
+type QueueIdentity = tuple[bytes, str, UUID | None, UUID | None]
+
+
+def queue_identity(
+    message: str, mode: str, previous: UUID | None, key: UUID | None
+) -> QueueIdentity:
+    # 최초 저장과 재조회가 모두 미확정인 동안에만 메모리에 둔다. 본문은 복사하지 않는다.
+    return hashlib.sha256(message.encode()).digest(), mode, previous, key
+
+
 @dataclass(frozen=True)
 class UnconfirmedRun:
     run_id: UUID
     timer: asyncio.TimerHandle
     llm_gateway: GatewayPolicy | None
-    queued: bool = False
+    queued: QueueIdentity | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -249,7 +259,7 @@ class Storage:
         request_id: UUID,
         run_id: UUID,
         llm_gateway: GatewayPolicy | None,
-        queued: bool = False,
+        queued: QueueIdentity | None = None,
     ) -> None:
         key = (scope, request_id)
         self.forget_unconfirmed(scope, request_id)

@@ -228,6 +228,7 @@ def install_playground(
             "/api/account",
             "/runs/read",
             "/runs/gateway",
+            "/runs/queue",
             "/runs/status",
             "/api/runs/status",
         ):

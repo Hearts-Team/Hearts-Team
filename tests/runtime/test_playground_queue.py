@@ -10,16 +10,22 @@ from psycopg.rows import dict_row
 
 from app.core.config import LUNA_MODEL_ID, OPENAI_MODEL_ID
 from app.developer_openapi import SCHEMA_PATH
+from app.playground import scope_for
+from app.runtime import runs
+from app.runtime.checkpoint import RUNS
 from app.runtime.demo import DemoModel
-from app.runtime.queue.commands import Registry
+from app.runtime.queue.commands import Handler, Producer, Registry, Request
 from app.runtime.queue.jobs import JobQueue
 from app.runtime.queue.pool import WorkerPool
+from app.runtime.queued_turn import _Jobs, erase_turns
 from tools.memory_lab import db
 
-from .api_helpers import issue, local_client, shared_client, stream_result, wait_for_run
+from .api_helpers import issue, local_client, shared_client, stream_result, wait_for_run, web
 from .openai_helpers import call as model_call
 from .openai_helpers import message, response
-from .queue.helpers import clear
+from .queue.helpers import clear, complete, database
+from .queue.test_recovery import expire
+from .queue.test_resources import activate, actor
 from .run_helpers import DATABASE, Bank, call, script, use
 from .test_playground_websocket import connect, result, snapshot
 
@@ -71,7 +77,7 @@ def postgres(reopen):
 def turns(postgres):
     with postgres.cursor(row_factory=dict_row) as cur:
         cur.execute("""
-            SELECT task_id, handler, request, state, entry_id, settled, released
+            SELECT task_id, handler, request, state, outcome, result_id, entry_id, settled, released
             FROM runtime.rt_task
             LEFT JOIN runtime.rt_run USING (task_id)
             LEFT JOIN runtime.rt_ticket USING (run_id)
@@ -87,6 +93,8 @@ def assert_completed_turns(postgres, body, count):
         assert UUID(row["request"]["input_id"]) != UUID(body["request_id"])
         assert body["message"] not in str(row["request"])
         assert row["state"] == "ended" and row["entry_id"] and row["settled"] and row["released"]
+        assert row["outcome"] == "succeeded" and row["result_id"]
+    assert len({row["result_id"] for row in rows}) == 1
 
 
 def test_queue_requires_postgres_without_changing_the_default(monkeypatch):
@@ -121,7 +129,10 @@ def test_queue_rejects_invalid_options_before_registration(postgres, gateway_api
         for field in ("message", "mode", "request_id", "runtime"):
             incomplete = body.copy()
             del incomplete[field]
-            assert client.post(QUEUE, json=incomplete).status_code == 422
+            error = client.post(QUEUE, json=incomplete)
+            assert error.status_code == 422 and body["message"] not in error.text
+        error = client.post(QUEUE, json=body | {"message": "긴 입력" * 1200})
+        assert error.status_code == 422 and "긴 입력" not in error.text
         for change in (
             {"request_id": "invalid"},
             {"runtime": "unknown"},
@@ -183,9 +194,30 @@ def test_queue_preserves_pending_approval_over_restart(postgres, monkeypatch):
     bank = Bank()
     use(monkeypatch, script([call(amount=3)], "처리 완료"), bank.spec())
     body = request("가상 이체")
+    # 대기를 공개한 직후 서버를 닫아도 원 실행의 결과 참조를 잃지 않는다.
+    settle = JobQueue.settle
+    settling = Event()
+    stopping = Event()
+    suspend = runs.Run.suspend
+
+    async def delayed(self, ticket, result):
+        settling.set()
+        async with asyncio.timeout(5):
+            while not stopping.is_set():
+                await asyncio.sleep(0.01)
+        return await settle(self, ticket, result)
+
+    async def signal_stop(self):
+        stopping.set()
+        await suspend(self)
+
+    monkeypatch.setattr(JobQueue, "settle", delayed)
+    monkeypatch.setattr(runs.Run, "suspend", signal_stop)
     with local_client() as client:
         path = begin(client, body)
         approval = wait_for_run(client, path, "waiting_approval", timeout=10)["approval"]
+        assert settling.wait(5)
+    assert turns(postgres)[0]["result_id"] == UUID(path.split("/")[-1])
     assert not bank.sent
     assert_completed_turns(postgres, body, 1)
 
@@ -214,10 +246,14 @@ def test_cancel_stops_the_running_worker_without_a_second_turn(postgres, monkeyp
             closed.set()
 
     monkeypatch.setattr(DemoModel, "ainvoke", block)
+    monkeypatch.setattr(runs, "MAX_ACTIVE", 1)
     with local_client() as client:
         body = request()
         path = begin(client, body)
         assert started.wait(5)
+        assert (
+            client.post("/runs", json={"message": "월요일 일정", "mode": "mock"}).status_code == 429
+        )
         (active,) = turns(postgres)
         assert active["state"] == "busy" and active["entry_id"]
         assert not active["settled"] and not active["released"]
@@ -315,12 +351,17 @@ def test_cancel_waiting_turn_before_dispatch(postgres, monkeypatch):
 
     monkeypatch.setattr(JobQueue, "direct", notify)
     monkeypatch.setattr(WorkerPool, "_dispatch", pause)
+    monkeypatch.setattr(runs, "MAX_ACTIVE", 1)
     with local_client() as client:
         body = request()
         path = begin(client, body)
         assert admitted.wait(5)
         assert client.get(path).json()["progress_preview"]["stage"] == "queued"
         assert begin(client, body) == path
+        # 유일한 자리를 Worker 배정 대기 중인 실행이 막지 않는다.
+        normal = client.post("/runs", json={"message": "월요일 일정", "mode": "mock"})
+        assert normal.status_code == 202
+        wait_for_run(client, "/runs/" + normal.json()["run_id"], "completed")
         assert client.post(path + "/cancel").raise_for_status().json()["status"] == "cancelled"
     (ended,) = turns(postgres)
     assert ended["state"] == "ended" and ended["entry_id"] is None
@@ -342,3 +383,101 @@ def test_queue_setup_failure_does_not_start_or_block_default(postgres, monkeypat
         assert "runtime" not in normal
         wait_for_run(client, "/runs/" + normal["run_id"], "completed")
     assert not has_queue(postgres) or not turns(postgres)
+
+
+@pytest.mark.runtime_db
+def test_unconfirmed_queue_accepts_only_identical_retry(postgres, monkeypatch):
+    with local_client() as client:
+        body = request()
+        store = type(client.app_state["storage"].store)
+        put, get = store.aput, store.aget
+        saved = []
+
+        async def lose_reply(self, namespace, key, *args, **kwargs):
+            result = await put(self, namespace, key, *args, **kwargs)
+            if namespace == RUNS:
+                saved.append(key)
+                raise TimeoutError
+            return result
+
+        async def offline(self, namespace, key, *args, **kwargs):
+            if namespace == RUNS:
+                raise TimeoutError
+            return await get(self, namespace, key, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "aput", lose_reply)
+            patch.setattr(store, "aget", offline)
+            assert client.post(QUEUE, json=body).status_code == 503
+
+        assert not client.app_state["runs"] and not turns(postgres)
+        for change in (
+            {"message": "다른 요청"},
+            {"mode": "openai"},
+            {"previous_run_id": str(uuid4())},
+            {"agent_loop": "7c"},
+        ):
+            assert client.post(QUEUE, json=body | change).status_code == 409
+        assert (
+            client.post("/runs", json={k: v for k, v in body.items() if k != "runtime"}).status_code
+            == 409
+        )
+        path = begin(client, body)
+        assert path == "/runs/" + saved[0]
+        wait_for_run(client, path, "completed")
+        assert not client.app_state["storage"].unconfirmed
+    assert_completed_turns(postgres, body, 1)
+
+
+@pytest.mark.runtime_db
+def test_same_request_key_is_scoped_and_erased_for_one_owner(postgres, reopen, proxy):
+    body = request()
+    with shared_client(proxy) as client:
+        first = client.post(QUEUE, json=body, headers=web()).raise_for_status().json()
+        path = "/runs/" + first["run_id"]
+        wait_for_run(client, path, "completed", headers=web(), timeout=10)
+        other = web("dev2")
+        assert client.get(path, headers=other).status_code == 404
+        assert client.get(path + "/events", headers=other).status_code == 404
+        assert client.post(path + "/cancel", headers=other).status_code == 404
+        second = client.post(QUEUE, json=body, headers=other).raise_for_status().json()
+        assert second["run_id"] != first["run_id"]
+        wait_for_run(client, "/runs/" + second["run_id"], "completed", headers=other, timeout=10)
+
+    async def erase():
+        async with reopen() as storage, storage.store.conn.connection() as conn, conn.transaction():
+            assert await erase_turns(conn, scope_for("basic", "dev1"))
+
+    assert len(turns(postgres)) == 2
+    asyncio.run(erase())
+    (kept,) = turns(postgres)
+    assert kept["result_id"] == UUID(second["run_id"])
+    assert postgres.execute("SELECT count(*) FROM runtime.rt_receipt").fetchone() == (1,)
+    assert postgres.execute("SELECT count(*) FROM runtime.rt_turn").fetchone() == (1,)
+
+
+@pytest.mark.runtime_db
+def test_web_sweep_requires_confirmed_exit_and_expired_lease(reopen):
+    async def check():
+        handler = Handler(
+            "playground.turn", 1, frozenset({Producer.DIRECT}), complete, lambda *_: True
+        )
+        async with database(reopen, Registry(handler)) as (issuer, observer):
+            worker = await activate(issuer)
+            owner = actor()
+            receipt = await issuer.direct(owner, Request(name=handler.name, input_id=uuid4()))
+            ticket = await issuer.claim(worker, 0, uuid4())
+            assert await issuer.enter(ticket, uuid4())
+            jobs = _Jobs(observer.pool, observer.registry)
+            await expire(issuer, ticket)
+            assert not await jobs.sweep()
+            assert not await jobs.released(ticket)
+            async with jobs.pool.connection() as conn, conn.transaction():
+                assert not await erase_turns(conn, owner)
+            assert await issuer.confirm_exit(worker, uuid4())
+            assert await jobs.sweep() == 1 and await jobs.released(ticket)
+            state = await jobs.snapshot(owner, receipt.run_id)
+            assert state.state == "ended" and state.outcome == "interrupted"
+            assert not await jobs.sweep()
+
+    asyncio.run(check())
