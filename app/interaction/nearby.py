@@ -125,7 +125,7 @@ def nearby_tool(
                 "검색을 보내지 않았습니다. 업종과 공개된 장소 이름만 넣으세요.",
                 ToolOutcome.FAILED,
             )
-        center = "현재 위치"
+        center, marker = "현재 위치", None
         if near:
             bases = await kakao_local.search(near)
             if bases is None:
@@ -141,6 +141,7 @@ def nearby_tool(
                 "name": base.place_name,
                 "address": base.road_address_name or base.address_name,
             }
+            marker = MapPoint(name=base.place_name, latitude=point[0], longitude=point[1])
         elif (point := await here()) is None:
             return NO_LOCATION, ToolOutcome.FAILED
 
@@ -163,7 +164,7 @@ def nearby_tool(
             for distance, place in ranked[:PLACE_LIMIT]
         ]
         if found:
-            found(Found(center=None, places=_candidates(ranked[:PLACE_LIMIT])))
+            found(Found(center=marker, places=_candidates(ranked[:PLACE_LIMIT])))
         text = json.dumps(
             {"center": center, "radius_m": radius_m, "places": rows},
             ensure_ascii=False,
