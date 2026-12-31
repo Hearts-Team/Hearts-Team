@@ -1,0 +1,265 @@
+"""웹에서 선택한 실행 턴만 7a의 사용자 대기열에 맡긴다.
+
+큐의 작업 단위는 최초 실행 또는 승인·답변을 받은 뒤 다음 대기까지의 한 턴이다.
+입력·질문·승인·체크포인트와 도구 실행권은 모두 원래 Run이 관리한다.
+"""
+
+import asyncio
+import logging
+from collections.abc import Awaitable, Callable
+from contextvars import Context
+from dataclasses import dataclass, field
+from uuid import UUID, uuid4
+
+from psycopg_pool import AsyncConnectionPool
+
+from app.contracts import Scope
+from app.core.config import RUNTIME_RETENTION_MINUTES
+
+from .queue.commands import (
+    Access,
+    Decision,
+    Done,
+    Failed,
+    Handler,
+    Producer,
+    Registry,
+    Request,
+    Work,
+)
+from .queue.jobs import JobQueue
+from .queue.pool import WorkerPool
+
+logger = logging.getLogger(__name__)
+_NAME = "playground.turn"
+_VERSION = 1
+_KEY = f"{_NAME}@{_VERSION}"
+
+
+class QueueUnavailable(RuntimeError):
+    """미확정 접수나 실행을 기존 경로로 보내지 않는다."""
+
+
+@dataclass
+class _Turn:
+    scope: Scope
+    run_id: UUID
+    perform: Callable[[], Awaitable[None]]
+    admitted: asyncio.Event = field(default_factory=asyncio.Event)
+    finished: asyncio.Event = field(default_factory=asyncio.Event)
+    queue_id: UUID | None = None
+    task: asyncio.Task | None = None
+    error: BaseException | None = None
+    closed: bool = False
+
+
+class _Jobs(JobQueue):
+    _next_prune = 0.0
+
+    async def sweep(self):
+        # 이 풀은 원 프로세스에서 발급한 턴만 담당한다. 다른 처리기의 외부 작업,
+        # 대기, 회수나 재실행 판정을 대신하지 않는다.
+        now = asyncio.get_running_loop().time()
+        if now >= self._next_prune:
+            self._next_prune = now + 60
+            await self.prune_turns()
+        return 0
+
+    async def prune_turns(self):
+        # 종료된 자체 턴과 그 영수증만 정리한다. 실행권 반납이 불명인 행은 남긴다.
+        async with self.transaction() as cur:
+            await cur.execute(
+                """
+                WITH expired AS (
+                    SELECT t.task_id, r.run_id FROM runtime.rt_task t
+                    JOIN runtime.rt_run r USING(task_id)
+                    WHERE t.handler=%s AND r.state='ended'
+                      AND r.ended_at<clock_timestamp() - make_interval(mins => %s)
+                      AND NOT EXISTS (SELECT FROM runtime.rt_ticket h
+                                      WHERE h.run_id=r.run_id AND NOT h.released)
+                    ORDER BY r.ended_at LIMIT 100 FOR UPDATE OF r SKIP LOCKED
+                ), receipts AS (
+                    DELETE FROM runtime.rt_receipt WHERE run_id IN (SELECT run_id FROM expired)
+                )
+                DELETE FROM runtime.rt_task WHERE task_id IN (SELECT task_id FROM expired)
+                """,
+                (_KEY, RUNTIME_RETENTION_MINUTES),
+            )
+            await cur.execute(
+                """
+                DELETE FROM runtime.rt_turn p WHERE p.lane='user'
+                    AND p.last_dispatch<clock_timestamp() - make_interval(mins => %s)
+                    AND NOT EXISTS (SELECT FROM runtime.rt_task t WHERE t.user_id=p.user_id)
+                """,
+                (RUNTIME_RETENTION_MINUTES,),
+            )
+            await cur.execute(
+                """
+                DELETE FROM runtime.rt_instance i
+                WHERE status='stopped' AND handlers=ARRAY[%s]::text[]
+                  AND NOT EXISTS (SELECT FROM runtime.rt_ticket t WHERE t.instance_id=i.instance_id)
+                """,
+                (_KEY,),
+            )
+
+
+class TurnQueue:
+    """Runtime DB의 단일 API 소유자 안에서만 유효한 참조와 Worker 수명."""
+
+    def __init__(self, url: str):
+        # LISTEN 연결을 기존 체크포인트·복원 풀에서 빌리지 않는다.
+        self._pool = AsyncConnectionPool(
+            url,
+            min_size=1,
+            max_size=3,
+            timeout=5,
+            open=False,
+            check=AsyncConnectionPool.check_connection,
+            kwargs={
+                "autocommit": True,
+                "connect_timeout": 3,
+                "prepare_threshold": None,
+                "options": "-c search_path=runtime -c statement_timeout=5000",
+            },
+        )
+        handler = Handler(
+            _NAME, _VERSION, frozenset({Producer.DIRECT}), self._execute, self._authorize
+        )
+        self._jobs = _Jobs(self._pool, Registry(handler))
+        self._workers = WorkerPool(self._jobs)
+        self._turns: dict[UUID, _Turn] = {}
+        self._lock = asyncio.Lock()
+        self._driver: asyncio.Task | None = None
+        self._closed = False
+
+    @property
+    def available(self):
+        return not self._closed and (self._driver is None or not self._driver.done())
+
+    async def start(self):
+        async with self._lock:
+            if not self.available:
+                raise QueueUnavailable
+            if self._driver is None:
+                try:
+                    await self._pool.open(wait=True, timeout=5)
+                    await self._jobs.setup()
+                    self._driver = asyncio.create_task(self._workers.run(), context=Context())
+                except Exception as exc:
+                    logger.warning("7a 대기열 준비 실패 (%s)", type(exc).__name__)
+                    raise QueueUnavailable from None
+            ready = asyncio.create_task(self._workers.ready.wait())
+            try:
+                await asyncio.wait(
+                    (ready, self._driver), timeout=8, return_when=asyncio.FIRST_COMPLETED
+                )
+                if not self.available or not self._workers.ready.is_set():
+                    raise QueueUnavailable
+            finally:
+                ready.cancel()
+
+    async def close(self):
+        self._closed = True
+        if self._driver is not None:
+            self._workers.stop()
+            try:
+                async with asyncio.timeout(35):
+                    await self._driver
+            except Exception as exc:
+                logger.warning("7a 실행부 종료 미확정 (%s)", type(exc).__name__)
+        await self._pool.close()
+
+    def _authorize(self, scope, producer, name, role, ref):
+        if producer != Producer.DIRECT or name != _NAME or role not in ("input", "result"):
+            return False
+        if role == "result":
+            return any(
+                turn.run_id == ref and turn.scope == scope and turn.finished.is_set()
+                for turn in self._turns.values()
+            )
+        turn = self._turns.get(ref)
+        return turn is not None and turn.scope == scope and not turn.closed
+
+    async def _execute(self, work: Work, access: Access):
+        turn = self._turns.get(work.input_id)
+        if turn is None or turn.scope != work.scope or turn.task is not None:
+            return Failed()
+        # LISTEN이 접수 응답보다 앞서도 원 거래를 확인하기 전에는 호출하지 않는다.
+        await turn.admitted.wait()
+        if turn.closed or work.ticket.run_id != turn.queue_id:
+            return Failed()
+        await access.check()
+        if turn.closed or turn.task is not None:
+            return Failed()
+        turn.task = asyncio.current_task()
+        try:
+            await turn.perform()
+            return Done(result_id=turn.run_id)
+        except (asyncio.CancelledError, Exception) as exc:
+            turn.error = exc
+            return Failed()
+        finally:
+            turn.finished.set()
+
+    async def dispatch(
+        self, scope: Scope, run_id: UUID, key: UUID, perform: Callable[[], Awaitable[None]]
+    ):
+        await self.start()
+        # 같은 키가 재접수돼도 다른 프로세스/턴의 업무를 새 작업으로 실행하지 않는다.
+        ref = uuid4()
+        turn = self._turns[ref] = _Turn(scope, run_id, perform)
+        try:
+            try:
+                receipt = await self._jobs.direct(scope, Request(name=_NAME, input_id=ref), key)
+                turn.queue_id = receipt.run_id
+                turn.admitted.set()
+                await self._wait(turn)
+            except Exception as exc:
+                logger.warning("7a 처리 미확정 (%s)", type(exc).__name__)
+                raise QueueUnavailable from None
+            if turn.error is not None:
+                raise turn.error
+        finally:
+            turn.closed = True
+            turn.admitted.set()
+            self._turns.pop(ref, None)
+            if not turn.finished.is_set():
+                if turn.task and not turn.task.cancelling():
+                    turn.task.cancel()
+                if turn.queue_id:
+                    try:
+                        await self._jobs.decide(
+                            scope, turn.queue_id, Decision(command_id=uuid4(), action="cancel")
+                        )
+                    except Exception as exc:
+                        logger.warning("7a 중단 기록 미확정 (%s)", type(exc).__name__)
+                if turn.task:
+                    await asyncio.gather(turn.task, return_exceptions=True)
+
+    async def _wait(self, turn: _Turn):
+        # 배정 대기와 정산 확인에는 기한을 둔다. 이미 시작한 업무에는 기존 실행의
+        # 시간 제한을 적용한다. 실행 중에는 추가 DB 조회 없이 완료 신호를 기다린다.
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 120
+        while self.available:
+            try:
+                async with asyncio.timeout(1):
+                    await turn.finished.wait()
+            except TimeoutError:
+                if turn.task is not None:
+                    continue
+                if loop.time() >= deadline:
+                    break
+            if turn.finished.is_set():
+                async with asyncio.timeout(10):
+                    while self.available:
+                        snapshot = await self._jobs.snapshot(turn.scope, turn.queue_id)
+                        if snapshot.state == "ended":
+                            if turn.error is not None or snapshot.result_id == turn.run_id:
+                                return
+                            raise QueueUnavailable
+                        await asyncio.sleep(0.05)
+                break
+            if (await self._jobs.snapshot(turn.scope, turn.queue_id)).state == "ended":
+                break
+        raise QueueUnavailable

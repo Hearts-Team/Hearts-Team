@@ -86,6 +86,7 @@ from .checkpoint import RUNS, decode_run_entry, memory_storage, open_storage, ru
 from .file_tools import NO_TEXT
 from .queue.commands import Rejected
 from .queue.receipts import Intake, Status
+from .queued_turn import QueueUnavailable
 from .runs import AnswerSaveError, Mode, Run, RunView, restore_runs, run_capacity
 
 MAX_RUNS = 50
@@ -523,7 +524,30 @@ class StartGateway(BaseModel):
     previous_run_id: UUID | None = None
 
 
+class StartQueue(BaseModel):
+    """Playground에서만 큐에 보낼 텍스트 실행을 명시한다."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    message: str = Field(min_length=1, max_length=4000)
+    mode: Mode
+    request_id: UUID
+    runtime: Literal["7a"]
+    agent_loop: Literal["7c"] | None = None
+    previous_run_id: UUID | None = None
+    llm_gateway: GatewayPolicy | None = None
+
+
+async def start_queue(body: StartQueue, request: Request) -> RunView:
+    if body.llm_gateway is not None and body.mode != "openai":
+        raise HTTPException(422, "Gateway는 OpenAI 모드에서만 선택할 수 있습니다.")
+    return await _start_selected(body, request)
+
+
 async def start_gateway(body: StartGateway, request: Request) -> RunView:
+    return await _start_selected(body, request)
+
+
+async def _start_selected(body: StartGateway | StartQueue, request: Request) -> RunView:
     read_loop = body.agent_loop == "7c"
     if body.llm_gateway == "hybrid" and not read_loop:
         raise HTTPException(422, "혼합 정책은 7c 조회에서만 사용할 수 있습니다.")
@@ -536,7 +560,12 @@ async def start_gateway(body: StartGateway, request: Request) -> RunView:
         previous_run_id=body.previous_run_id,
     )
     return await begin_run(
-        start, request, learn=not read_loop, read_loop=read_loop, llm_gateway=body.llm_gateway
+        start,
+        request,
+        learn=not read_loop,
+        read_loop=read_loop,
+        llm_gateway=body.llm_gateway,
+        queued=isinstance(body, StartQueue),
     )
 
 
@@ -565,6 +594,7 @@ async def begin_run(
     learn: bool = True,
     read_loop: bool = False,
     llm_gateway: GatewayPolicy | None = None,
+    queued: bool = False,
     chat_round: UUID | None = None,
     chat_reply_hash: int | None = None,
 ) -> RunView:
@@ -597,7 +627,7 @@ async def begin_run(
             return None
         # 저장 응답과 직후 조회를 모두 잃으면 실행 객체가 없어도 첫 선택은 유지한다.
         pending = request.state.storage.unconfirmed.get((request.state.scope, body.request_id))
-        if pending and pending.llm_gateway != llm_gateway:
+        if pending and (pending.llm_gateway != llm_gateway or pending.queued != queued):
             raise HTTPException(409, "다른 요청에 사용한 request_id입니다.")
         for run in runs.values():
             if (
@@ -613,6 +643,14 @@ async def begin_run(
                 raise HTTPException(409, "현재 요청과 다른 실행입니다.")
             if (
                 run.read_loop != read_loop
+                or run.queued != queued
+                or (
+                    queued
+                    and (
+                        run.previous_run_id != body.previous_run_id
+                        or run.usage_key_id != getattr(request.state, "usage_key_id", None)
+                    )
+                )
                 or (run.routes.llm_gateway if run.routes else None) != llm_gateway
                 or (run.mobile is None) != (session is None)
                 or (
@@ -634,6 +672,16 @@ async def begin_run(
 
     # 재전송이면 그사이 파일이 지워졌어도 처음 접수한 실행을 돌려준다.
     run = accepted_before()
+    if run is None and queued:
+        turns = request.state.storage.turns
+        if turns is None:
+            raise HTTPException(503, "7a 실행에는 Runtime PostgreSQL이 필요합니다.")
+        try:
+            await turns.start()
+        except QueueUnavailable:
+            raise HTTPException(503, "7a 큐를 준비하지 못했습니다.") from None
+        # 최초 스키마 준비·Worker 기동 중 다른 요청이 먼저 등록될 수 있다.
+        run = accepted_before()
     file_revisions = {}
     if run is None and body.files:
         sent = await _send_files(body, request)
@@ -722,6 +770,7 @@ async def begin_run(
         request_id=body.request_id,
         mobile=session,
         read_loop=read_loop,
+        queued=queued,
         gateway_routes=gateway_routes,
         log_key_id=getattr(request.state, "log_key_id", None),
         usage_key_id=getattr(request.state, "usage_key_id", None),

@@ -8,7 +8,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from datetime import UTC, datetime
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal
-from uuid import UUID, uuid4
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 from weakref import WeakKeyDictionary
 
 from pydantic import BaseModel, Field, model_serializer, model_validator
@@ -125,6 +125,7 @@ from .graph import MEMORY_FAILED, AgentRuntime, CheckExpired, model_failure
 from .mobile import MobileSession
 from .previews import RunPreviews
 from .proposal_source import ResolvedProblem
+from .queued_turn import QueueUnavailable
 from .routing import calculate, greeting_reply
 from .state import GoalStep, Mode, RunProgress
 from .trace import RunTrace
@@ -231,6 +232,9 @@ class Lookup(BaseModel):
 
 class RunView(BaseModel):
     # Playground 전용 응답이다. 같은 모델을 쓰는 개발자 API의 스키마에는 싣지 않는다.
+    runtime: SkipJsonSchema[Literal["7a"] | None] = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     llm_gateway: SkipJsonSchema[GatewayPolicy | None] = Field(
         default=None, exclude_if=lambda v: v is None
     )
@@ -267,6 +271,8 @@ class RunRecord(BaseModel):
 
     run_id: UUID
     request_id: UUID | None = None
+    worker_turn: UUID | None = Field(default=None, exclude_if=lambda v: v is None)
+    queued_previous: UUID | None = Field(default=None, exclude_if=lambda v: v is None)
     venues: VenueTools | None = Field(default=None, exclude_if=lambda v: v is None)
     task: Task
     mode: Mode
@@ -545,6 +551,7 @@ class Run:
         mobile: MobileSession | None = None,
         learn: bool = True,
         read_loop: bool = False,
+        queued: bool = False,
         gateway_routes: ModelRoutes | None = None,
         files: Sequence[UUID] = (),
         file_revisions: dict[UUID, str] | None = None,
@@ -561,6 +568,7 @@ class Run:
         run_id = prior.run_id if prior else uuid4()
         self._setup(run_id, task, mode, voice_character if voice else None, phone, storage)
         self.read_loop = read_loop
+        self.queued = queued
         self.request_id = request_id
         self.files = list(files)
         self.file_revisions = dict(file_revisions or {})
@@ -599,6 +607,10 @@ class Run:
         storage: Storage | None,
     ) -> None:
         self.read_loop = False
+        self.queued = False
+        self._turn_key: UUID | None = None
+        self._turn_task: asyncio.Task | None = None
+        self._queued_wait = False
         self._pending_read = None
         self.mobile: MobileSession | None = None
         self.check: CheckState | None = None
@@ -745,6 +757,17 @@ class Run:
         run = cls.__new__(cls)
         run._setup(record.run_id, record.task, record.mode, record.voice_character, phone, storage)
         run.request_id = record.request_id
+        if record.worker_turn is not None:
+            if (
+                record.check
+                or record.voice_character
+                or not record.request_id
+                or record.task.source != "user"
+            ):
+                raise ValueError("잘못된 Playground 큐 실행입니다.")
+            run.queued = True
+            run._turn_key = record.worker_turn
+            run._prior_id = record.queued_previous
         run.venues = record.venues
         run.check = record.check
         run.view_version = run._stored_view_version = record.view_version
@@ -799,6 +822,10 @@ class Run:
             mock=self.mode == "mock",
         )
 
+    @property
+    def previous_run_id(self) -> UUID | None:
+        return self._prior_id
+
     def _launch(
         self, *, restoring: bool = False, slot: asyncio.Event | None = None, reconcile: bool = False
     ) -> None:
@@ -819,6 +846,13 @@ class Run:
                 return
             self.trace = self.trace or self._trace()
             self.trace.restoring_decision = restoring
+            if self.queued and not restoring:
+                # 같은 최초 접수에는 같은 키를 쓴다. 승인·답변은 각기 새로 저장하는 턴이다.
+                self._turn_key = (
+                    uuid4()
+                    if self.accepted
+                    else uuid5(NAMESPACE_URL, f"hearts.playground.turn.v1/{self.request_id}")
+                )
             tracker = self.trace.usage or UsageTracker(log=self.trace.log)
             tracker.routes = self.routes
             tracker.quotas = self.storage.quotas
@@ -914,7 +948,7 @@ class Run:
         if self.expiry:
             self.expiry.cancel()
         self.changed.set()
-        if self.worker is not asyncio.current_task():
+        if asyncio.current_task() not in (self.worker, self._turn_task):
             await self._stop()
         return False
 
@@ -1101,6 +1135,8 @@ class Run:
             progress = ProgressPreview(
                 stage="queued", title="승인을 저장했습니다. 아직 실행하지 않았습니다."
             )
+        elif self.result is None and self._queued_wait and not self.waiting:
+            progress = ProgressPreview(stage="queued", title="7a Worker 배정을 기다리고 있습니다.")
         elif self.result is None and self._waiting_result:
             progress = ProgressPreview(
                 stage="tool", title="요청을 보냈어요. 처리 결과를 기다리고 있어요."
@@ -1119,6 +1155,7 @@ class Run:
                 unknown=bool(self.approval and self.approval.recovery_reason == "unknown_outcome"),
             )
         return RunView(
+            runtime="7a" if self.queued else None,
             llm_gateway=self.routes.llm_gateway if self.routes else None,
             agent_loop="7c" if self.read_loop else None,
             mobile=self.mobile.grant if self.mobile else None,
@@ -1275,7 +1312,11 @@ class Run:
                         return
                     if confirmed is None and self.request_id is not None:
                         self.storage.remember_unconfirmed(
-                            self.task.scope, self.request_id, self.id, self.routes.llm_gateway
+                            self.task.scope,
+                            self.request_id,
+                            self.id,
+                            self.routes.llm_gateway,
+                            self.queued,
                         )
                 if self.trace:
                     self.trace.log.event("checkpoint", "failed", error_code="SAVE_FAILED")
@@ -1334,6 +1375,8 @@ class Run:
     def _recovery_record(self) -> RunRecord:
         return RunRecord(
             run_id=self.id,
+            worker_turn=self._turn_key,
+            queued_previous=self._prior_id if self.queued else None,
             check=self.check,
             view_version=self.view_version,
             request_id=self.request_id,
@@ -2061,6 +2104,14 @@ class Run:
         try:
             if self.accepted and not await self._can_resume():
                 return
+            if self.queued and self.trace.restoring_decision:
+                # 대기 중인 질문·승인은 복원 루프에서 따로 복구한다. 실행 도중 끊긴 턴은
+                # 외부 호출의 결과를 알 수 없으므로 재기동으로 다시 보내지 않는다.
+                await self._finish(
+                    TaskStatus.FAILED,
+                    "이전 7a 실행의 처리 여부가 불확실해 다시 실행하지 않았습니다.",
+                )
+                return
             if (
                 not self.accepted
                 and not self.read_loop
@@ -2094,6 +2145,80 @@ class Run:
             self.storage.refresh_widgets(self.task.scope)
             if self.suspending:
                 return
+            tracker = active_usage.get()
+            if self.queued:
+                await self._queue_turn(load_file_tools, tracker)
+            else:
+                await self._drive(load_file_tools, tracker)
+        except QueueUnavailable:
+            if (
+                not self.suspending
+                and not self._ending
+                and self.result is None
+                and not self.waiting
+            ):
+                await self._finish(
+                    TaskStatus.FAILED, "7a 처리 상태를 확인할 수 없어 실행을 중지했습니다."
+                )
+        except MemoryChanged as exc:
+            await self._memory_failed(exc)
+        except CheckExpired:
+            await self.expire_unsent()
+        except StaleProblem as exc:
+            self.check_reason = self.invalid_wait_reason(exc)
+            await self._finish(TaskStatus.CANCELLED, "검토한 조건이 달라졌습니다.")
+        except asyncio.CancelledError:
+            if self.accepted and not self.suspending and self._cancellation is None:
+                await self._finish(TaskStatus.CANCELLED, "실행을 중지했습니다.")
+        except (OpenAIConfigError, BedrockConfigError) as exc:
+            await self._finish(TaskStatus.FAILED, str(exc))
+        except Exception as exc:
+            # 접수 전 실패는 실행 결과나 활동이 아니다. 종료 저장 재시도도 예약하지 않는다.
+            if not self.accepted:
+                logger.warning("실행 접수 저장 미확정 (%s)", type(exc).__name__)
+                return
+            # 그래프가 노드 중단을 일반 예외로 전달해도 서버 종료 중에는 복원 기록을 유지한다.
+            if self.suspending and asyncio.current_task().cancelling():
+                return
+            logger.warning("Agent 실행 실패 (%s)", type(exc).__name__)
+            error = "Agent 실행에 실패했습니다."
+            if self.mode == "openai" and not self.trace.model_calls:
+                error = "OpenAI를 시작할 수 없습니다. 서버 설정을 확인하세요."
+            elif self.mode == "bedrock" and not self.trace.model_calls:
+                error = "Bedrock을 시작할 수 없습니다. 서버의 AWS 인증 설정을 확인하세요."
+            await self._finish(TaskStatus.FAILED, error)
+
+        finally:
+            self.jpeg = None
+            self._file_input = None
+
+    async def _queue_turn(self, load_file_tools: bool, tracker: UsageTracker) -> None:
+        turns = self.storage.turns
+        if turns is None or self._turn_key is None:
+            raise QueueUnavailable
+
+        async def perform():
+            self._queued_wait = False
+            self._turn_task = asyncio.current_task()
+            self.changed.set()
+            try:
+                self.trace.raise_if_stopped()
+                if not self.suspending and await self._can_resume():
+                    await self._drive(load_file_tools, tracker)
+            finally:
+                self._turn_task = None
+
+        self._queued_wait = True
+        self.changed.set()
+        try:
+            await turns.dispatch(self.task.scope, self.id, self._turn_key, perform)
+        finally:
+            self._queued_wait = False
+            self.changed.set()
+
+    async def _drive(self, load_file_tools: bool, tracker: UsageTracker) -> None:
+        # Worker는 빈 Context로 시작한다. 이 실행의 모델 경로·비용 원장만 연결한다.
+        with using(tracker):
             if self.read_loop:
                 await self._execute_read()
                 return
@@ -2402,37 +2527,6 @@ class Run:
                     result = result.model_copy(update={"message": receipt})
                 self.trace.raise_if_stopped()
             await self._complete(result)
-        except MemoryChanged as exc:
-            await self._memory_failed(exc)
-        except CheckExpired:
-            await self.expire_unsent()
-        except StaleProblem as exc:
-            self.check_reason = self.invalid_wait_reason(exc)
-            await self._finish(TaskStatus.CANCELLED, "검토한 조건이 달라졌습니다.")
-        except asyncio.CancelledError:
-            if self.accepted and not self.suspending and self._cancellation is None:
-                await self._finish(TaskStatus.CANCELLED, "실행을 중지했습니다.")
-        except (OpenAIConfigError, BedrockConfigError) as exc:
-            await self._finish(TaskStatus.FAILED, str(exc))
-        except Exception as exc:
-            # 접수 전 실패는 실행 결과나 활동이 아니다. 종료 저장 재시도도 예약하지 않는다.
-            if not self.accepted:
-                logger.warning("실행 접수 저장 미확정 (%s)", type(exc).__name__)
-                return
-            # 그래프가 노드 중단을 일반 예외로 전달해도 서버 종료 중에는 복원 기록을 유지한다.
-            if self.suspending and asyncio.current_task().cancelling():
-                return
-            logger.warning("Agent 실행 실패 (%s)", type(exc).__name__)
-            error = "Agent 실행에 실패했습니다."
-            if self.mode == "openai" and not self.trace.model_calls:
-                error = "OpenAI를 시작할 수 없습니다. 서버 설정을 확인하세요."
-            elif self.mode == "bedrock" and not self.trace.model_calls:
-                error = "Bedrock을 시작할 수 없습니다. 서버의 AWS 인증 설정을 확인하세요."
-            await self._finish(TaskStatus.FAILED, error)
-
-        finally:
-            self.jpeg = None
-            self._file_input = None
 
     @property
     def dial_expired(self) -> bool:

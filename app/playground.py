@@ -86,6 +86,7 @@ from app.runtime.router import (
     mobile_router,
     router,
     start_gateway,
+    start_queue,
     start_read,
 )
 from app.websocket_v1 import PROTOCOL
@@ -107,6 +108,7 @@ class Config(ServerConfig):
 
 class WebConfig(Config):
     team_usage: bool
+    runtime_7a: bool
 
 
 def shared_access() -> Callable[[HTTPConnection, bool], bool]:
@@ -450,6 +452,9 @@ def install_playground(
             "phone_enabled": settings is not None,
             "memory_enabled": conversation.enabled(),
             "memory": {"answers": conversation.enabled(), "proposals": conversation.enabled()},
+            "runtime_7a": bool(
+                request.state.storage.turns and request.state.storage.turns.available
+            ),
             "continues_runs": True,
             "user_id": request.state.scope.user_id,
             "shared": shared,
@@ -565,6 +570,7 @@ def install_playground(
     routes.get("/config", response_model=WebConfig, tags=["설정"], summary="서버 설정 조회")(config)
     routes.post("/runs/read", status_code=202, include_in_schema=False)(start_read)
     routes.post("/runs/gateway", status_code=202, include_in_schema=False)(start_gateway)
+    routes.post("/runs/queue", status_code=202, include_in_schema=False)(start_queue)
     routes.get("/runs/{run_id}/timeline", include_in_schema=False)(timeline)
 
     @routes.websocket("/runs/ws")

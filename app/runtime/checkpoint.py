@@ -32,6 +32,7 @@ from app.memory.idempotency import delete_expired_operations
 from app.memory.store import MemoryPostgresStore, delete_expired_memories
 
 from .activity import ActivityHistory
+from .queued_turn import TurnQueue
 
 if TYPE_CHECKING:
     from .check_state import ClosedCheck
@@ -197,6 +198,7 @@ class UnconfirmedRun:
     run_id: UUID
     timer: asyncio.TimerHandle
     llm_gateway: GatewayPolicy | None
+    queued: bool = False
 
 
 @dataclass(frozen=True)
@@ -221,6 +223,7 @@ class Storage:
     # 메모리 저장소에서 접수 키와 실행 행을 함께 검사하고 한 번에 쓴다.
     check_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
     venue_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
+    turns: TurnQueue | None = field(default=None, repr=False, compare=False)
     widget_events: dict[Scope, asyncio.Event] = field(
         default_factory=dict, repr=False, compare=False
     )
@@ -241,14 +244,19 @@ class Storage:
             notify(scope)
 
     def remember_unconfirmed(
-        self, scope: Scope, request_id: UUID, run_id: UUID, llm_gateway: GatewayPolicy | None
+        self,
+        scope: Scope,
+        request_id: UUID,
+        run_id: UUID,
+        llm_gateway: GatewayPolicy | None,
+        queued: bool = False,
     ) -> None:
         key = (scope, request_id)
         self.forget_unconfirmed(scope, request_id)
         timer = asyncio.get_running_loop().call_later(
             RUNTIME_RETENTION_MINUTES * 60, self.unconfirmed.pop, key, None
         )
-        self.unconfirmed[key] = UnconfirmedRun(run_id, timer, llm_gateway)
+        self.unconfirmed[key] = UnconfirmedRun(run_id, timer, llm_gateway, queued)
 
     def forget_unconfirmed(self, scope: Scope, request_id: UUID) -> None:
         if previous := self.unconfirmed.pop((scope, request_id), None):
@@ -376,7 +384,9 @@ async def open_storage() -> AsyncIterator[Storage]:
             await store.start_ttl_sweeper()
             # 활동은 기록마다 별도 TTL을 지정한다. 기억은 ttl=None으로 저장하고 기억에 적힌 만료 시각으로 지운다.
             history = ActivityHistory(store, minutes=minutes) if minutes else ActivityHistory()
+            turns = TurnQueue(url)
             try:
-                yield Storage(saver, store, history, blobs=blobs)
+                yield Storage(saver, store, history, blobs=blobs, turns=turns)
             finally:
+                await turns.close()
                 await store.stop_ttl_sweeper()

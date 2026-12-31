@@ -3,6 +3,8 @@ const form = $("form");
 const base = location.pathname === "/admin/" ? "/admin" : "";
 const input = $("#question");
 const mode = $("#mode");
+const defaultRuntime = $("#defaultRuntime");
+const queueRuntime = $("#queueRuntime");
 const llmGateway = $("#llmGateway");
 const hybridGateway = $("#llmGateway option[value=hybrid]");
 const readLoop = $("#readLoop");
@@ -106,6 +108,10 @@ function showHint(error = "") {
 
 function updateControls() {
   mode.disabled = busy;
+  const queueReady = config?.runtime_7a === true;
+  defaultRuntime.disabled = busy || phoneActive;
+  queueRuntime.disabled = busy || phoneActive || !queueReady;
+  queueRuntime.title = queueReady ? "" : "7a를 사용하려면 서버에 PostgreSQL 설정이 필요합니다.";
   const gatewayReady = mode.value === "openai" && !!config?.openai_model;
   llmGateway.disabled = busy || phoneActive || !gatewayReady;
   hybridGateway.disabled = !gatewayReady || !readLoop.checked;
@@ -1316,8 +1322,8 @@ function attachRun(run, state) {
   else subscribe(run);
 }
 
-// HTTP 개발 환경에서도 Gateway 요청에는 재접수를 구분할 UUID가 필요하다.
-function gatewayRequestId() {
+// HTTP 개발 환경에서도 7a와 Gateway 요청에는 재접수를 구분할 UUID가 필요하다.
+function requiredRequestId() {
   if (crypto.randomUUID) return crypto.randomUUID();
   const bytes = crypto.getRandomValues(new Uint8Array(16));
   bytes[6] = (bytes[6] & 0x0f) | 0x40;
@@ -1328,23 +1334,29 @@ function gatewayRequestId() {
 
 async function start(message) {
   if (!message || busy || phoneActive) return;
+  if (queueRuntime.checked && config?.runtime_7a !== true) {
+    showHint("7a를 사용할 수 없습니다. 기존 Runtime을 선택하거나 서버 설정을 확인하세요.");
+    return;
+  }
   if (mode.value !== "mock" && !selectedModel()) {
     showHint(modelHint());
     return;
   }
   // 접수 응답이 끊긴 뒤 사용자가 같은 요청을 다시 보낼 때만 ID를 유지한다.
   const retry = current?.retryStart;
+  const runtime = queueRuntime.checked ? "7a" : undefined;
   const gateway = (mode.value === "openai" && llmGateway.value) || undefined;
   const body = retry?.message === message && retry.mode === mode.value && current.read === readLoop.checked
-    && retry.llm_gateway === gateway
+    && retry.runtime === runtime && retry.llm_gateway === gateway
     ? retry : {
-      message, mode:mode.value, request_id:gateway ? gatewayRequestId() : crypto.randomUUID?.(),
+      message, mode:mode.value, runtime,
+      request_id:(runtime || gateway) ? requiredRequestId() : crypto.randomUUID?.(),
       previous_run_id:readLoop.checked ? undefined : answered,
-      llm_gateway:gateway, agent_loop:gateway && readLoop.checked ? "7c" : undefined,
+      llm_gateway:gateway, agent_loop:(runtime || gateway) && readLoop.checked ? "7c" : undefined,
     };
   const run = beginRun(message);
   try {
-    const path = gateway ? "/runs/gateway" : run.read ? "/runs/read" : "/runs";
+    const path = runtime ? "/runs/queue" : gateway ? "/runs/gateway" : run.read ? "/runs/read" : "/runs";
     const data = await api(path, {
       method:"POST", headers:{"Content-Type":"application/json"},
       body:JSON.stringify(body),
@@ -1393,7 +1405,10 @@ input.onkeydown = event => {
 for (const button of document.querySelectorAll(".prompts button")) {
   button.onclick = () => start(button.textContent.trim());
 }
-mode.onchange = llmGateway.onchange = () => { updateControls(); showHint(); };
+defaultRuntime.onchange = queueRuntime.onchange = mode.onchange = llmGateway.onchange = () => {
+  updateControls();
+  showHint();
+};
 sseTransport.onchange = wsTransport.onchange = () => { transportNotice.textContent = ""; };
 defaultLoop.onchange = readLoop.onchange = () => {
   answered = undefined;
@@ -2492,6 +2507,7 @@ async function restoreRun(id) {
   if (busy || phoneActive) return;
   mode.value = state.mode;
   llmGateway.value = state.llm_gateway ?? "";
+  (state.runtime === "7a" ? queueRuntime : defaultRuntime).checked = true;
   (state.agent_loop === "7c" ? readLoop : defaultLoop).checked = true;
   // 새로고침 전에 끝난 실행은 기존처럼 구독하지 않고 결과와 진행 중인 통화를 바로 복구한다.
   if (activeStatuses.includes(state.status) && storedId(savedRun) === id && storedId(savedTransport) === "7b") {

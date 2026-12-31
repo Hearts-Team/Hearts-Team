@@ -1,1 +1,1 @@
-"""별도 실행부용 공통 Runtime. import와 API 접수는 Worker를 시작하지 않는다."""
+"""공통 Runtime. 모듈을 불러오는 것만으로 Worker를 시작하지 않는다."""
