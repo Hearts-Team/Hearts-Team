@@ -184,6 +184,54 @@ def test_keeps_the_distance_the_user_named(send):
     assert json.loads(text)["radius_m"] == 500
 
 
+def show(*names, found=None):
+    spec = nearby.map_tool(found)
+    args = {"places": list(names)}
+    result = asyncio.run(
+        spec.ainvoke({"name": spec.name, "args": args, "type": "tool_call", "id": "1"})
+    )
+    return result.text, result.artifact
+
+
+def test_shows_named_places_without_the_device_location(send):
+    maps = []
+    link = "https://place.map.kakao.com/7"
+    send.side_effect = [found(place("가상역 2호선", *HERE, place_url=link)), found()]
+    text, outcome = show("가상역", "없는 곳", found=maps.append)
+    assert [dict(c.args[0].url.params) for c in send.await_args_list] == [
+        {"size": "15", "query": "가상역"},
+        {"size": "15", "query": "없는 곳"},
+    ]
+    result = json.loads(text)
+    assert outcome == ToolOutcome.SUCCEEDED and result["not_found"] == ["없는 곳"]
+    assert result["shown"][0]["asked"] == "가상역" and "latitude" not in text
+    # 답변이 다른 이름으로 불러도 고른 장소는 지도에 남는다.
+    shown = maps[0].shown("거기는 가상시에 있어요.")
+    assert [(p.name, p.distance_m) for p in shown.places] == [("가상역 2호선", None)]
+
+
+def test_asking_for_a_place_replaces_the_earlier_search(send):
+    around, chosen = [], []
+    send.return_value = found(place("가상 카페", *HERE, place_url="https://place.map.kakao.com/1"))
+    call(AsyncMock(return_value=HERE), around.append, query="카페")
+    show("가상역", found=chosen.append)
+    assert around[0].merged(chosen[0]) is chosen[0]
+
+
+@pytest.mark.parametrize("name", ["010-1234-5678", "a@b.kr", " "])
+def test_private_text_is_not_shown_on_a_map(send, name):
+    assert show("가상역", name)[1] == ToolOutcome.FAILED
+    send.assert_not_awaited()
+
+
+def test_map_lookup_failure_is_not_a_missing_place(send):
+    send.return_value = httpx.Response(401)
+    assert "not_found" not in show("가상역")[0]
+    send.return_value = found()
+    text, outcome = show("없는 곳")
+    assert json.loads(text)["not_found"] == ["없는 곳"] and outcome == ToolOutcome.FAILED
+
+
 def test_two_searches_share_one_location_request(send):
     locate = AsyncMock(return_value=HERE)
     send.return_value = found()

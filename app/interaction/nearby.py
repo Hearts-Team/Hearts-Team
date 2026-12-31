@@ -21,6 +21,7 @@ RADII = (1000, 3000, 10_000)
 EARTH_RADIUS = 6_371_000
 
 DESCRIPTION = "카페, 음식점, 약국처럼 특정 지점에서 가까운 장소를 거리순으로 찾습니다."
+MAP_DESCRIPTION = "이름을 아는 장소가 어디 있는지 지도에 보여 줍니다."
 RULES = (
     "'근처', '주변', '가까운'처럼 거리가 중요한 장소 요청은 web_search나 kr_ 도구 대신 "
     "find_nearby_places를 사용하세요. query에는 '카페'처럼 업종이나 상호만 넣으세요. "
@@ -36,6 +37,15 @@ RULES = (
 HERE_RULES = "사용자가 장소를 말하지 않았으면 near를 null로 두세요. 앱에 현재 위치를 요청합니다."
 ASK_RULES = "사용자가 장소를 말하지 않았으면 먼저 ask_user로 어느 지역인지 물으세요."
 NO_LOCATION = "현재 위치를 확인하지 못했습니다. ask_user로 어느 지역인지 물으세요."
+
+
+class _MapInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    places: list[str] = Field(
+        min_length=1,
+        max_length=MAP_LIMIT,
+        description="지도에 보여 줄 장소 이름. 예: 강남역, 용인 에버랜드",
+    )
 
 
 class _NearbyInput(BaseModel):
@@ -115,6 +125,50 @@ def _candidates(ranked: list[tuple[int | None, kakao_local.Place]]) -> list[MapP
         except ValidationError:
             continue  # 지도에 그릴 수 없는 장소도 글 답변에는 남는다.
     return places
+
+
+def map_tool(found: Callable[[Found], None] | None = None):
+    """이름을 아는 장소를 찾는다. 사용자의 위치를 요청하지 않는다."""
+
+    @tool(
+        args_schema=_MapInput, description=MAP_DESCRIPTION, response_format="content_and_artifact"
+    )
+    async def show_on_map(places: list[str]) -> tuple[str, ToolOutcome]:
+        names = list(dict.fromkeys(name.strip() for name in places))
+        if not all(map(_public, names)):
+            return (
+                "지도를 찾지 않았습니다. 공개된 장소 이름만 넣으세요.",
+                ToolOutcome.FAILED,
+            )
+        results = await asyncio.gather(*map(kakao_local.search, names))
+        if None in results:
+            return "장소 검색에 실패했습니다. 확인할 수 없습니다.", ToolOutcome.FAILED
+        matched = [(name, result[0]) for name, result in zip(names, results, strict=True) if result]
+        if found and matched:
+            places_found = _candidates([(None, place) for _, place in matched])
+            found(Found(center=None, places=places_found, chosen=True))
+        text = json.dumps(
+            {
+                "shown": [
+                    {
+                        "asked": name,
+                        "name": place.place_name,
+                        "category": place.category_name,
+                        "address": place.road_address_name or place.address_name,
+                        "url": _link(place.place_url),
+                    }
+                    for name, place in matched
+                ],
+                "not_found": [
+                    name for name, result in zip(names, results, strict=True) if not result
+                ],
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        return text, ToolOutcome.SUCCEEDED if matched else ToolOutcome.FAILED
+
+    return show_on_map
 
 
 def nearby_tool(

@@ -74,6 +74,7 @@ STEPS = {
     "tool.public_data": Step("공공데이터 조회", "Integration"),
     "tool.web_search": Step("웹 검색", "Interaction"),
     "tool.find_nearby_places": Step("주변 장소 찾기", "Interaction"),
+    "tool.show_on_map": Step("지도에 보여 주기", "Interaction"),
     "tool.browser_use": Step("웹 탐색", "Interaction"),
     "tool.make_phone_call": Step("전화 걸기", "Interaction"),
     "tool.inspect_booking": Step("예약 대상 확인", "Runtime"),
