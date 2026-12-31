@@ -222,11 +222,19 @@ class RouteRequest(Contract):
     previous: PreviousRequest | None = None
 
 
+# 종류만 말한 요청에서도 널리 쓰이는 앱의 한국어와 영어 이름을 담을 수 있다.
+MAX_APP_NAMES = 10
+
+
 class MobileRoute(Contract):
     """분류 결과만으로는 화면 접근이나 명령 실행 권한을 부여하지 않는다."""
 
     kind: Literal["chat", "clarify", "device"]
     app: str = Field(max_length=120)
+    # 기기가 app으로 앱을 찾지 못했을 때만 설치된 앱과 대조한다.
+    app_names: list[Annotated[str, Field(min_length=1, max_length=120)]] = Field(
+        default_factory=list, max_length=MAX_APP_NAMES
+    )
     goal: str = Field(max_length=4000, repr=False)
     cart_quantity: StrictInt | None = Field(ge=1, le=99)
     message: str = Field(max_length=500, repr=False)
@@ -244,6 +252,7 @@ class MobileRoute(Contract):
                 raise ValueError("앱과 목표를 확인하세요.")
         elif (
             self.app
+            or self.app_names
             or self.goal
             or self.cart_quantity is not None
             or (self.kind == "clarify" and not self.message.strip())

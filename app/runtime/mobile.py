@@ -294,6 +294,9 @@ class MobileSession:
             try:
                 self._arguments(choice, screen)
                 break
+            except mobile_use.WrongAction as error:
+                # 검색 버튼에 입력하려 한 경우처럼 다른 동작은 할 수 있으므로 항목을 막지 않는다.
+                refused[""] = str(error)
             except ValueError as error:
                 refused[choice.target] = str(error)
         return choice
