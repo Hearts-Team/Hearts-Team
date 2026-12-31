@@ -684,6 +684,8 @@ async def begin_run(
         raise HTTPException(422, "모바일 실행 정보가 필요합니다.")
     if android_chat:
         queued = getattr(request.state, "android_queue", False)
+        if queued and body.mode == "openai":
+            llm_gateway = request.state.android_gateway
     runs: dict[UUID, Run] = request.state.runs
     checks = getattr(request.state, "checks", None)
     if checks and len(runs) + checks.pending_count >= MAX_RUNS:
@@ -723,8 +725,14 @@ async def begin_run(
             if (
                 run.read_loop != read_loop
                 or (run.tool_read is not None) != real_tools
-                # Android는 경로를 지정하지 않는다. 설정이 바뀌어도 같은 접수는 원 실행을 돌려준다.
-                or (run.queued != queued and not android_chat)
+                # Android는 큐와 모델 정책을 지정하지 않는다. 재전송에는 최초 배정을 유지한다.
+                or (
+                    not android_chat
+                    and (
+                        run.queued != queued
+                        or (run.routes.llm_gateway if run.routes else None) != llm_gateway
+                    )
+                )
                 or (
                     # 이전 실행 ID는 7a만 복원한다. 최초 경로의 중복 판정을 그대로 따른다.
                     run.queued
@@ -733,7 +741,6 @@ async def begin_run(
                         or run.usage_key_id != getattr(request.state, "usage_key_id", None)
                     )
                 )
-                or (run.routes.llm_gateway if run.routes else None) != llm_gateway
                 or (run.mobile is None) != (session is None)
                 or (
                     run.mobile is not None
