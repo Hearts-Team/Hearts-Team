@@ -27,6 +27,7 @@ from app.contracts import (
     Context,
     LocationReply,
     LocationRequest,
+    NearbyMap,
     ProgressPreview,
     ResultPreview,
     Scope,
@@ -251,6 +252,7 @@ class RunView(BaseModel):
     result_version: int | None = Field(default=None, exclude_if=lambda v: v is None)
     clarification: Clarification | None = None
     location_request: LocationRequest | None = Field(default=None, exclude_if=lambda v: v is None)
+    nearby_map: NearbyMap | None = Field(default=None, exclude_if=lambda v: v is None)
     frame: int = 0
     jpeg: str | None = None
     browser_progress: str | None = None
@@ -656,6 +658,8 @@ class Run:
         self.location = False
         self.location_request: LocationRequest | None = None
         self._location: asyncio.Future[LocationReply] | None = None
+        # 지도는 답변과 함께 한 번 보여 준다. 장소 좌표를 실행 기록에 저장하지 않는다.
+        self.nearby: nearby.Found | None = None
         self.voice_character = voice_character
         self.lookups: list[Lookup] = []
         self.approval: Approval | None = None
@@ -983,6 +987,14 @@ class Run:
         finally:
             self.location_request = self._location = None
 
+    def _nearby_found(self, found: nearby.Found) -> None:
+        self.nearby = self.nearby.merged(found) if self.nearby else found
+
+    def _nearby_map(self) -> NearbyMap | None:
+        if not self.nearby or not self.result or self.result.status != TaskStatus.COMPLETED:
+            return None
+        return self.nearby.shown(self.result.message)
+
     def submit_location(self, reply: LocationReply) -> bool:
         request = self.location_request
         if not request or request.request_id != reply.request_id or self._location.done():
@@ -1134,6 +1146,7 @@ class Run:
             if self.check
             else self.pending_question,
             location_request=self.location_request,
+            nearby_map=self._nearby_map(),
             task_preview=self.previews.task(self.task.source),
             progress_preview=progress,
             result_preview=result,
@@ -1822,7 +1835,9 @@ class Run:
             rules.append(nearby.RULES + (nearby.HERE_RULES if self.location else nearby.ASK_RULES))
             tools.append(
                 ToolSpec(
-                    tool=nearby.nearby_tool(self._locate if self.location else None),
+                    tool=nearby.nearby_tool(
+                        self._locate if self.location else None, self._nearby_found
+                    ),
                     needs_approval=False,
                     display_name="주변 장소 찾기",
                 )

@@ -163,7 +163,7 @@ def wait_for_request(client, path):
 
 
 def test_location_is_requested_once_and_leaves_no_trace(client, send, monkeypatch):
-    send.return_value = found(place("가상 카페", *HERE))
+    send.return_value = found(place("가상 카페", 37.2, 127.7))
     model, path = begin(
         client,
         monkeypatch,
