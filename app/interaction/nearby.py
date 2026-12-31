@@ -162,6 +162,8 @@ def nearby_tool(
             }
             for distance, place in ranked[:PLACE_LIMIT]
         ]
+        if found:
+            found(Found(center=None, places=_candidates(ranked[:PLACE_LIMIT])))
         text = json.dumps(
             {"center": center, "radius_m": radius_m, "places": rows},
             ensure_ascii=False,
