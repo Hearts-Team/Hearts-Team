@@ -155,6 +155,17 @@ def test_widens_only_when_nothing_is_close(send):
     assert outcome == ToolOutcome.SUCCEEDED and json.loads(text)["radius_m"] == 3000
 
 
+def test_stops_at_the_widest_radius(send):
+    send.return_value = found()
+    text, outcome = call(AsyncMock(return_value=HERE), query="모텔")
+    assert [c.args[0].url.params["radius"] for c in send.await_args_list] == [
+        "1000",
+        "3000",
+        "10000",
+    ]
+    assert outcome == ToolOutcome.SUCCEEDED and json.loads(text)["places"] == []
+
+
 def test_two_searches_share_one_location_request(send):
     locate = AsyncMock(return_value=HERE)
     send.return_value = found()
