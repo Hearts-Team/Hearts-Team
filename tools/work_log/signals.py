@@ -17,6 +17,7 @@ PRODUCT_ROLES = {
     "memory_select",
     "memory_extract",
     "browser_plan",
+    "mobile_plan",
     "mail_classify",
     "mail_group",
     "mail_compare",

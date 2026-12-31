@@ -23,7 +23,7 @@ from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 
 from app.contracts import Scope
-from app.core.config import RUNTIME_RETENTION_MINUTES
+from app.core.config import RUNTIME_RETENTION_MINUTES, GatewayPolicy
 from app.core.key_usage import UsageLedger
 from app.core.metrics import MetricsLedger
 from app.core.quota import QuotaManager
@@ -193,6 +193,13 @@ async def _delete_expired_runs(conn: AsyncConnection) -> int:
 
 
 @dataclass(frozen=True)
+class UnconfirmedRun:
+    run_id: UUID
+    timer: asyncio.TimerHandle
+    llm_gateway: GatewayPolicy | None
+
+
+@dataclass(frozen=True)
 class Storage:
     """saver는 그래프의 진행 상태, store는 실행과 통화의 기록을 보관한다."""
 
@@ -210,9 +217,7 @@ class Storage:
         default_factory=lambda: asyncio.Semaphore(8), repr=False, compare=False
     )
     # 저장 여부를 모르는 행만 추적한다. 요청 본문과 실행 객체는 보관하지 않는다.
-    unconfirmed: dict[tuple[Scope, UUID], tuple[UUID, asyncio.TimerHandle]] = field(
-        default_factory=dict, repr=False
-    )
+    unconfirmed: dict[tuple[Scope, UUID], UnconfirmedRun] = field(default_factory=dict, repr=False)
     # 메모리 저장소에서 접수 키와 실행 행을 함께 검사하고 한 번에 쓴다.
     check_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
     venue_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
@@ -235,17 +240,19 @@ class Storage:
         for notify in self.evidence_listeners:
             notify(scope)
 
-    def remember_unconfirmed(self, scope: Scope, request_id: UUID, run_id: UUID) -> None:
+    def remember_unconfirmed(
+        self, scope: Scope, request_id: UUID, run_id: UUID, llm_gateway: GatewayPolicy | None
+    ) -> None:
         key = (scope, request_id)
         self.forget_unconfirmed(scope, request_id)
         timer = asyncio.get_running_loop().call_later(
             RUNTIME_RETENTION_MINUTES * 60, self.unconfirmed.pop, key, None
         )
-        self.unconfirmed[key] = run_id, timer
+        self.unconfirmed[key] = UnconfirmedRun(run_id, timer, llm_gateway)
 
     def forget_unconfirmed(self, scope: Scope, request_id: UUID) -> None:
         if previous := self.unconfirmed.pop((scope, request_id), None):
-            previous[1].cancel()
+            previous.timer.cancel()
 
 
 def memory_storage() -> Storage:

@@ -180,21 +180,26 @@ def test_shared_auth_scope_and_connection_limit(proxy):
         assert client.get(path + "/timeline", headers=web("dev2")).status_code == 404
         with ExitStack() as stack:
             watchers = []
-            for _ in range(8):
+            for _ in range(7):
                 socket = stack.enter_context(connect(client, SHARED, web()))
                 ids, _ = snapshot(socket, run_id, "waiting_clarification")
                 watchers.append((socket, ids))
-            with pytest.raises(WebSocketDisconnect), connect(client, SHARED, web()):
-                pytest.fail("한 소유자의 연결 한도를 넘겼습니다.")
-            with connect(client, SHARED, web("dev2")) as socket:
-                _, error = subscribe(socket, run_id)
-                assert error == {
-                    "type": "error",
-                    "code": "subscription_unavailable",
-                    "retryable": False,
-                }
-                assert socket.receive()["type"] == "websocket.close"
-            unsubscribe(*watchers.pop())
+            # 종료 프레임을 받은 뒤에도 ASGI의 finally에서 연결 수를 정리 중일 수 있다.
+            # 여덟 번째 세션까지 닫고 나서 남은 일곱 연결과 함께 빈자리 하나를 재사용한다.
+            with connect(client, SHARED, web()) as last:
+                last_ids, _ = snapshot(last, run_id, "waiting_clarification")
+                with pytest.raises(WebSocketDisconnect) as blocked, connect(client, SHARED, web()):
+                    pytest.fail("한 소유자의 연결 한도를 넘겼습니다.")
+                assert blocked.value.code == 1013
+                with connect(client, SHARED, web("dev2")) as socket:
+                    _, error = subscribe(socket, run_id)
+                    assert error == {
+                        "type": "error",
+                        "code": "subscription_unavailable",
+                        "retryable": False,
+                    }
+                    assert socket.receive()["type"] == "websocket.close"
+                unsubscribe(last, last_ids)
             with connect(client, SHARED, web()) as replacement:
                 ids, _ = snapshot(replacement, run_id, "waiting_clarification")
                 unsubscribe(replacement, ids)

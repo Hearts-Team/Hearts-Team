@@ -109,6 +109,39 @@ def test_plan_dependency_alternative_and_restart(monkeypatch):
     asyncio.run(scenario())
 
 
+def test_plan_tools_are_scoped_and_bad_names_can_be_repaired(monkeypatch):
+    from langchain_core.utils.function_calling import convert_to_openai_tool
+
+    from app.runtime import planner
+
+    def offered(bound):
+        schema = convert_to_openai_tool(bound)["function"]["parameters"]
+        return schema["properties"]["steps"]["items"]["properties"]["tool"]["enum"]
+
+    first = planner.plan_for({"lookup": reader(lookup), "submit": submit_spec([])})
+    second = planner.plan_for({"old_index": reader(old_index)})
+    assert offered(first) == ["lookup", "submit"]
+    assert offered(second) == ["old_index"]
+
+    async def scenario():
+        model = script(
+            plan(step("확인", "bad-private-name")),
+            plan(step("확인", "lookup"), ident="correct"),
+            [call("lookup", "read")],
+            "확인했어요",
+        )
+        use(monkeypatch, model, reader(lookup))
+        run = start(checkpoint.memory_storage())
+        await run.worker
+        correction = model.ainvoke.await_args_list[1].args[0][-1].text
+        assert "lookup" in correction and "bad-private-name" not in correction
+        assert "submit" not in correction and "old_index" not in correction
+        assert run.result.status == "completed" and run.trace.tool_calls == 1
+        assert "성공" in run.view().task_preview.fields[0].value
+
+    asyncio.run(scenario())
+
+
 def test_lookup_fallback_cannot_erase_unfinished_work(monkeypatch):
     sent = []
     first = step("조회", "old_index")
