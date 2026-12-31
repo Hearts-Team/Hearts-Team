@@ -2494,6 +2494,8 @@ $("#settings").onclick = () => {
     if (config.team_usage) usageButton("팀 API 키 사용량", "/runs/usage/team?days=");
     append(panel, "button", "Gmail 새 메일 →", "outline keys-link").onclick = openGmail;
   } else if (config.developer_keys) {
+    append(panel, "button", "Iris 대시보드 →", "outline keys-link").onclick = () =>
+      location.assign("https://admin.heyiris.xyz/");
     usageButton("팀 API 키 사용량", "/developer/keys?usage_days=");
     append(panel, "button", "팀 API 키 관리 →", "outline keys-link").onclick = openKeys;
   }

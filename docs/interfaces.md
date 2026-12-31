@@ -881,6 +881,21 @@ LangChain이 반환하는 `input_tokens`에는 캐시 토큰이 포함됩니다.
 - `known_cost_usd`는 확인된 비용 합계, `unpriced_requests`는 비용 미확인 전송 수입니다. 비용 미확인 건이 있으면 `estimated_cost_usd`와 `cache_savings_usd`는 `null`입니다. [사후 정산](development.md#미결-비용-정산)으로 비용을 확인해도 토큰 누락 건수는 그대로이며, 토큰이나 캐시 내역을 모르면 `cache_savings_usd`는 계속 `null`입니다. [전송별 예상 비용](#캐시-적용-비용-계산)은 실제 청구액과 차이가 날 수 있습니다.
 - 키 없는 관리자·로컬 실행, 독립 배치와 Gateway를 통과하지 않는 임베딩·전화·음성 합성·외부 도구 비용은 제외합니다.
 
+### Iris 관리자 대시보드
+
+`https://admin.heyiris.xyz/`에서 [Cloudflare Access와 서버의 이메일 검증](dashboard-access.md)을 통과한 관리자만 사용합니다. 전용 Nginx가 API 경로의 `/admin`을 떼고 전달합니다. [집계와 검토 규격](dashboard-records.md) · [CloudWatch 범위와 설정](dashboard-aws.md)
+
+| 외부 경로 | 제공 기능 |
+| --- | --- |
+| `GET /admin/runs/dashboard` | 동의한 실행을 기간과 조건별로 집계합니다. 요청 본문 없이 단계, 경로, 상태, 검토, 분석 기준별 통계와 실행 ID 목록을 반환합니다. |
+| `POST /admin/runs/records/search` | 기존 `GET /admin/runs/records`의 조건을 JSON 본문으로 받아 조회합니다. 검색어를 URL에 넣지 않습니다. |
+| `GET /admin/runs/records/{run_id}` | 열람 이력을 남기고 저장된 순서대로 해당 실행의 이벤트를 반환합니다. |
+| `POST /admin/runs/records/{run_id}/review` | 구조화된 검토를 메모로 추가합니다. 성공 시 204, 기록이 없거나 만료되었으면 404입니다. 자유 메모는 기존 `/note` 경로를 사용합니다. |
+| `GET /admin/runs/metrics` | 서버 전체의 익명 통계와 단계별 지연 시간입니다. 상세 실행 필터가 적용되지 않습니다. |
+| `GET /admin/runs/dashboard/usage` | 모델 사용량, 비용과 설정된 예산을 반환합니다. 키별 집계에 ID와 이름을 포함하지 않습니다. |
+| `GET /admin/developer/answer-reports` | 최근 30일 이내 미처리 신고를 50건까지 조회합니다. |
+| `GET /admin/runs/dashboard/aws` | 서버가 허용한 리소스 지표와 진단 이벤트 표본을 분리해 반환합니다. 설정이 꺼졌거나 권한이 없을 때는 상태를 표시합니다. |
+
 ### 기능별 병목 조회
 
 `GET /runs/metrics?days=7`은 팀 전체 실행을 단계별로 합산한 결과입니다. [읽는 방법과 계산 기준](team-metrics.md)

@@ -29,6 +29,7 @@ from app.contracts import Scope
 from app.contracts.files import FileSupport
 from app.contracts.interfaces import WidgetProvider
 from app.contracts.mobile_use import MobileConfig
+from app.core import dashboard_access, dashboard_aws
 from app.core.config import (
     BROWSER_TIMEOUT,
     MAX_BROWSER_MODEL_CALLS,
@@ -82,6 +83,7 @@ from app.runtime.demo import get_schedule
 from app.runtime.graph import ACTION_PROMPTS, READ_PROMPTS
 from app.runtime.router import (
     check_router,
+    dashboard_router,
     lifespan,
     mobile_router,
     router,
@@ -185,6 +187,7 @@ def install_playground(
     if settings and settings.result_url:
         app.post(RESULT_PATH, include_in_schema=False)(app.state.phone.receive)
     trusted = shared_access() if shared else None
+    dashboard = dashboard_access.DashboardAccess() if shared else None
     engine = key_database() if shared else None
     app.state.person_of = KeyPeople(engine) if engine is not None else None
     admin = os.getenv("DEVELOPER_KEYS_ADMIN", "").strip() if engine is not None else ""
@@ -209,7 +212,10 @@ def install_playground(
         install_team_usage(app, engine)
         if admin:
             install_key_management(app, engine)
+        if admin or (dashboard and dashboard.keys is not None):
             app.include_router(answer_reports.admin)
+        app.include_router(dashboard_aws.router)
+        app.include_router(dashboard_router)
 
         @app.exception_handler(SQLAlchemyError)
         async def database_error(request: Request, exc: SQLAlchemyError):
@@ -245,6 +251,8 @@ def install_playground(
     async def private_input(request: Request, exc: RequestValidationError):
         if request.url.path in (
             "/api/answer-reports",
+            "/runs/records/search",
+            "/api/runs/records/search",
             "/api/account",
             "/runs/read",
             "/runs/tools",
@@ -427,7 +435,43 @@ def install_playground(
 
     @app.middleware("http")
     async def check_access(request: Request, call_next):
-        if (
+        is_dashboard = request.headers.get("host") == dashboard_access.HOST
+        if is_dashboard:
+            if not dashboard or not dashboard_access.permitted(request):
+                return JSONResponse(
+                    {"detail": "대시보드 경로가 아닙니다."},
+                    404,
+                    headers={"Cache-Control": "no-store"},
+                )
+            actor = await run_in_threadpool(dashboard.authenticate, request)
+            if not actor:
+                return JSONResponse(
+                    {"detail": "Cloudflare Access 인증이 필요합니다."},
+                    403,
+                    headers={"Cache-Control": "no-store"},
+                )
+            request.state.can_view_dashboard = True
+            request.state.can_manage_keys = False
+            request.state.can_view_metrics = True
+            request.state.scope = scope_for("dashboard", actor)
+            try:
+                response = await call_next(request)
+            except SQLAlchemyError:
+                response = unavailable()
+            response.headers["Content-Security-Policy"] = (
+                "default-src 'none'; script-src 'self'; style-src 'self'; "
+                "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; "
+                "base-uri 'none'; form-action 'self'"
+            )
+            response.headers["Referrer-Policy"] = "no-referrer"
+            response.headers["X-Content-Type-Options"] = "nosniff"
+        elif os.path.normpath("/" + request.scope["path"].lstrip("/")).startswith("/dashboard"):
+            return JSONResponse(
+                {"detail": "전용 관리자 주소를 사용하세요."},
+                403,
+                headers={"Cache-Control": "no-store"},
+            )
+        elif (
             settings
             and settings.result_url
             and request.scope["path"] == RESULT_PATH
@@ -435,16 +479,16 @@ def install_playground(
         ):
             # 이 단일 경로만 KAT 전용 인증을 거치며 일반 세션을 생성하지 않는다.
             return await call_next(request)
-        if (
+        elif (
             app.state.gmail_mail
             and request.scope["path"] == gmail_mail.PUSH_PATH
             and request.method == "POST"
         ):
             # Google이 서명한 토큰을 경로 안에서 확인한다.
             return await call_next(request)
-        if shared and request.scope["path"] == "/health" and request.method == "GET":
+        elif shared and request.scope["path"] == "/health" and request.method == "GET":
             return await call_next(request)
-        if trusted is not None:
+        elif trusted is not None:
             try:
                 response = await shared_request(request, call_next)
             except SQLAlchemyError:

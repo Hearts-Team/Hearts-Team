@@ -1,0 +1,64 @@
+# /etc/nginx/conf.d/hearts-dashboard.conf
+# Cloudflare Tunnel의 admin.heyiris.xyz만 이 루프백 포트로 연결한다.
+server {
+    listen 127.0.0.1:8789 default_server;
+    server_name _;
+    access_log off;
+    error_log /dev/null crit;
+    large_client_header_buffers 4 32k;
+    return 404;
+}
+
+server {
+    listen 127.0.0.1:8789;
+    server_name admin.heyiris.xyz;
+    if ($http_host != admin.heyiris.xyz) { return 404; }
+
+    access_log off;
+    error_log /dev/null crit;
+    client_max_body_size 64k;
+    client_body_buffer_size 64k;
+    large_client_header_buffers 4 32k;
+    proxy_http_version 1.1;
+    proxy_buffering off;
+    proxy_cache off;
+    proxy_hide_header Set-Cookie;
+    proxy_set_header Connection "";
+    proxy_set_header Host admin.heyiris.xyz;
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    include /etc/nginx/hearts-proxy-key.conf;
+
+    # Cf-Access-Jwt-Assertion은 그대로 전달하고 서버가 서명과 앱, 계정을 검증한다.
+    # location에서 proxy_set_header를 다시 쓰면 위 설정도 상속되지 않는다.
+    proxy_set_header Cf-Access-Authenticated-User-Email "";
+    proxy_set_header X-Hearts-User "";
+    proxy_set_header X-API-Key "";
+    proxy_set_header Cookie "";
+    proxy_set_header Authorization "";
+
+    location = / {
+        limit_except GET { deny all; }
+        proxy_pass http://127.0.0.1:8000/dashboard/index.html;
+    }
+
+    location ~ "^/(?:index[.]html|dashboard[.]css|(?:dashboard|analysis|shared|trace|cloud|operations)[.]js)$" {
+        limit_except GET { deny all; }
+        rewrite ^/(.*)$ /dashboard/$1 break;
+        proxy_pass http://127.0.0.1:8000;
+    }
+
+    location ~ "^/admin/(?:runs/(?:dashboard(?:/aws|/usage)?|metrics|records/[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})|developer/answer-reports)$" {
+        limit_except GET { deny all; }
+        rewrite ^/admin(/.*)$ $1 break;
+        proxy_pass http://127.0.0.1:8000;
+    }
+
+    location ~ "^/admin/runs/records/(?:search|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}/(?:note|review))$" {
+        limit_except POST { deny all; }
+        rewrite ^/admin(/.*)$ $1 break;
+        proxy_pass http://127.0.0.1:8000;
+    }
+
+    location / { return 404; }
+}

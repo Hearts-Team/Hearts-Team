@@ -92,7 +92,8 @@ def require_admin(request: Request) -> None:
 
 @admin.get("")
 async def inbox(request: Request, response: Response):
-    require_admin(request)
+    if getattr(request.state, "can_view_dashboard", False) is not True:
+        require_admin(request)
     response.headers["Cache-Control"] = "no-store"
     try:
         async with pool(request).connection() as conn:

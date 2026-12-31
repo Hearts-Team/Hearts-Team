@@ -1,0 +1,31 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Read CloudWatch telemetry for the Hearts development dashboard in Seoul
+Parameters:
+  HostRoleName:
+    Type: String
+    AllowedPattern: '^hearts-dev-HostRole-[a-zA-Z0-9]+$'
+    MaxLength: 64
+    Description: Physical name of the existing HostRole in the hearts-dev stack
+Resources:
+  DashboardRead:
+    Type: AWS::IAM::RolePolicy
+    Properties:
+      RoleName:
+        Ref: HostRoleName
+      PolicyName: ReadHeartsDevDashboard
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: ReadSeoulMetrics
+            Effect: Allow
+            Action: cloudwatch:GetMetricData
+            # GetMetricData has no resource-level permissions.
+            Resource: '*'
+            Condition:
+              StringEquals:
+                aws:RequestedRegion: ap-northeast-2
+          - Sid: ReadRuntimeEvents
+            Effect: Allow
+            Action: logs:FilterLogEvents
+            Resource:
+              Fn::Sub: 'arn:${AWS::Partition}:logs:ap-northeast-2:${AWS::AccountId}:log-group:/hearts/dev/runtime:*'

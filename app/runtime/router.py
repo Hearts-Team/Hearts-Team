@@ -100,6 +100,7 @@ from .checkpoint import (
     queue_identity,
     runtime_owner,
 )
+from .dashboard import DashboardFilter, Review, aggregate, review_record
 from .file_tools import NO_TEXT
 from .queue.commands import Rejected
 from .queue.receipts import Intake, Status
@@ -162,6 +163,7 @@ async def lifespan(app: FastAPI):
 
 
 router = APIRouter(prefix="/runs", tags=["Agent Loop"])
+dashboard_router = APIRouter(prefix="/runs", include_in_schema=False)
 check_router = APIRouter(tags=["Agent Loop"])
 mobile_router = APIRouter(prefix="/runs", tags=["Mobile Use"])
 
@@ -1200,28 +1202,71 @@ class RecordNote(BaseModel):
     text: str = Field(min_length=1, max_length=2000)
 
 
-def _operator_records(request: Request, response: Response) -> RunRecords:
-    if not getattr(request.state, "can_manage_keys", False):
-        raise HTTPException(403, "관리자 권한이 필요합니다.")
-    response.headers["Cache-Control"] = "no-store"
-    return _records(request)
+def _record_access(*permissions: Literal["can_manage_keys", "can_view_dashboard"]):
+    def authorized(request: Request, response: Response) -> RunRecords:
+        if not any(getattr(request.state, name, False) is True for name in permissions):
+            raise HTTPException(403, "관리자 권한이 필요합니다.")
+        response.headers["Cache-Control"] = "no-store"
+        return _records(request)
+
+    return authorized
 
 
-OperatorRecords = Annotated[RunRecords, Depends(_operator_records)]
+# 기존 CLI의 검색 경로와 전용 호스트의 조회 권한을 분리한다.
+OperatorRecords = Annotated[RunRecords, Depends(_record_access("can_manage_keys"))]
+DashboardRecords = Annotated[RunRecords, Depends(_record_access("can_view_dashboard"))]
+DetailRecords = Annotated[
+    RunRecords, Depends(_record_access("can_manage_keys", "can_view_dashboard"))
+]
 
 
-@router.get("/records", include_in_schema=False)
-async def search_records(
-    request: Request, records: OperatorRecords, wanted: Annotated[RecordFilter, Query()]
+@dashboard_router.get("/dashboard")
+async def read_dashboard(
+    request: Request, records: DashboardRecords, wanted: Annotated[DashboardFilter, Query()]
 ):
+    try:
+        async with request.state.storage.store.conn.connection() as conn:
+            return await aggregate(conn, wanted, actor=request.state.scope.user_id)
+    except (DatabaseError, PoolTimeout):
+        raise HTTPException(503, "사용 기록을 집계하지 못했습니다.") from None
+
+
+@dashboard_router.post("/records/{run_id}/review", status_code=204)
+async def review_run(
+    request: Request, records: DashboardRecords, run_id: UUID, review: Review
+) -> Response:
+    try:
+        async with request.state.storage.store.conn.connection() as conn:
+            found = await review_record(conn, run_id, review, actor=request.state.scope.user_id)
+    except (DatabaseError, PoolTimeout):
+        raise HTTPException(503, "검토 결과를 저장하지 못했습니다.") from None
+    if not found:
+        raise HTTPException(404, "사용 기록이 없거나 만료되었습니다.")
+    return Response(status_code=204, headers={"Cache-Control": "no-store"})
+
+
+async def _find_records(request: Request, records: RunRecords, wanted: RecordFilter):
     try:
         return await records.search(wanted, actor=request.state.scope.user_id)
     except (DatabaseError, PoolTimeout):
         raise HTTPException(503, "사용 기록을 불러오지 못했습니다.") from None
 
 
+@router.get("/records", include_in_schema=False)
+async def search_records(
+    request: Request, records: OperatorRecords, wanted: Annotated[RecordFilter, Query()]
+):
+    return await _find_records(request, records, wanted)
+
+
+@dashboard_router.post("/records/search")
+async def search_records_body(request: Request, records: DashboardRecords, wanted: RecordFilter):
+    """관리자 화면에서는 검색 문구와 연결 키를 URL에 넣지 않는다."""
+    return await _find_records(request, records, wanted)
+
+
 @router.get("/records/{run_id}", include_in_schema=False)
-async def read_record(request: Request, records: OperatorRecords, run_id: UUID):
+async def read_record(request: Request, records: DetailRecords, run_id: UUID):
     try:
         rows = await records.read(run_id, actor=request.state.scope.user_id)
     except (DatabaseError, PoolTimeout):
@@ -1232,7 +1277,7 @@ async def read_record(request: Request, records: OperatorRecords, run_id: UUID):
 
 
 @router.post("/records/{run_id}/note", status_code=204, include_in_schema=False)
-async def note_record(records: OperatorRecords, run_id: UUID, note: RecordNote) -> Response:
+async def note_record(records: DetailRecords, run_id: UUID, note: RecordNote) -> Response:
     try:
         found = await records.annotate(run_id, note.text)
     except (DatabaseError, PoolTimeout):
