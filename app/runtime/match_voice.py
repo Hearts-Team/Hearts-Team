@@ -3,6 +3,7 @@
 import asyncio
 import time
 from contextlib import aclosing
+from typing import Literal
 from uuid import UUID
 
 import anyio
@@ -13,6 +14,8 @@ from app.memory.match import blocked, compose, focus, opening, script
 from app.memory.match_store import Match, MatchStore
 
 from .live_voice import Conversation, _line, _receive
+
+Voice = Literal["noeul", "sandeul"]
 
 
 def initial_input(state: Match) -> list[dict]:
@@ -194,7 +197,7 @@ class Interview:
                 )
                 last = now
 
-    async def run(self, sdp: str, key: str):
+    async def run(self, sdp: str, key: str, *, voice: Voice):
         state = self.state
         connection = state.connection
         worker = asyncio.create_task(self.prepare())
@@ -210,7 +213,7 @@ class Interview:
                         instructions=script(
                             state.agent, state.language, state.remaining(time.time())
                         ),
-                        audio={"output": {"voice": "noeul"}},
+                        audio={"output": {"voice": voice}},
                         delegation={"type": "client"},
                         client={
                             "data_channel": {

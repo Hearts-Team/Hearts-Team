@@ -194,7 +194,8 @@ def test_abort_and_discard(service):
 
 @pytest.mark.runtime_db
 @pytest.mark.parametrize("platform", ["ios", "android"])
-def test_webrtc_wire_to_prepared_review(service, transport, monkeypatch, platform):
+@pytest.mark.parametrize("selection", [{}, {"voice": "sandeul"}])
+def test_webrtc_wire_to_prepared_review(service, transport, monkeypatch, platform, selection):
     client, scope = service
     client.headers["X-Hearts-Platform"] = platform
     assert client.get("/api/config").json()["match"] == match.SUPPORT
@@ -202,6 +203,10 @@ def test_webrtc_wire_to_prepared_review(service, transport, monkeypatch, platfor
     assert (
         client.post(base + "/voice", json=offer() | {"sdp": "v=0\r\nm=video 0"}).status_code == 422
     )
+    for value in ("custom-id", {"id": "unlisted"}, None):
+        assert client.post(base + "/voice", json=offer() | {"voice": value}).status_code == 422
+    assert not transport.requests
+    assert stored(client, scope).connections == 0
     transport.emit("session.started")
     transport.emit("session.output_transcript.delta", delta="취미는요?")
     transport.emit("session.input_transcript.delta", delta=ANSWER)
@@ -210,13 +215,16 @@ def test_webrtc_wire_to_prepared_review(service, transport, monkeypatch, platfor
     monkeypatch.setattr(
         Match, "remaining", lambda self, now: 0 if self.draft.facts else original(self, now)
     )
-    result = client.post(base + "/voice", json=offer()).raise_for_status()
+    result = client.post(base + "/voice", json=offer() | selection).raise_for_status()
     events = [json.loads(line) for line in result.iter_lines()]
     assert events[0] == {"type": "answer", "sdp": "answer"}
     assert any(e["type"] == "user" for e in events)
     assert events[-2]["type"] == "verdict" and events[-2]["together"]
     assert stored(client, scope).draft.facts[0].quote == "수채화"
     assert transport.requests[0]["session"]["store"] is False
+    assert transport.requests[0]["session"]["audio"]["output"]["voice"] == selection.get(
+        "voice", "noeul"
+    )
     assert transport.requests[0]["session"]["model"] == "gpt-live-1.2"
     (greeting,) = transport.requests[0]["session"]["input"]
     assert greeting["role"] == "developer"
