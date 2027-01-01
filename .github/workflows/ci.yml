@@ -40,7 +40,6 @@ jobs:
       runtime_db: ${{ steps.scope.outputs.runtime_db }}
       runtime_queue_db: ${{ steps.scope.outputs.runtime_queue_db }}
       booking_phone: ${{ steps.scope.outputs.booking_phone }}
-      playground_ui: ${{ steps.scope.outputs.playground_ui }}
       browser_agent_ui: ${{ steps.scope.outputs.browser_agent_ui }}
       browser_orders_ui: ${{ steps.scope.outputs.browser_orders_ui }}
       memory_db_passed: ${{ steps.reuse.outputs.memory_db_passed }}
@@ -266,13 +265,13 @@ jobs:
             tests.runtime.test_booking_inbox tests.runtime.test_booking_registry \
             tests.runtime.test_inbox_journey
 
+  # Playground UI는 모든 PR에서 건너뛰고 dev·main 머지/배포 전(및 수동 실행)에만 실행한다.
   playground-ui:
     name: Playground UI
     needs: plan
     if: >-
-      (github.event_name == 'pull_request' && needs.plan.outputs.playground_ui != 'false') ||
-      (github.event_name != 'pull_request' &&
-       (needs.plan.outputs.run_id == '' || needs.plan.outputs.playground_ui_passed != 'true'))
+      github.event_name != 'pull_request' &&
+      (needs.plan.outputs.run_id == '' || needs.plan.outputs.playground_ui_passed != 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
