@@ -1803,3 +1803,148 @@ dialog::backdrop {
     max-width: 188px;
   }
 }
+
+/* 진단을 열어도 원문은 운영자가 직접 요청할 때만 가져온다. */
+body:not(.inspect-enabled) [data-inspect] {
+  display: none;
+}
+#inspect-options:not([hidden]) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 16px 0;
+  margin-bottom: 16px;
+  border-block: 1px solid var(--line);
+}
+#inspect-options h2 {
+  font-size: 15px;
+}
+#inspect-options p {
+  font-size: 13px;
+  color: var(--muted);
+  margin: 3px 0;
+}
+#inspect-open {
+  color: var(--action);
+  background: #f4f8ff;
+  border-color: #b6c9f1;
+}
+#inspect-body {
+  margin-top: 12px;
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--line);
+}
+.inspect-top h3 {
+  margin: 0;
+}
+.inspect-top small {
+  display: inline-block;
+  margin-left: 6px;
+}
+.inspect-content {
+  max-height: min(59dvh, 620px);
+  overflow: auto;
+  scrollbar-gutter: stable;
+  overscroll-behavior: contain;
+  padding-right: 5px;
+}
+.inspect-match {
+  font-size: 13px;
+  padding: 8px 12px;
+  background: #f2f6fd;
+  border-left: 3px solid #839bbd;
+}
+.inspect-match[data-match="exact"] {
+  border-color: var(--action);
+  color: var(--action);
+}
+.inspect-row {
+  border-top: 1px solid var(--line);
+  min-width: 0;
+}
+.inspect-row > summary {
+  display: grid;
+  grid-template-columns: 16px 26px minmax(0, 1fr) auto;
+  gap: 5px;
+  align-items: center;
+  padding: 10px 6px;
+  list-style: none;
+  overflow-wrap: anywhere;
+}
+.inspect-row > summary::-webkit-details-marker {
+  display: none;
+}
+.inspect-row > summary::before {
+  content: "";
+  border: solid var(--muted);
+  border-width: 0 1.5px 1.5px 0;
+  width: 6px;
+  height: 6px;
+  transform: rotate(-45deg);
+}
+.inspect-row[open] > summary::before {
+  transform: rotate(45deg);
+}
+.inspect-row > summary span {
+  color: var(--muted);
+}
+.inspect-row > summary:hover,
+.inspect-row.is-match > summary {
+  background: #edf4ff;
+}
+.inspect-row.is-match > summary strong {
+  color: var(--action);
+}
+.inspect-row .inspect-body {
+  padding: 0 8px 10px 42px;
+  overflow-wrap: anywhere;
+}
+.inspect-body pre {
+  margin: 4px 0 12px;
+  line-height: 1.55;
+  font-size: 13px;
+  max-height: 310px;
+  overflow: auto;
+}
+.inspect-field > b,
+.inspect-fold > summary {
+  font-size: 13px;
+  font-weight: 600;
+}
+.inspect-fold > summary {
+  color: var(--action);
+  padding: 6px 0;
+}
+.inspect-turn {
+  margin: 6px 0;
+}
+.inspect-event {
+  margin: 2px 0 12px;
+}
+.diag-summary [data-inspect] {
+  margin-left: 7px;
+}
+@media (max-width: 700px) {
+  .inspect-row > summary {
+    grid-template-columns: 12px 22px minmax(0, 1fr);
+  }
+  .inspect-row > summary small {
+    grid-column: 3;
+  }
+  .inspect-row .inspect-body {
+    padding-left: 5px;
+  }
+  .inspect-content {
+    max-height: 52dvh;
+  }
+  .trace-title .controls {
+    gap: 5px;
+  }
+  #inspect-open,
+  #inspect-settings {
+    font-size: 13px;
+    padding: 6px 8px;
+  }
+}

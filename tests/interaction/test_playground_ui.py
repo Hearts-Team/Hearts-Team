@@ -2580,6 +2580,7 @@ def test_key_usage_dialog(playground, viewer, team, path):
     personal = page.get_by_role("button", name="내 API 키 사용량")
     shared = page.get_by_role("button", name="팀 API 키 사용량")
     expect(personal).to_have_count(int(not admin))
+    expect(page.get_by_role("button", name="개선용 사용 기록")).to_have_count(int(not admin))
     expect(shared).to_have_count(int(viewer != "member"))
     expect(page.get_by_role("button", name="팀 API 키 관리")).to_have_count(int(admin))
     with page.expect_request(origin + path + "30") as request:
@@ -3032,6 +3033,98 @@ def test_metrics_fits_a_phone_without_widening_other_dialogs(playground):
     page.locator("#close").click()
     page.locator("#settings").click()
     assert page.locator("dialog").bounding_box()["width"] == 580
+
+
+@pytest.fixture
+def web_record_consent(playground):
+    page, _, _ = playground
+    calls, replies = [], []
+    config = dict(
+        default_mode="mock", shared=True, web_session=True, tools=[], memory_enabled=False
+    )
+
+    def respond(route):
+        request = route.request
+        calls.append((request.method, request.post_data_json if request.post_data else None))
+        route.fulfill(**replies.pop(0))
+
+    page.route("**/config", lambda route: route.fulfill(json=config))
+    page.route("https://playground.example.invalid/runs/record-consent", respond)
+    page.reload()
+    page.locator("#connection.ready").wait_for()
+    page.locator("#settings").click()
+    assert calls == []
+    return page, calls, replies
+
+
+def test_web_record_consent_requires_choice_and_confirmed_withdrawal(web_record_consent):
+    from playwright.sync_api import expect
+
+    page, calls, replies = web_record_consent
+    off = dict(json={"agreed": False, "decided_at": None})
+    on = dict(json={"agreed": True, "decided_at": "2026-12-28T01:00:00Z"})
+    replies.extend(
+        [off, off, on, dict(json={"agreed": False, "decided_at": "2026-12-29T01:00:00Z"})]
+    )
+    opener = page.get_by_role("button", name="개선용 사용 기록")
+    opener.click()
+    panel = page.get_by_role("dialog", name="개선용 사용 기록")
+    expect(panel).to_contain_text("미선택")
+    for text in ("웹 Playground", "Mock", "앱·API", "운영자", "민감정보", "30일", "불이익 없이"):
+        expect(panel).to_contain_text(text)
+    assert panel.evaluate("el => el.scrollWidth <= el.clientWidth")
+    panel.get_by_role("button", name="선택하지 않고 닫기").click()
+    expect(panel).to_be_hidden()
+    assert calls == [("GET", None)]
+
+    page.locator("#settings").click()
+    opener.click()
+    panel.get_by_role("button", name="동의하기").click()
+    expect(panel).to_contain_text("동의함")
+    withdraw = panel.get_by_role("button", name="동의 철회")
+    confirmations = []
+
+    def confirm(dialog):
+        confirmations.append(dialog.message)
+        if len(confirmations) == 1:
+            dialog.dismiss()
+        else:
+            dialog.accept()
+
+    page.on("dialog", confirm)
+    withdraw.click()
+    assert "즉시 삭제" in confirmations[0] and "되돌릴 수 없습니다" in confirmations[0]
+    assert calls == [("GET", None), ("GET", None), ("PUT", {"agreed": True})]
+    withdraw.click()
+    expect(panel).to_contain_text("삭제했습니다")
+    expect(withdraw).to_have_count(0)
+    assert calls[3:] == [("PUT", {"agreed": False})]
+
+
+def test_web_record_consent_rechecks_uncertain_save_without_resubmitting(web_record_consent):
+    from playwright.sync_api import expect
+
+    page, calls, replies = web_record_consent
+    replies.extend(
+        [
+            dict(status=404, json={"detail": "unavailable"}),
+            dict(json={"agreed": False, "decided_at": None}),
+            dict(status=503, json={"detail": "private-error"}),
+            dict(json={"agreed": True, "decided_at": "2026-12-28T01:00:00Z"}),
+        ]
+    )
+    page.get_by_role("button", name="개선용 사용 기록").click()
+    panel = page.get_by_role("dialog")
+    expect(panel).to_contain_text("지원하지 않습니다")
+    expect(panel.get_by_role("button", name="동의하기")).to_have_count(0)
+    retry = panel.get_by_role("button", name="다시 조회")
+    retry.click()
+    panel.get_by_role("button", name="동의하기").click()
+    expect(panel).to_contain_text("저장 결과를 확인하지 못했습니다")
+    expect(panel).not_to_contain_text("private-error")
+    retry.click()
+    expect(panel).to_contain_text("동의함")
+    assert calls == [("GET", None), ("GET", None), ("PUT", {"agreed": True}), ("GET", None)]
 
 
 def test_new_gmail_is_listed_as_plain_text(playground):
