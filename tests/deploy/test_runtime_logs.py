@@ -10,9 +10,11 @@ from uuid import uuid4
 
 import pytest
 
-from app.contracts import Scope
+from app.contracts import Scope, Task
+from app.core import dashboard_aws
 from app.core import logging as events
 from app.runtime import runs
+from app.runtime.trace import RunTrace
 from deploy import runtime_logs as ship
 
 PREFIX = b"2026-01-02T03:04:05.123456789Z INFO:     "
@@ -56,6 +58,48 @@ def test_allowlist_tracks_app_schema():
         "model_id": events._MODELS | {"other"},
         "error_code": events._CODES | {"unknown", "other"},
     }
+
+
+@pytest.mark.parametrize(
+    "cause,model_code,expected",
+    [
+        (("model", "handoff"), None, "model_handoff"),
+        (("device", "receipt_unknown"), None, "device_receipt_unknown"),
+        (("device", "empty_screen"), None, "device_empty_screen"),
+        (("server", "handoff"), None, "server_handoff"),
+        (("server", "sensitive_screen"), None, "server_sensitive_screen"),
+        (("server", "wrong_action"), None, "server_wrong_action"),
+        (("server", "unknown_target"), None, "server_unknown_target"),
+        (("server", "repeated_action"), None, "server_repeated_action"),
+        (("server", "validation_failed"), None, "server_validation_failed"),
+        (("system", "no_decision"), None, "system_no_decision"),
+        (("system", "command_limit"), None, "system_command_limit"),
+        (("system", "model_error"), None, "system_model_error"),
+        (("system", "time_limit"), None, "system_time_limit"),
+        (("system", "time_limit"), "MODEL_UNAVAILABLE", "system_time_limit"),
+        (("system", "budget_exceeded"), "BUDGET_EXCEEDED", "BUDGET_EXCEEDED"),
+        (("external", "model_unavailable"), "MODEL_UNAVAILABLE", "MODEL_UNAVAILABLE"),
+        (("model", "synthetic-private"), None, "unknown"),
+        (None, None, "unknown"),
+    ],
+)
+def test_task_failure_code_only_in_diagnostics(cause, model_code, expected, caplog, monkeypatch):
+    monkeypatch.delenv("HEARTS_LOG_KEY_ID", raising=False)
+    scope = Scope(user_id=uuid4(), assistant_id=uuid4())
+    task = Task(task_id=uuid4(), scope=scope, source="user", goal="synthetic-private")
+    public = []
+    trace = RunTrace(task, public.append)
+    trace.termination = cause
+    trace.model_failure_code = model_code
+    trace.finish(failure="synthetic-private")
+
+    assert public[-1].failure == "synthetic-private" and public[-1].failure_code == model_code
+    assert "synthetic-private" not in caplog.text
+    sent = [ship.parse(line) for line in log_lines(caplog)]
+    assert all(sent)
+    (end,) = [body for _, body in sent if json.loads(body)["status"] == "failed"]
+    event = dashboard_aws._event(end, dashboard_aws._Query(run_id=trace.run_id, errors_only=True))
+    assert event["stage"] == "task" and event["error_code"] == expected
 
 
 def test_privacy_boundary(record):

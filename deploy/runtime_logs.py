@@ -57,7 +57,11 @@ LABELS = {
             "OPENAI_THROTTLED QUEUE_TIMEOUT RETRY_EXHAUSTED SAVE_FAILED CLEANUP_FAILED STEP_STOP "
             "TIMEOUT background daily invalid_estimate key_daily ledger_unavailable other "
             "period_changed policy_unavailable reservation_mismatch run unknown "
-            "unknown_price_or_limit user_daily"
+            "unknown_price_or_limit user_daily "
+            "model_handoff device_receipt_unknown device_empty_screen server_sensitive_screen "
+            "server_unknown_target server_wrong_action server_repeated_action "
+            "server_validation_failed server_handoff system_model_error system_no_decision "
+            "system_command_limit system_time_limit"
         ).split()
     ),
 }

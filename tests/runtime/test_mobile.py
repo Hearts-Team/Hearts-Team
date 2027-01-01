@@ -382,6 +382,49 @@ def test_native_guidance_and_partial_outcome(
         assert client.get(path, headers=headers).json()["status"] == "failed"
 
 
+@pytest.mark.parametrize(
+    "receipt,code", [("applied", "model_handoff"), ("unknown", "device_receipt_unknown")]
+)
+def test_tap_without_visible_result(api_client, fixture, monkeypatch, run_logs, receipt, code):
+    client, _, headers = api_client
+    app = "org.example.calculator"
+    fixture["start"]["message"] = "계산기에서 7을 한 번 눌러 줘"
+    fixture["start"]["mobile"].update(platform="android", allowed_apps=[app])
+    turn = fixture["first"]
+    turn["screen"].update(
+        app_key=app,
+        elements=[dict(id="key-seven", role="button", label="7", actions=["tap"])],
+    )
+    message = "입력란의 값을 확인하지 못했어요."
+    tap = mobile_use.Choice(op="tap", target="1", text="", direction="", message="")
+    handoff = mobile_use.Choice(
+        op="handoff", goal_status="blocked", target="", text="", direction="", message=message
+    )
+    plan = AsyncMock(side_effect=[tap, handoff])
+    monkeypatch.setattr(mobile_use.gateway, "structured", plan)
+    monkeypatch.setattr(mobile, "WAIT_SECONDS", 5)
+    path = start(client, headers, fixture)
+
+    def observe():
+        return client.post(path + "/mobile", headers=headers, json=turn).raise_for_status().json()
+
+    command = observe()
+    assert command["op"] == "tap" and command["target"] == "key-seven"
+    turn["previous"] = dict(command_id=command["command_id"], status=receipt)
+    turn["turn_id"] += 1
+    turn["screen"]["screen_rev"] += 1
+    reply = observe()
+    assert reply["kind"] == "handoff" and "command_id" not in reply
+    assert plan.await_count == (2 if receipt == "applied" else 1)
+    if receipt == "applied":
+        assert reply["message"] == message
+    assert client.get(path, headers=headers).json()["status"] == "failed"
+    logs = run_logs()
+    (end,) = [e for e in logs if e["stage"] == "task" and e["status"] == "failed"]
+    assert end["run_id"] == path.rsplit("/", 1)[-1] and end["error_code"] == code
+    assert all(s not in str(logs) for s in (message, "key-seven", app, headers["X-Mobile-Token"]))
+
+
 def test_model_sdk_request(api_client, fixture, api, monkeypatch, run_logs):
     client, _, headers = api_client
     sent, replies = api
@@ -399,7 +442,8 @@ def test_model_sdk_request(api_client, fixture, api, monkeypatch, run_logs):
     assert fixture["start"]["mobile"]["session_id"] not in raw
     assert client.post(path + "/cancel", headers=headers, json={}).json()["status"] == "cancelled"
     logs = run_logs()
-    assert any(e["stage"] == "task" and e["status"] == "cancelled" for e in logs)
+    (end,) = [e for e in logs if e["stage"] == "task" and e["status"] == "cancelled"]
+    assert "error_code" not in end
     assert "6900원" not in str(logs) and headers["X-Mobile-Token"] not in str(logs)
 
 
