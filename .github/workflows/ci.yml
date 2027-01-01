@@ -61,12 +61,15 @@ jobs:
           BEFORE: ${{ github.event.before }}
         run: python3 -I tools/ci_reuse.py
 
-  check:
+  check-core:
+    name: Check core
     needs: plan
     if: needs.plan.outputs.run_id == ''
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
@@ -81,10 +84,51 @@ jobs:
           backup=$!
           failed=0
           uv run --locked pytest -q -n 4 --dist worksteal \
-            -m 'not memory_db and not proactivity_db and not runtime_db and not chromium' || failed=1
+            -m 'not memory_db and not proactivity_db and not runtime_db and not chromium' \
+            --ignore=tests/runtime || failed=1
           wait "$backup" || { failed=1; echo "::error::PostgreSQL backup check failed"; }
           cat "$RUNNER_TEMP/backup.log"
           exit "$failed"
+
+  check-runtime:
+    name: Check runtime
+    needs: plan
+    if: needs.plan.outputs.run_id == ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: python -m pip install uv==0.14.0
+      - run: uv sync --locked --compile-bytecode
+      - name: Run runtime non-DB pytest suite
+        run: |
+          uv run --locked pytest -q -n 4 --dist worksteal \
+            -m 'not memory_db and not proactivity_db and not runtime_db and not chromium' \
+            tests/runtime
+
+  # 브랜치 보호 필수 검사 이름(check)으로 두 분할 잡의 성공을 함께 강제한다.
+  check:
+    needs: [plan, check-core, check-runtime]
+    if: >-
+      always() &&
+      (github.event_name == 'pull_request' || needs.plan.result == 'success') &&
+      needs.plan.outputs.run_id == ''
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify both check shards passed
+        if: always()
+        env:
+          PLAN_RESULT: ${{ needs.plan.result }}
+          CORE_RESULT: ${{ needs.check-core.result }}
+          RUNTIME_RESULT: ${{ needs.check-runtime.result }}
+        run: |
+          test "$PLAN_RESULT" = "success"
+          test "$CORE_RESULT" = "success"
+          test "$RUNTIME_RESULT" = "success"
 
   memory-db:
     name: Memory DB
@@ -127,16 +171,42 @@ jobs:
           python-version: "3.13"
       - run: python -m pip install uv==0.14.0
       - run: uv sync --locked --compile-bytecode
-      - name: Test approval, queue and recovery in a disposable PostgreSQL
+      - name: Test approval, proposals and recovery in a disposable PostgreSQL
         run: |
           report="$RUNNER_TEMP/runtime-db.xml"
           uv run --locked python -m tools.memory_lab db test --workers 4 -- \
-            -m 'runtime_db and not booking_phone_db' tests/runtime --junitxml="$report"
+            -m 'runtime_db and not booking_phone_db' tests/runtime \
+            --ignore=tests/runtime/queue --ignore=tests/runtime/test_playground_queue.py \
+            --junitxml="$report"
           python tools/ci_test_report.py "$report" \
-            tests.runtime.queue tests.runtime.test_notice_proposals \
+            tests.runtime.test_notice_proposals \
             tests.runtime.test_decision_crash tests.runtime.test_retention \
-            tests.runtime.test_playground_queue tests.runtime.test_playground_tools \
+            tests.runtime.test_playground_tools \
             tests.runtime.test_check_store tests.runtime.test_device_delivery
+
+  runtime-queue-db:
+    name: Runtime Queue DB
+    needs: plan
+    if: needs.plan.outputs.run_id == ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: python -m pip install uv==0.14.0
+      - run: uv sync --locked --compile-bytecode
+      - name: Test runtime queue and worker flows in a disposable PostgreSQL
+        run: |
+          report="$RUNNER_TEMP/runtime-queue-db.xml"
+          uv run --locked python -m tools.memory_lab db test --workers 4 -- \
+            -m 'runtime_db and not booking_phone_db' \
+            tests/runtime/queue tests/runtime/test_playground_queue.py --junitxml="$report"
+          python tools/ci_test_report.py "$report" \
+            tests.runtime.queue tests.runtime.test_playground_queue
 
   booking-phone-db:
     name: Booking Phone DB
@@ -173,7 +243,12 @@ jobs:
     if: needs.plan.outputs.run_id == ''
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    steps:
+    env:
+      CHROMIUM_PYTEST_ARGS: --ignore=tests/interaction/computer_use --ignore=tests/integration
+      CHROMIUM_REPORT_GROUPS: >-
+        tests.interaction.test_playground_ui
+        tests.interaction.test_playground_socket_live
+    steps: &chromium-steps
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
@@ -212,18 +287,49 @@ jobs:
           curl -fsSL --retry 3 --max-time 60 -o "$font" \
             https://raw.githubusercontent.com/google/fonts/16680f8688ffcd467d2eb2146a9ce0343404581d/ofl/nanumgothic/NanumGothic-Regular.ttf
           echo "76f45ef4a6bcff344c837c95a7dcc26e017e38b5846d5ae0cdcb5b86be2e2d31  $font" | sha256sum -c
-      - name: Test Playground, computer use and simulated orders in Chromium
+      - name: Run Chromium pytest shard
         env:
           HEARTS_CHROMIUM_TESTS: "1"
         run: |
           report="$RUNNER_TEMP/chromium.xml"
+          read -ra pytest_args <<< "$CHROMIUM_PYTEST_ARGS"
+          read -ra report_groups <<< "$CHROMIUM_REPORT_GROUPS"
           uv run --locked --extra browser pytest -q -n 4 --dist worksteal --max-worker-restart=0 \
-            -m chromium tests/interaction tests/integration --junitxml="$report"
-          python tools/ci_test_report.py "$report" \
-            tests.interaction.test_playground_ui tests.interaction.test_playground_socket_live \
-            tests.interaction.computer_use tests.integration \
-            tests.interaction.computer_use.test_{automatic,chromium,masking,plans,public_search,widgets} \
-            tests.integration.test_real_order_{browser,shop_browser,shop_candidates}
+            -m chromium "${pytest_args[@]}" --junitxml="$report"
+          python tools/ci_test_report.py "$report" "${report_groups[@]}"
+
+  browser-agent-ui:
+    name: Browser Agent UI
+    needs: plan
+    if: needs.plan.outputs.run_id == ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      CHROMIUM_PYTEST_ARGS: tests/interaction/computer_use
+      CHROMIUM_REPORT_GROUPS: >-
+        tests.interaction.computer_use
+        tests.interaction.computer_use.test_automatic
+        tests.interaction.computer_use.test_chromium
+        tests.interaction.computer_use.test_masking
+        tests.interaction.computer_use.test_plans
+        tests.interaction.computer_use.test_public_search
+        tests.interaction.computer_use.test_widgets
+    steps: *chromium-steps
+
+  browser-orders-ui:
+    name: Browser Orders UI
+    needs: plan
+    if: needs.plan.outputs.run_id == ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      CHROMIUM_PYTEST_ARGS: tests/integration
+      CHROMIUM_REPORT_GROUPS: >-
+        tests.integration
+        tests.integration.test_real_order_browser
+        tests.integration.test_real_order_shop_browser
+        tests.integration.test_real_order_shop_candidates
+    steps: *chromium-steps
 
   gitleaks:
     name: Gitleaks
@@ -292,7 +398,9 @@ jobs:
           cache-from: |
             type=gha,scope=hearts-dev-dependencies
             type=gha,scope=hearts-dev
-          cache-to: type=gha,mode=max,scope=hearts-dev
+          # PR에서 쓴 캐시는 다른 PR이나 dev와 공유되지 않아 내보내기(약 38초)를 생략한다.
+          cache-to: >-
+            ${{ github.event_name != 'pull_request' && 'type=gha,mode=max,scope=hearts-dev' || '' }}
       - name: Verify API, isolated browser and PostgreSQL
         run: |
           export POSTGRES_PASSWORD="$(openssl rand -hex 32)"
@@ -400,7 +508,20 @@ jobs:
 
   deploy:
     name: Deploy dev
-    needs: [plan, check, memory-db, runtime-db, booking-phone-db, playground-ui, gitleaks, docker]
+    needs:
+      - plan
+      - check
+      - check-core
+      - check-runtime
+      - memory-db
+      - runtime-db
+      - runtime-queue-db
+      - booking-phone-db
+      - playground-ui
+      - browser-agent-ui
+      - browser-orders-ui
+      - gitleaks
+      - docker
     # A skipped job counts only when the plan proved that the PR already passed it.
     if: >-
       !cancelled() && !failure() &&
@@ -417,11 +538,17 @@ jobs:
       (needs.booking-phone-db.result == 'success' ||
        (needs.booking-phone-db.result == 'skipped' && needs.plan.outputs.run_id != '' &&
         needs.plan.outputs.booking_phone_passed == 'true')) &&
-      ((needs.check.result == 'success' && needs.memory-db.result == 'success' &&
-        needs.runtime-db.result == 'success' && needs.playground-ui.result == 'success') ||
-       (needs.plan.outputs.run_id != '' && needs.check.result == 'skipped' &&
-        needs.memory-db.result == 'skipped' && needs.runtime-db.result == 'skipped' &&
-        needs.playground-ui.result == 'skipped'))
+      ((needs.check.result == 'success' && needs.check-core.result == 'success' &&
+        needs.check-runtime.result == 'success' && needs.memory-db.result == 'success' &&
+        needs.runtime-db.result == 'success' && needs.runtime-queue-db.result == 'success' &&
+        needs.playground-ui.result == 'success' && needs.browser-agent-ui.result == 'success' &&
+        needs.browser-orders-ui.result == 'success') ||
+       (needs.plan.outputs.run_id != '' &&
+        needs.check.result == 'skipped' && needs.check-core.result == 'skipped' &&
+        needs.check-runtime.result == 'skipped' && needs.memory-db.result == 'skipped' &&
+        needs.runtime-db.result == 'skipped' && needs.runtime-queue-db.result == 'skipped' &&
+        needs.playground-ui.result == 'skipped' && needs.browser-agent-ui.result == 'skipped' &&
+        needs.browser-orders-ui.result == 'skipped'))
     outputs:
       rebuild: ${{ steps.fallback.outputs.rebuild }}
     env:

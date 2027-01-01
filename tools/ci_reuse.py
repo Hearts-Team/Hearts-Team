@@ -5,7 +5,19 @@ import os
 import re
 import subprocess
 
-CHECKS = {"check", "Memory DB", "Runtime DB", "Playground UI", "Gitleaks", "Docker"}
+CHECKS = {
+    "check",
+    "Check core",
+    "Check runtime",
+    "Memory DB",
+    "Runtime DB",
+    "Runtime Queue DB",
+    "Playground UI",
+    "Browser Agent UI",
+    "Browser Orders UI",
+    "Gitleaks",
+    "Docker",
+}
 BOOKING_PHONE = "Booking Phone DB"
 SHA = r"[0-9a-f]{40}"
 

@@ -21,14 +21,17 @@ from .events import (
     Final,
     PendingApproval,
     PendingQuestion,
+    PlaygroundTimeline,
     Progress,
     QuestionEvent,
     ResultEvent,
     Sync,
+    TimelineFrame,
     View,
 )
 from .messages import (
     AcceptedFeatures,
+    Ack,
     Applied,
     ClientFeatures,
     CommandStatus,
@@ -42,6 +45,7 @@ from .transport import TransportClosed, WebSocketTransport
 WINDOW = 64
 RECHECK = 15
 APPLY_TIMEOUT = 30
+DETAILS = "playground.details"
 type CheckAccess = Callable[[], Awaitable[bool]]
 type CommandAccess = Callable[[], AbstractContextManager]
 
@@ -108,14 +112,17 @@ async def timeline(run: CurrentRun, after: int = Query(0, ge=0)) -> Timeline:
         raise HTTPException(404, "조회할 실행이 없습니다.")
     if run.submitting_answer:
         raise HTTPException(503, "답변 저장을 확인하고 있습니다.")
-    return Timeline(
-        view=run.view(),
-        events=[
-            event.data
-            for event in run.events.saved
-            if event.kind == "agent" and event.data["sequence"] > after
-        ],
-    )
+    return Timeline(view=run.view(), events=_trace(run, after=after))
+
+
+def _trace(run: Run, *, after: int = 0, offset: int = 0) -> list[dict[str, JsonValue]]:
+    # HTTP는 마지막 AgentEvent 순번, 웹 소켓은 이 구독에서 읽은 저장 목록 위치를 쓴다.
+    saved = run.events.saved
+    return [
+        event.data
+        for event in (saved[offset:] if offset else saved)
+        if event.kind == "agent" and event.data["sequence"] > after
+    ]
 
 
 def _update(run: Run, view: RunView, sub: Subscribe, seq: int):
@@ -180,6 +187,8 @@ async def _watch(
     sub: Subscribe,
     commands: CommandBook | None,
     access: CommandAccess,
+    *,
+    details: bool,
 ):
     run = socket.state.runs.get(UUID(sub.run_id))
     if run is None or run.task.scope != socket.state.scope:
@@ -204,18 +213,35 @@ async def _watch(
         if reply is None or not await authorized():
             return False
         await transport.send(reply)
+        if details and isinstance(reply, Ack):
+            # 접수와 실행 결과를 구분한다. 별도 상태 조회 없이 다음 화면을 받게 한다.
+            dirty.set()
         return True
 
+    offset = 0
+
+    async def publish_view(frame: TimelineFrame, view: RunView):
+        nonlocal offset
+        if details:
+            # 전송을 기다리는 사이에 새 추적이 쌓일 수 있어 같은 시점의 끝을 먼저 고정한다.
+            frame.timeline = PlaygroundTimeline(
+                view=view.model_dump(mode="json"), events=_trace(run, offset=offset)
+            )
+            offset = len(run.events.saved)
+        await transport.send(frame)
+
     # 한 연결에 한 화면만 연다. 이전 연결의 순번이나 SSE 위치를 재사용하지 않는다.
-    sent = applied = 0
+    sent = 0
+    # 상세 본문을 받는 구독은 첫 화면(0)도 반영한 뒤에 명령을 받는다.
+    applied = -1 if details else 0
     clock = asyncio.get_running_loop().time
     with run.changed.watch() as dirty:
-        if not await authorized():
+        if not await authorized() or (details and run.submitting_answer):
             raise HTTPException(404)
         dirty.clear()
         view = run.view()
         terminal = run.result is not None
-        await transport.send(
+        await publish_view(
             Sync(
                 type="sync",
                 run_id=sub.run_id,
@@ -225,10 +251,11 @@ async def _watch(
                 through=0,
                 revision=1,
                 view=View(status=view.status.value),
-            )
+            ),
+            view,
         )
         # 소켓에 쓰는 동안 바뀐 상태는 다음 순번으로 보낸다. 수신 대기는 계속 하나만 둔다.
-        deadline = clock() + APPLY_TIMEOUT if terminal else None
+        deadline = clock() + APPLY_TIMEOUT if terminal or details else None
         incoming = asyncio.create_task(transport.receive())
         wake = None
         pending = set()
@@ -254,7 +281,8 @@ async def _watch(
                     sent += 1
                     if deadline is None:
                         deadline = clock() + APPLY_TIMEOUT
-                    await transport.send(_update(run, run.view(), sub, sent))
+                    view = run.view()
+                    await publish_view(_update(run, view, sub, sent), view)
 
                 waiting = {incoming, *pending}
                 if can_publish:
@@ -276,7 +304,7 @@ async def _watch(
                     continue
                 data = incoming.result()
                 if sub.features_id and isinstance(data, (Answer, Decision, Cancel, CommandStatus)):
-                    if data.run_id != sub.run_id or data.sub_id != sub.sub_id:
+                    if applied < 0 or data.run_id != sub.run_id or data.sub_id != sub.sub_id:
                         raise InvalidMessage("invalid_subscription")
                     if len(pending) >= 4 + int(isinstance(data, Cancel)):
                         raise InvalidMessage("too_many_commands")
@@ -329,15 +357,21 @@ async def follow_run(
             )
         )
         grant = None
+        details = False
         async with asyncio.timeout(10):
             sub = await transport.receive()
             if isinstance(sub, ClientFeatures):
-                if commands is None or sub.features != [FEATURE] or not await allowed():
+                if (
+                    commands is None
+                    or sub.features not in ([FEATURE], [FEATURE, DETAILS])
+                    or not await allowed()
+                ):
                     raise InvalidMessage("unsupported_features")
+                details = DETAILS in sub.features
                 grant = str(uuid4())
                 await transport.send(
                     AcceptedFeatures(
-                        type="features.accepted", features=[FEATURE], features_id=grant
+                        type="features.accepted", features=sub.features, features_id=grant
                     )
                 )
                 sub = await transport.receive()
@@ -346,7 +380,7 @@ async def follow_run(
         if grant:
             # 수정 후 승인에는 공개 입력 16개(각 최대 4,000자)가 들어갈 수 있다.
             transport.set_receive_limit(512 * 1024)
-        await _watch(socket, transport, allowed, sub, commands, access)
+        await _watch(socket, transport, allowed, sub, commands, access, details=details)
     except (InvalidMessage, HTTPException, SQLAlchemyError):
         with suppress(TransportClosed):
             await transport.send(
