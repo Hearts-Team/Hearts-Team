@@ -107,7 +107,7 @@ async def erase_scope(conn, scope: Scope):
         DELETE FROM runtime.store
         WHERE
            (split_part(prefix,'.',1) IN
-               ('memories','memory_consent','forgotten','received','activities','ws_commands_v1')
+               ('memories','memory_consent','forgotten','received','activities','ws_commands_v1','match_v1')
              AND split_part(prefix,'.',2)=%(u)s AND split_part(prefix,'.',3)=%(a)s)
            OR prefix=%(calendar)s
            OR prefix=%(inbox)s
