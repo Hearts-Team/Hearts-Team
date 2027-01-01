@@ -145,6 +145,17 @@
           "title": "Sub Id",
           "type": "string"
         },
+        "timeline": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PlaygroundTimeline"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "type": {
           "const": "event",
           "title": "Type",
@@ -252,6 +263,17 @@
           "pattern": "\\S",
           "title": "Sub Id",
           "type": "string"
+        },
+        "timeline": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PlaygroundTimeline"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "type": {
           "const": "event",
@@ -767,6 +789,17 @@
           "pattern": "\\S",
           "title": "Sub Id",
           "type": "string"
+        },
+        "timeline": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PlaygroundTimeline"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "type": {
           "const": "event",
@@ -1366,6 +1399,7 @@
       "title": "Invalidate",
       "type": "object"
     },
+    "JsonValue": {},
     "OwnerState": {
       "enum": [
         "active",
@@ -1597,6 +1631,35 @@
       "title": "PendingQuestion",
       "type": "object"
     },
+    "PlaygroundTimeline": {
+      "additionalProperties": false,
+      "description": "웹에서만 협상하는 공개 RunView와 이번에 추가된 AgentEvent 목록.",
+      "properties": {
+        "view": {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "title": "View",
+          "type": "object"
+        },
+        "events": {
+          "items": {
+            "additionalProperties": {
+              "$ref": "#/$defs/JsonValue"
+            },
+            "type": "object"
+          },
+          "title": "Events",
+          "type": "array"
+        }
+      },
+      "required": [
+        "view",
+        "events"
+      ],
+      "title": "PlaygroundTimeline",
+      "type": "object"
+    },
     "PreviewField": {
       "additionalProperties": false,
       "properties": {
@@ -1792,6 +1855,17 @@
           "title": "Sub Id",
           "type": "string"
         },
+        "timeline": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PlaygroundTimeline"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "type": {
           "const": "event",
           "title": "Type",
@@ -1875,6 +1949,17 @@
           "pattern": "\\S",
           "title": "Sub Id",
           "type": "string"
+        },
+        "timeline": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PlaygroundTimeline"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "type": {
           "const": "event",
@@ -1972,6 +2057,17 @@
           "pattern": "\\S",
           "title": "Sub Id",
           "type": "string"
+        },
+        "timeline": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PlaygroundTimeline"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "type": {
           "const": "event",
@@ -2130,6 +2226,17 @@
           "pattern": "\\S",
           "title": "Sub Id",
           "type": "string"
+        },
+        "timeline": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PlaygroundTimeline"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "type": {
           "const": "sync",
@@ -2686,6 +2793,17 @@
           "pattern": "\\S",
           "title": "Sub Id",
           "type": "string"
+        },
+        "timeline": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PlaygroundTimeline"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "type": {
           "const": "event",

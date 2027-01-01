@@ -1,6 +1,6 @@
 # hearts.v1 메시지 검증
 
-앱과 서버가 주고받는 WebSocket 텍스트 한 건을 연결 없이 검사한다. [Playground 7b](../../docs/interfaces.md#playground에서-실시간-수신-고르기)는 실행 구독과 선택한 양방향 명령을 지원한다. [Android 7b](../../docs/interfaces.md#android-일반-채팅의-7b-수신)는 지정 사용자에 한해 `/api/runs/ws`에서 구독만 지원한다. 나머지 메시지는 개발용 예시다.
+앱과 서버가 주고받는 WebSocket 텍스트 한 건을 연결 없이 검사한다. [Playground 7b](../../docs/interfaces.md#playground에서-실시간-수신-고르기)는 실행 구독, 양방향 명령과 상세 수신을 지원한다. [Android 7b](../../docs/interfaces.md#android-일반-채팅의-7b-수신)는 지정 사용자에 한해 `/api/runs/ws`에서 구독만 지원한다. 나머지 메시지는 개발용 예시다.
 
 ## 앱 연동에 쓰는 파일
 
@@ -48,9 +48,15 @@ wire = encode_message(notice, sender="server")
 
 ### 양방향을 선택한 연결
 
-1. `hello.feature_negotiation`이 참이면 `client.features`의 `features`에 `["playground.commands"]`를 보낸다. `features.accepted`에서 받은 `features_id`로 같은 연결에서 구독한다. 협상과 구독을 합쳐 10초까지 기다린다.
+1. `hello.feature_negotiation`이 참이면 `client.features`의 `features`에 양방향은 `["playground.commands"]`, 상세 수신은 `["playground.commands", "playground.details"]`를 보낸다. `features.accepted`에서 받은 `features_id`로 같은 연결에서 구독한다. 협상과 구독을 합쳐 10초까지 기다린다.
 2. 동기화 후 `command`로 `answer`, `decision`, `cancel`만 받는다. [웹 명령 처리](control.py)에서 목표 버전과 대기 ID를 확인한다. `approve`, `approve_with_edits`, `reject`를 구분한다. 단순 수정, 목표 변경, 비용 대기 해제, 음성과 브라우저 조작은 지원하지 않는다.
 3. `command.status`는 같은 소유자·실행의 원래 `command_id`만 조회한다. 같은 ID의 처리는 직렬화하고 판정이 불명확하면 재개하지 않는다. DB를 쓰면 처리 전 ID 선점과 처리 후 결과 기록 사이에 서버가 중단돼도 미확정으로 남긴다. [보관과 삭제](../../docs/privacy.md#실행-이어보기)를 따른다. 서버 기동 중 한 실행에서 명령 ID 128건까지 대조하고 취소 한 자리를 추가로 둔다.
+
+### 상세 수신
+
+- 선택한 웹 연결에만 `sync`와 각 `event`에 `timeline`을 함께 보낸다. `view`는 같은 시점의 [RunView](../runtime/runs.py), `events`는 이번 구독에서 아직 보내지 않은 공개 AgentEvent 목록이다. `sync`에서는 기존 추적 전체를 보낸다. 구독별로 목록 위치를 관리하고 화면을 반영한 클라이언트는 `applied`를 보낸다. 첫 화면은 순번 0이다.
+- `ack`는 접수 응답이다. 진행 중인 실행은 그 뒤 새 화면을 보내며, 결과 본문은 종료 상태의 `timeline.view`에서 읽는다. 첫 구독 시 이미 종료된 실행도 `sync`로 결과를 받는다.
+- 기능 협상에 실패하거나 상세 본문이 누락되거나 전송 한도를 넘겨 소켓이 닫히면 웹은 같은 실행의 SSE를 이어 본다. 초기 실행과 명령을 자동으로 다시 보내지 않는다. Android 구독은 이 기능을 협상할 수 없다.
 
 ### 전송 계층 사용 예시
 

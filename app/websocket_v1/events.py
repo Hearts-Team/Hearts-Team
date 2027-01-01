@@ -2,7 +2,7 @@
 
 from typing import Annotated, Literal, Self
 
-from pydantic import Field, NonNegativeInt, PositiveInt, model_validator
+from pydantic import Field, JsonValue, NonNegativeInt, PositiveInt, model_validator
 
 from app.contracts import ApprovalPreview, ClarificationPreview
 
@@ -145,7 +145,38 @@ class Final(ResultFields):
     replaced_by: Id | None = None
 
 
-class EventBase(Subscription):
+class PlaygroundTimeline(Record):
+    """웹에서만 협상하는 공개 RunView와 이번에 추가된 AgentEvent 목록."""
+
+    view: dict[str, JsonValue]
+    events: list[dict[str, JsonValue]]
+
+
+class TimelineFrame(Subscription):
+    timeline: PlaygroundTimeline | None = None
+
+    @model_validator(mode="after")
+    def same_run(self) -> Self:
+        if self.timeline is None:
+            return self
+        view = self.timeline.view
+        if view.get("run_id") != self.run_id or not isinstance(view.get("status"), str):
+            raise ValueError("invalid timeline view")
+        previous = 0
+        for event in self.timeline.events:
+            sequence = event.get("sequence")
+            if (
+                event.get("run_id") != self.run_id
+                or not isinstance(event.get("event_type"), str)
+                or type(sequence) is not int
+                or sequence <= previous
+            ):
+                raise ValueError("invalid timeline event")
+            previous = sequence
+        return self
+
+
+class EventBase(TimelineFrame):
     type: Literal["event"]
     seq: PositiveInt
     revision: PositiveInt
@@ -223,7 +254,7 @@ class View(ResultFields, Actions):
         return self
 
 
-class Sync(Subscription):
+class Sync(TimelineFrame):
     type: Literal["sync"]
     view_id: Text
     through: NonNegativeInt
