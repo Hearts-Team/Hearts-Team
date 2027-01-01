@@ -100,7 +100,9 @@ def test_attempts_count_one_workflow_rerun_and_keep_an_earlier_failure(conclusio
     assert event["signals"]["counters"] == {"first_pass": 0, "observed_prs": 1, "reruns": 1}
 
 
-@pytest.mark.parametrize("name", ["Memory DB", "Playground UI"])
+@pytest.mark.parametrize(
+    "name", ["Memory DB", "Booking Phone DB", "Playground UI", "Browser Orders UI"]
+)
 def test_selective_check_skipped_counts_as_first_pass_but_failure_and_rerun_are_recorded(name):
     base_checks = [_check(check_name, runAttempt=1) for check_name in CHECKS] + [
         _check("Door", "PR body", runAttempt=1)
