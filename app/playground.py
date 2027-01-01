@@ -86,11 +86,13 @@ from app.runtime.router import (
     dashboard_router,
     lifespan,
     mobile_router,
+    prepare_read,
     router,
     start_gateway,
     start_queue,
     start_read,
     start_tools,
+    submit_read,
 )
 from app.websocket_v1 import PROTOCOL
 from app.websocket_v1.control import CommandBook
@@ -115,6 +117,7 @@ class WebConfig(Config):
     team_usage: bool
     read_tools: dict[str, bool]
     runtime_7a: bool
+    runtime_read_receipts: bool
 
 
 def shared_access() -> Callable[[HTTPConnection, bool], bool]:
@@ -258,6 +261,8 @@ def install_playground(
             "/runs/tools",
             "/runs/gateway",
             "/runs/queue",
+            "/runs/queue/prepare",
+            "/runs/queue/submit",
             "/runs/status",
             "/api/runs/status",
         ):
@@ -528,6 +533,8 @@ def install_playground(
         service = (
             getattr(request.state, "booking", None) if request.url.path == "/api/config" else None
         )
+        turns = request.state.storage.turns
+        queue_available = bool(turns and turns.available)
         return {
             "inbox": inbox.config(request) if service else None,
             "booking": {
@@ -542,9 +549,8 @@ def install_playground(
             "android_7b": request.state.android_7b or None,
             "memory_enabled": conversation.enabled(),
             "memory": {"answers": conversation.enabled(), "proposals": conversation.enabled()},
-            "runtime_7a": bool(
-                request.state.storage.turns and request.state.storage.turns.available
-            ),
+            "runtime_7a": queue_available,
+            "runtime_read_receipts": queue_available,
             "continues_runs": True,
             "user_id": request.state.scope.user_id,
             "shared": shared,
@@ -666,6 +672,8 @@ def install_playground(
     routes.post("/runs/tools", status_code=202, include_in_schema=False)(start_tools)
     routes.post("/runs/gateway", status_code=202, include_in_schema=False)(start_gateway)
     routes.post("/runs/queue", status_code=202, include_in_schema=False)(start_queue)
+    routes.post("/runs/queue/prepare", include_in_schema=False)(prepare_read)
+    routes.post("/runs/queue/submit", status_code=202, include_in_schema=False)(submit_read)
     routes.get("/runs/{run_id}/timeline", include_in_schema=False)(timeline)
 
     @routes.websocket("/runs/ws")

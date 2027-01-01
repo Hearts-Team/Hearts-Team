@@ -521,12 +521,22 @@ Hearts 자체 할 일을 [서버 DB](../app/integration/widget_store.py)에 저�
 
 ### Playground에서 Runtime 고르기
 
-기본값은 기존 Runtime입니다. 웹 설정 `GET /config`의 `runtime_7a`가 참일 때 **7a · 큐 + Worker**를 선택할 수 있습니다. 선택한 텍스트 요청만 `POST /runs/queue`로 보냅니다. 앱과 개발자 API는 기존 `POST /api/runs`를 사용합니다. [Android 일반 채팅](#android-일반-채팅에서-7a-시험하기)도 웹 전용 경로를 호출하지 않습니다.
+기본값은 기존 Runtime입니다. 웹 설정 `GET /config`의 `runtime_7a`가 참일 때 **7a · 큐 + Worker**를 선택할 수 있습니다. 선택한 텍스트 요청은 기본적으로 `POST /runs/queue`로 보냅니다. 아래의 Mock 가상 조회 조합에서만 접수를 두 단계로 나눕니다. 앱과 개발자 API는 기존 `POST /api/runs`를 사용합니다. [Android 일반 채팅](#android-일반-채팅에서-7a-시험하기)도 웹 전용 경로를 호출하지 않습니다.
 
 - `runtime`은 `7a`로 지정하고 `message`, `mode`(mock, openai, bedrock), `request_id`(UUID)를 함께 보냅니다. 기존 루프는 `previous_run_id`로 대화를 이어갈 수 있습니다. `agent_loop`가 `7c`(가상 조회) 또는 `7c-tools`(실제 조회)이면 이전 대화를 받지 않습니다. 실제 조회는 OpenAI와 Bedrock에서만 가능합니다. `llm_gateway`는 OpenAI에서만 선택하며 혼합 정책은 7c에서만 사용합니다. 첨부·음성·기기 제어용 필드는 받지 않습니다.
 - 원 실행이 있는 동안 같은 접수의 재전송은 같은 실행을 반환합니다. 같은 요청 ID로 Runtime이나 입력을 바꾸면 409입니다. PostgreSQL 미설정이나 Worker 기동 실패 시 503을 반환합니다. 큐 포화가 확인되면 입력을 소비하지 않고 429를 반환합니다. 확인 직후에 큐가 찬 경우에는 미접수가 확실할 때만 같은 턴으로 최대 2분 기다립니다. 큐 처리가 불확실해도 기존 경로로 다시 보내지 않습니다.
 - 7a 실행에만 `runtime` 값 `7a`가 표시됩니다. 최초 실행과 승인·답변 뒤의 재개를 각각 한 번씩 큐에 넣고 사용자 입력 대기 중에는 Worker를 반납합니다. 조회·SSE·7b·답변·승인·취소는 모두 원래 `run_id`를 씁니다. 실행 제한과 비용 집계는 기존 경로와 공유합니다.
 - 일반 루프의 저장된 질문·승인은 재기동 후에도 7a로 이어집니다. 진행 중 끊긴 턴은 처리 여부를 확정할 수 없어 실패로 표시하고 자동 재실행하지 않습니다. 7c의 대화 상태는 이전과 같이 서버를 재시작하면 사라집니다.
+
+#### 7a 가상 조회의 접수 응답을 잃었을 때
+
+웹 `GET /config`에서 `runtime_read_receipts`가 참이고 **Mock + 7a + 7c 가상 조회**를 함께 선택하면 다음 순서로 동작합니다.
+
+1. `POST /runs/queue/prepare`에 `message`, `mode=mock`, `runtime=7a`, `agent_loop=7c`만 보냅니다. 서버는 해당 입력에 쓸 `request_id` 하나를 반환합니다. 이때는 실행을 만들지 않습니다.
+2. 같은 본문에 발급받은 ID를 추가해 `POST /runs/queue/submit`으로 보냅니다. 첫 턴이 7a에 접수되면 202와 기존 실행 화면을 반환합니다. 동시에 같은 요청이 들어와도 공개 `run_id`는 하나입니다. 이 ID 형식(접두사 `7a1451`인 UUIDv8)은 서버 재시작 후에도 기존 실행 경로의 `request_id`로 쓸 수 없습니다.
+3. 응답이 끊기면 `POST /runs/status`에 발급받은 `request_id`만 보냅니다. `accepted`이면 공개 `run_id`로 원 실행을 조회합니다. 접수 후 처리에 실패한 경우 원래 실패 결과를 표시합니다. `unknown_outcome`이거나 조회가 끊기면 화면에 **미확인**이 표시됩니다. 같은 탭의 같은 대화에서 같은 설정과 내용으로 다시 보내면 상태만 조회합니다.
+
+원래 사용자와 로그인 키, 발급 근거와 실행이 남아 있는 동안만 확인할 수 있습니다. 발급 후 최대 2시간이며 새 대화나 새로고침으로 접수용 ID가 사라집니다. 일반 요청과 앱은 기존 방식을 사용합니다.
 
 ### Android 일반 채팅에서 7a 시험하기
 
@@ -1074,7 +1084,7 @@ data: {"run_id":"…","search":{"query":"서울 날씨","sources":[{"title":"예
 - 새 앱은 [Intake](../app/runtime/queue/receipts.py)를 사용합니다. 서버는 인증 범위와 논리적 제출자, 원 제출 기회와 유효 기한을 검증합니다. 입력마다 원본 담당이 같은 불변 근거 ID를 제공하고 `authorize(scope, kind, evidence_id, run_id, payload)`가 현재 권한·원 입력과의 동일성·버전·이력 연속성을 확인해야 합니다. 본문 없는 조회는 `payload=None`입니다. 보관이 끝나거나 이력이 끊긴 기회는 다시 발급하지 않습니다.
 - 서버의 `issue(scope, evidence_id, expires_at=...)`로 생성 키를 발급하고 `submit(scope, request_id, request)`로 한 번 제출합니다. 명령은 발급 시 `run_id`를 고정하고 `decide(scope, run_id, decision)`을 호출합니다. 생성의 원본은 `rt_task(owner,producer,source_key)`, 명령은 `rt_client_command(owner,command_id)`입니다. 양쪽 모두 발급과 판정은 [rt_receipt](../app/runtime/queue/receipts.sql)에 둡니다. 계정 미선택과 선택을 구분합니다. 발급은 인증된 서버 내부 절차입니다. 외부에 임의의 UUID 발급이나 내부 `direct`를 열지 않습니다.
 - 현재 범위에서 동일한 제출은 원 접수로 합류합니다. 다른 Run·입력·의도는 `KEY_CONFLICT`, 소비된 대기에 다른 명령을 내면 `STALE_WAIT`, 근거가 불명확하면 `UNKNOWN_OUTCOME`입니다. 접수 확정과 거절 판정은 분리합니다. 다른 입력으로 재시도하거나 새 키를 만들어 과거 결과를 추정하지 않습니다.
-- 생성 조회는 `POST /runs/status` 또는 개발자 API의 `POST /api/runs/status`에 JSON의 `request_id` 하나만 보냅니다. 서버가 등록한 `app.state.runtime_intake.request_status`만 호출합니다. 명령 조회는 `Intake.command_status(scope, command_id)`입니다. 응답은 `state`와 허용된 경우의 `run_id`뿐입니다. 상태는 `accepted`, `rejected`, `unknown_outcome`입니다. 권한 거부는 403입니다. 미등록·빈 조회·만료·저장 불명은 미접수의 증거가 아닙니다. 현재 앱의 기존 `POST /runs`는 계속 기존 실행부가 소유하며 새 등록이 없으면 조회 결과는 `unknown_outcome`입니다. 같은 요청을 두 경로로 제출하지 않습니다.
+- 생성 조회는 `POST /runs/status` 또는 개발자 API의 `POST /api/runs/status`에 JSON의 `request_id` 하나만 보냅니다. 웹의 [7a 가상 조회](#7a-가상-조회의-접수-응답을-잃었을-때)는 발급한 [ReadIntake](../app/runtime/read_intake.py)가 영수증과 원 실행을 대조합니다. 나머지는 서버가 등록한 `app.state.runtime_intake.request_status`를 사용합니다. 명령 조회는 `Intake.command_status(scope, command_id)`입니다. 응답은 `state`와 허용된 경우의 `run_id`뿐입니다. 상태는 `accepted`, `rejected`, `unknown_outcome`입니다. 권한 거부는 403입니다. 미등록·빈 조회·만료·저장 불명은 미접수의 증거가 아닙니다. 현재 앱의 기존 `POST /runs`는 계속 기존 실행부가 소유하며 새 등록이 없으면 조회 결과는 `unknown_outcome`입니다. 같은 요청을 두 경로로 제출하지 않습니다.
 - 신규 승인의 `edit`는 원 대기와 별도 최종안 참조가 필요합니다. 등록한 `authorize_edit`가 두 안의 버전과 관계를 확인합니다. 새 대기만 만들고 별도 `approve` 전에는 실행하지 않습니다. 최초 질문·승인 대기는 최대 30분이고 편집으로 연장되지 않습니다. 기존 승인에 카드 시점의 원안 근거가 없으면 변경을 허용하지 않습니다. 기존 HTTP 편집 의미는 그대로입니다.
 
 ### 큐 사건과 화면 순서

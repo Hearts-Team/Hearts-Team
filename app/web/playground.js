@@ -71,12 +71,15 @@ const send = $("#send");
 const hint = $("#hint");
 const defaultHint = hint.textContent;
 const statusText = {
+  unconfirmed: "미확인",
   waiting_approval: "승인 대기",
   waiting_clarification: "답변 대기",
   partial_failed: "일부 작업 실패",
   idle: "대기 중", running: "실행 중", completed: "완료", failed: "실패", cancelled: "중지됨",
 };
 const activeStatuses = ["running", "waiting_approval", "waiting_clarification"];
+const validStatus = status => typeof status === "string" &&
+  status !== "idle" && status !== "unconfirmed" && Object.hasOwn(statusText, status);
 const taskText = {
   started: "실행 시작", completed: "실행 완료", cancelled: "실행 중지", failed: "실행 실패",
 };
@@ -1180,7 +1183,6 @@ function subscribeWebSocket(run) {
     replaySse(run);
   };
   const sendFrame = message => socket.send(JSON.stringify({...subscription, ...message}));
-  const validStatus = status => typeof status === "string" && status !== "idle" && Object.hasOwn(statusText, status);
 
   // 접수 결과를 잃어도 같은 명령을 다시 보내지 않는다. 본문 없이 한 번만 확인한다.
   function command(action, data) {
@@ -1491,6 +1493,59 @@ function randomUuidFallback() {
   return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join("-");
 }
 
+// 7a 가상 조회에서 접수가 불명확한 질문은 이 탭의 현재 대화에서만 기억한다.
+const pendingReads = new Map();
+
+async function startQueuedRead(message) {
+  const run = beginRun(message);
+  const fail = message => finish(run, {status:"failed", message});
+  const post = (path, body) => api(path, {
+    method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body),
+  });
+  const validView = view => typeof view?.run_id === "string" && view.run_id && validStatus(view.status);
+  let request_id = pendingReads.get(message);
+  let view;
+  if (!request_id) {
+    const body = {message, mode:"mock", runtime:"7a", agent_loop:"7c"};
+    try {
+      request_id = (await post("/runs/queue/prepare", body))?.request_id;
+    } catch (err) {
+      return fail(err.status ? err.message : "요청 ID를 받지 못해 실행을 요청하지 않았습니다.");
+    }
+    if (typeof request_id !== "string" || !request_id) {
+      return fail("요청 ID를 받지 못해 실행을 요청하지 않았습니다.");
+    }
+    pendingReads.set(message, request_id);
+    try {
+      view = await post("/runs/queue/submit", {...body, request_id});
+    } catch { /* 응답이 끊겨도 같은 요청을 제출하지 않고 아래에서 접수 여부만 확인한다. */ }
+  }
+  if (!validView(view)) {
+    let receipt;
+    try {
+      receipt = await post("/runs/status", {request_id});
+      if (receipt.state === "rejected") {
+        pendingReads.delete(message);
+        return fail("서버가 조회 요청을 거절했습니다.");
+      }
+      if (receipt.state === "accepted" && receipt.run_id) {
+        const original = await api("/runs/" + encodeURIComponent(receipt.run_id), {cache:"no-store"});
+        if (original?.run_id === receipt.run_id) view = original;
+      }
+    } catch { /* 조회 실패는 미접수의 근거가 아니다. */ }
+    if (!validView(view)) {
+      const reason = receipt?.state === "accepted" ? "접수됐지만 실행 상태를 확인하지 못했습니다." :
+        "접수 여부를 확인하지 못했습니다.";
+      return finish(run, {
+        status:"unconfirmed",
+        message:reason + " 이 대화에서 같은 설정으로 같은 내용을 다시 보내면 기존 요청의 상태만 조회합니다.",
+      });
+    }
+  }
+  pendingReads.delete(message);
+  attachRun(run, view);
+}
+
 async function start(message) {
   if (!message || busy || phoneActive) return;
   if (queueRuntime.checked && config?.runtime_7a !== true) {
@@ -1501,6 +1556,9 @@ async function start(message) {
   if (mode.value !== "mock" && !selectedModel()) {
     showHint(modelHint());
     return;
+  }
+  if (config?.runtime_read_receipts === true && queueRuntime.checked && readLoop.checked && mode.value === "mock") {
+    return startQueuedRead(message);
   }
   // 접수 응답이 끊긴 뒤 사용자가 같은 요청을 다시 보낼 때만 ID를 유지한다.
   const retry = current?.retryStart;
@@ -1607,6 +1665,7 @@ defaultLoop.onchange = readLoop.onchange = toolsLoop.onchange = () => {
 };
 $("#reset").onclick = () => {
   forgetRun(current?.id ?? previousRun);
+  pendingReads.clear();
   transportNotice.textContent = "";
   current = null;
   answered = undefined;
