@@ -2,7 +2,7 @@
 
 import asyncio
 import math
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import Callable, Coroutine
 from typing import Any, Protocol, cast
 
 from starlette.websockets import WebSocket, WebSocketDisconnect
@@ -11,7 +11,7 @@ from . import InvalidMessage, encode_message, validate_message
 from .common import Record
 from .messages import AppMessage, ServerMessage
 
-type BeforeWrite = Callable[[], Awaitable[None]]
+type BeforeWrite = Callable[[], Coroutine[Any, Any, None]]
 
 
 class TransportClosed(ConnectionError):
@@ -121,8 +121,7 @@ class WebSocketTransport:
                 self._ensure_open()
                 if before_write is not None:
                     # 앞선 쓰기가 끝날 때까지 기다리는 사이에 공개 자격이 바뀔 수 있다.
-                    async with asyncio.timeout(self._write_timeout):
-                        await before_write()
+                    await self._check_write(before_write)
                     self._ensure_open()
                 try:
                     async with asyncio.timeout(self._write_timeout):
@@ -134,6 +133,26 @@ class WebSocketTransport:
                 raise TransportClosed("write_timeout")
         finally:
             self._pending_bytes -= size
+
+    async def _check_write(self, check: BeforeWrite) -> None:
+        # 검사 쪽에서 취소를 흡수해도 이미 만료된 송신을 허용하지 않는다.
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._write_timeout
+        task = asyncio.create_task(check())
+        waiter = asyncio.shield(task)
+        self._active[task] = waiter
+        try:
+            async with asyncio.timeout_at(deadline):
+                await waiter
+            if loop.time() >= deadline:
+                raise TimeoutError
+        except asyncio.CancelledError:
+            self._ensure_open()
+            raise
+        finally:
+            del self._active[task]
+            if not task.done():
+                _cancel_io(task)
 
     async def _io[T](self, operation: Coroutine[Any, Any, T], *, writing: bool = False) -> T:
         # 소켓이 취소 요청을 무시해도 호출자의 대기와 시간 제한은 독립적으로 끝낸다.
