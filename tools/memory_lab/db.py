@@ -144,7 +144,7 @@ def proactivity_url(url: str) -> str:
             SELECT format('CREATE DATABASE %I', '{proactivity_db}')
             WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = '{proactivity_db}')\\gexec
             REVOKE ALL ON DATABASE {proactivity_db} FROM PUBLIC;
-            GRANT CONNECT, CREATE ON DATABASE {proactivity_db} TO {lab.role};
+            GRANT CONNECT, TEMP, CREATE ON DATABASE {proactivity_db} TO {lab.role};
             """,
         )
     return url.removesuffix(f"/{lab.database}") + f"/{proactivity_db}"
@@ -286,7 +286,7 @@ def _start_workers(root: Path, workers: int) -> list[list[str]]:
             CREATE ROLE {role} LOGIN PASSWORD '{password}';
             CREATE DATABASE {database};
             REVOKE ALL ON DATABASE {database} FROM PUBLIC;
-            GRANT CONNECT ON DATABASE {database} TO {role};
+            GRANT CONNECT, TEMP ON DATABASE {database} TO {role};
             \\connect {database}
             CREATE SCHEMA runtime AUTHORIZATION {role};
             COMMENT ON DATABASE {database} IS '{marker}';
@@ -510,7 +510,7 @@ def _provision(lab: Lab) -> None:
         CREATE ROLE {lab.role} LOGIN PASSWORD '{lab.password}';
         CREATE DATABASE {lab.database};
         REVOKE ALL ON DATABASE {lab.database} FROM PUBLIC;
-        GRANT CONNECT ON DATABASE {lab.database} TO {lab.role};
+        GRANT CONNECT, TEMP ON DATABASE {lab.database} TO {lab.role};
         \\connect {lab.database}
         CREATE SCHEMA runtime AUTHORIZATION {lab.role};
         COMMENT ON DATABASE {lab.database} IS '{lab.marker}';
