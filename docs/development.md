@@ -31,8 +31,9 @@ PR 작성자의 GitHub 계정 ID를 확인합니다. 다른 팀원의 머지 절
 
 - `Backend CI` 또는 `PR body`가 성공하면 두 워크플로의 최신 실행을 대조합니다.
   같은 PR과 커밋의 `CI plan`, [핵심 상시 검사](#테스트), `Door`가 모두 성공해야 하며,
-  선택·머지 후 실행 잡 7개(경로별 선택 잡 6개와 PR 상시 건너뜀 `Playground UI`)도 같은 실행 회차에서
-  모두 성공 또는 건너뜀(`skipped`) 상태여야 합니다.
+  선택·머지 후 실행 잡 7개(경로별 선택 잡 4개와 PR 상시 건너뜀 3개: `Booking Phone DB`,
+  `Playground UI`, `Browser Orders UI`)도 같은 실행 회차에서 모두 성공 또는 건너뜀(`skipped`)
+  상태여야 합니다.
   CI에서 검사한 임시 머지 커밋의 두 부모가 현재 `dev`와 PR 브랜치 끝에 일치해야 합니다.
 - PR 본문과 `One-way` 상태가 둘 다 `two-way`이고, 전체 검사와 저장소 머지 조건을 충족해야 합니다.
   리뷰 요청, 변경 요청, 미해결 리뷰 대화가 있으면 보류합니다. 분류와 상태 갱신은 약 11분까지 기다립니다.
@@ -45,10 +46,10 @@ PR 작성자의 GitHub 계정 ID를 확인합니다. 다른 팀원의 머지 절
 `auto_merge_sha`와 실행 커밋이 다르면 중단합니다. 일치하면 [CI plan](../tools/ci_reuse.py)으로
 같은 트리를 검사한 PR의 핵심 상시 검사 결과와 검증된 Docker 이미지, 그리고 PR에서 이미 통과한 선택 잡
 결과를 재사용해 [개발 서버에 배포](#개발-서버-배포)합니다. PR에서 건너뛰었거나 같은 실행 회차의 성공
-기록이 없는 `Playground UI`와 6개 선택 잡(`Memory DB`, `Runtime DB`, `Runtime Queue DB`,
-`Booking Phone DB`, `Browser Agent UI`, `Browser Orders UI`)은 머지 후 실행해 모두 통과한 뒤
-배포합니다. PR에서 검사한 두 부모 커밋(`[base, head]`)과 실제 머지 커밋의 부모가 정확히 같지 않으면
-`Gitleaks`를 다시 실행하고, `auto_merge_sha`가 비어 있는 수동 실행은 `Playground UI`와 6개 선택 잡을
+기록이 없는 머지 후 실행 잡 3개(`Booking Phone DB`, `Playground UI`, `Browser Orders UI`)와
+4개 선택 잡(`Memory DB`, `Runtime DB`, `Runtime Queue DB`, `Browser Agent UI`)은 머지 후 실행해
+모두 통과한 뒤 배포합니다. PR에서 검사한 두 부모 커밋(`[base, head]`)과 실제 머지 커밋의 부모가 정확히 같지 않으면
+`Gitleaks`를 다시 실행하고, `auto_merge_sha`가 비어 있는 수동 실행은 7개 선택·머지 후 실행 잡을
 포함한 전체 검사를 모두 다시 실행합니다. 별도의 의존성 캐시 갱신은 다음 일반 푸시 때 실행됩니다.
 
 자동 머지 작업의 성공만으로 배포가 끝났다고 판단하지 않습니다. 머지 커밋의 `Backend CI`에서
@@ -111,16 +112,16 @@ uv run --locked python -m tools.memory_lab db test --workers 4 -- -m "memory_db 
 Ubuntu 러너에서 AppArmor가 사용자 네임스페이스 생성을 제한하면 Chromium 작업(`Playground UI`, `Browser Agent UI`, `Browser Orders UI`)은 [Chromium 안내](https://chromium.googlesource.com/chromium/src/+/main/docs/security/apparmor-userns-restrictions.md)에 따라 설치한 Headless Shell 실행 파일 하나에만 생성 권한을 부여합니다. 워커는 Linux 샌드박스를 켠 채로 실행합니다.
 
 PR에서는 `check`(`Check core`·`Check runtime` 집계), `Gitleaks`, `Docker` 핵심 상시 검사를 항상 실행하고,
-[경로 판별기](../tools/ci_scope.py)(예약·전화 규칙은 [ci_booking_phone.py](../tools/ci_booking_phone.py))가
-변경된 영역과 연결된 PostgreSQL·Chromium 선택 잡 6개(`Memory DB`, `Runtime DB`, `Runtime Queue DB`,
-`Booking Phone DB`, `Browser Agent UI`, `Browser Orders UI`)만 함께 실행합니다.
-공통 인프라·계약·코어·워크플로가 바뀌었거나 변경 범위를 확인할 수 없으면 6개 선택 잡을 모두 안전하게
-실행합니다. `Playground UI`는 모든 PR에서 건너뛰고 `dev`·`main` 푸시 및 수동/자동 머지 실행에서 실행하며,
-`dev`에서는 통과한 뒤 배포합니다(전환기 PR에서 동일 트리로 이미 통과한 기록이 있으면 재사용 가능).
+[경로 판별기](../tools/ci_scope.py)가 변경된 영역과 연결된 PostgreSQL·Chromium 선택 잡 4개(`Memory DB`,
+`Runtime DB`, `Runtime Queue DB`, `Browser Agent UI`)만 함께 실행합니다.
+공통 인프라·계약·코어·워크플로가 바뀌었거나 변경 범위를 확인할 수 없으면 4개 선택 잡을 모두 안전하게
+실행합니다. `Booking Phone DB`, `Playground UI`, `Browser Orders UI` 3개 잡은 모든 PR에서 건너뛰고
+`dev`·`main` 푸시 및 수동/자동 머지 실행에서 실행하며, `dev`에서는 통과한 뒤 배포합니다(전환기 PR에서
+동일 트리로 이미 통과한 기록이 있으면 재사용 가능).
 같은 PR에 커밋을 연달아 푸시하면 PR 번호 단위로 이전 실행을 자동 취소하며,
 `push`(`dev`·`main`)와 `workflow_dispatch`는 실행별 고유 그룹(`run_id`)으로 분리해 서로 취소하지 않습니다.
-`auto_merge_sha`를 비운 수동 실행(`workflow_dispatch`)과 `dev`·`main` 푸시에서는 `Playground UI`와
-6개 선택 잡을 포함한 전체 검사를 모두 대상으로 둡니다.
+`auto_merge_sha`를 비운 수동 실행(`workflow_dispatch`)과 `dev`·`main` 푸시에서는 머지 후 실행 잡 3개와
+4개 선택 잡을 포함한 전체 검사를 모두 대상으로 둡니다.
 `dev`·`main`에 머지하거나 `dev`에서 [개인 PR 자동 머지](#개인-pr-자동-머지)로 호출되면 [CI plan](../tools/ci_reuse.py)이
 같은 저장소의 해당 PR에서 마지막으로 실행한 Backend CI를 확인합니다. 핵심 상시 검사가 모두 성공했고
 PR에서 검사한 임시 머지 커밋과 실제 머지 커밋의 Git 트리가 같으면 해당 결과와 PR에서 동일 회차로 통과한

@@ -331,10 +331,11 @@ def test_all_seven_selective_jobs_skipped_simultaneously_allows_auto_merge():
     assert len(gh.writes) == 2
 
 
+@pytest.mark.parametrize("name", ["Booking Phone DB", "Playground UI", "Browser Orders UI"])
 @pytest.mark.parametrize("bad", ["failure", None])
-def test_playground_ui_degrading_while_waiting_blocks_auto_merge(monkeypatch, bad):
+def test_merge_only_job_degrading_while_waiting_blocks_auto_merge(monkeypatch, name, bad):
     gh = GitHub()
-    gh.jobs["Playground UI"]["conclusion"] = "skipped"
+    gh.jobs[name]["conclusion"] = "skipped"
     gh.commit["statusCheckRollup"] = {"state": "PENDING"}
     waited = 0
 
@@ -343,7 +344,7 @@ def test_playground_ui_degrading_while_waiting_blocks_auto_merge(monkeypatch, ba
         waited += seconds
         if waited >= 15:
             gh.commit["statusCheckRollup"] = {"state": "SUCCESS"}
-            gh.jobs["Playground UI"]["conclusion"] = bad
+            gh.jobs[name]["conclusion"] = bad
 
     monkeypatch.setattr(merge.time, "sleep", wait)
     merge.auto_merge(gh.ci, gh.api)
