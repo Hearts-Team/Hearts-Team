@@ -394,12 +394,15 @@ def test_android_socket_rejects_other_accounts_platforms_and_command_negotiation
                 pytest.fail("허용되지 않은 Android 구독입니다.")
         with pytest.raises(WebSocketDisconnect), connect(client, ANDROID_SOCKET + "?q=1", auth):
             pytest.fail("질의 문자열을 허용했습니다.")
-        with connect(client, ANDROID_SOCKET, auth) as socket:
-            hello = socket.receive_json()
-            assert hello["features"] == ["android.timeline"] and not hello["feature_negotiation"]
-            socket.send_json({"type": "client.features", "features": ["playground.commands"]})
-            assert socket.receive_json()["code"] == "subscription_unavailable"
-            assert socket.receive()["type"] == "websocket.close"
+        for features in (["playground.commands"], ["playground.commands", "playground.details"]):
+            with connect(client, ANDROID_SOCKET, auth) as socket:
+                hello = socket.receive_json()
+                assert (
+                    hello["features"] == ["android.timeline"] and not hello["feature_negotiation"]
+                )
+                socket.send_json({"type": "client.features", "features": features})
+                assert socket.receive_json()["code"] == "subscription_unavailable"
+                assert socket.receive()["type"] == "websocket.close"
 
 
 @pytest.mark.runtime_db
@@ -443,6 +446,7 @@ def test_android_subscription_only_observes_original_key_and_resumes_same_run(
         with connect(client, ANDROID_SOCKET, auth) as socket:
             ids, sync = subscribe_app(socket)
             assert sync["view"] == {"status": "waiting_clarification"}
+            assert "timeline" not in sync
             socket.send_json(
                 {
                     "type": "command",
