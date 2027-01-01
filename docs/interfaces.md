@@ -546,6 +546,8 @@ Hearts 자체 할 일을 [서버 DB](../app/integration/widget_store.py)에 저�
 
 ### Playground에서 Runtime 고르기
 
+[API를 여러 개 띄운 경우](development.md#한-호스트에서-api와-7a-배정기-분리)에도 아래 경로와 인증 방식이 같습니다. API가 바뀌면 원래 로그인이나 앱 키로 같은 `run_id`를 조회합니다. WebSocket은 연결마다 다시 협상하며 API가 이전 입력이나 명령을 자동 전송하지 않습니다. 원 실행부와 통신이 끊긴 경우에는 접수 결과가 불명확할 수 있으므로 새 실행을 만들기 전에 원 요청을 확인하세요.
+
 기본값은 기존 Runtime입니다. 웹 설정 `GET /config`의 `runtime_7a`가 참일 때 **7a · 큐 + Worker**를 선택할 수 있습니다. 선택한 텍스트 요청은 기본적으로 `POST /runs/queue`로 보냅니다. 아래의 Mock 가상 조회 조합에서만 접수를 두 단계로 나눕니다. 앱과 개발자 API는 기존 `POST /api/runs`를 사용합니다. [Android 일반 채팅](#android-일반-채팅에서-7a-시험하기)도 웹 전용 경로를 호출하지 않습니다.
 
 - `runtime`은 `7a`로 지정하고 `message`, `mode`(mock, openai, bedrock), `request_id`(UUID)를 함께 보냅니다. 기존 루프는 `previous_run_id`로 대화를 이어갈 수 있습니다. `agent_loop`가 `7c`(가상 조회) 또는 `7c-tools`(실제 조회)이면 이전 대화를 받지 않습니다. 실제 조회는 OpenAI와 Bedrock에서만 가능합니다. `llm_gateway`는 OpenAI에서만 선택하며 혼합 정책은 7c에서만 사용합니다. 첨부·음성·기기 제어용 필드는 받지 않습니다.

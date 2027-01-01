@@ -143,10 +143,16 @@ class WorkerPool:
                 await self.queue.sweep()
                 next_sweep = loop.time() + self.poll_seconds
             if not self._idle.empty() and not self._stopping:
+                options = {}
+                if self.queue.candidates:
+                    options["eligible"] = await self.queue.candidates()
+                    # 다른 프로세스에 접수 목록을 묻는 중에 종료 신호를 받을 수 있다.
+                    if self._stopping:
+                        break
                 index = self._idle.get_nowait()
                 claim = uuid4()
                 try:
-                    ticket = await self.queue.claim(self.instance_id, index, claim)
+                    ticket = await self.queue.claim(self.instance_id, index, claim, **options)
                 except psycopg.OperationalError:
                     # 이전 연결을 반환한 뒤 정책 잠금으로 커밋 종료를 확인한다.
                     ticket = await self.queue.claim(self.instance_id, index, claim, reconcile=True)

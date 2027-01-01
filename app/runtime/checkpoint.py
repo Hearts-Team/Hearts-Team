@@ -324,7 +324,7 @@ def _runtime_url() -> str:
 
 
 @asynccontextmanager
-async def runtime_owner() -> AsyncIterator[None]:
+async def runtime_owner() -> AsyncIterator[AsyncConnection | None]:
     """복원 전부터 종료 저장까지 중복 기동을 막는다. 분산 실행권을 부여하지 않는다."""
     url = _runtime_url()
     if not url:
@@ -361,7 +361,7 @@ async def runtime_owner() -> AsyncIterator[None]:
             except OSError:
                 raise RuntimeError("Runtime DB의 로컬 워커 잠금을 얻을 수 없습니다.") from None
 
-        yield
+        yield conn
 
 
 @asynccontextmanager

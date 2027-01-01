@@ -101,6 +101,12 @@ class _Turn:
 
 class _Jobs(JobQueue):
     _next_prune = 0.0
+    owns_lock: Callable[[], Awaitable[bool]] | None = None
+
+    async def check(self, ticket, *, reference=None):
+        if self.owns_lock and not await self.owns_lock():
+            raise Rejected(409, "STALE_TICKET")
+        await super().check(ticket, reference=reference)
 
     async def retire_unstarted(self, instance_id: UUID):
         # ready 전에 종료가 확인된 자체 풀만 평소 정리 대상에 넣는다.

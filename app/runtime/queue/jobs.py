@@ -1,5 +1,6 @@
 """여러 실행부의 선점 순서와 한도를 쓰기 DB에서 직렬화한다."""
 
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -110,6 +111,8 @@ async def release_slot(cur, ticket):
 
 
 class JobQueue(Commands):
+    candidates: Callable[[], Awaitable[list[UUID] | None]] | None = None
+
     def __init__(self, pool, registry):
         super().__init__(pool, registry)
         # 단일 API 프로세스가 자기 접수 거래의 결과를 대조 중인 경우에만 선점을 늦춘다.
@@ -144,7 +147,13 @@ class JobQueue(Commands):
                 raise Rejected(409, "INSTANCE_STATE")
 
     async def claim(
-        self, instance: UUID, worker: int, claim_id: UUID, *, reconcile=False
+        self,
+        instance: UUID,
+        worker: int,
+        claim_id: UUID,
+        *,
+        reconcile=False,
+        eligible: list[UUID] | None = None,
     ) -> Ticket | None:
         async with self.transaction() as cur:
             state = await policy(cur)
@@ -174,8 +183,9 @@ class JobQueue(Commands):
                 return None
             supported = list(set(node["handlers"]).intersection(self.registry.keys()))
             blocked = list(self.unconfirmed)
-            user = await one(cur, PICK, ("user", supported, blocked))
-            background = await one(cur, PICK, ("background", supported, blocked))
+            # 다른 실행부도 접수 대조가 끝난 턴만 선점한다. 잠금과 한도는 원래 거래에서 검사한다.
+            user = await one(cur, PICK, ("user", supported, blocked, eligible))
+            background = await one(cur, PICK, ("background", supported, blocked, eligible))
             if not user and not background:
                 return None
             turn = state["turn"]
