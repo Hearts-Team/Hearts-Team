@@ -15,7 +15,7 @@ from psycopg_pool import AsyncConnectionPool
 
 from app.contracts import Scope
 from app.core.config import RUNTIME_RETENTION_MINUTES
-from app.runtime.resume_turn import ResumeWrite, WaitConflict, resume_ref
+from app.runtime.resume_turn import ResumeWrite, WaitConflict, recover_turn, resume_ref
 
 from .queue.commands import (
     Access,
@@ -34,6 +34,7 @@ from .queue.pool import WorkerPool
 from .queue.receipts import Intake
 from .queue.store import capacity
 from .read_intake import READ_KEY_PATTERN, ReadAdmission, ReadIntake, is_read_key
+from .worker_turn import TurnLease
 
 logger = logging.getLogger(__name__)
 _NAME = "playground.turn"
@@ -54,10 +55,12 @@ class QueueFull(QueueUnavailable):
 class _Turn:
     scope: Scope
     run_id: UUID
-    perform: Callable[[], Awaitable[None]] | None
+    key: UUID
+    perform: Callable[[TurnLease], Awaitable[None]] | None
     admitted: asyncio.Event = field(default_factory=asyncio.Event)
     finished: asyncio.Event = field(default_factory=asyncio.Event)
     queue_id: UUID | None = None
+    restored: dict | None = field(default=None, repr=False)
     task: asyncio.Task | None = None
     error: BaseException | None = None
     closed: bool = False
@@ -310,7 +313,15 @@ class TurnQueue:
             return Failed()
         turn.task = asyncio.current_task()
         try:
-            await turn.perform()
+            await turn.perform(
+                TurnLease(
+                    work,
+                    access,
+                    turn.run_id,
+                    turn.key,
+                    lambda: not turn.closed and not turn.finished.is_set(),
+                )
+            )
             return Done(result_id=turn.run_id)
         except (asyncio.CancelledError, Exception) as exc:
             turn.error = exc
@@ -345,7 +356,7 @@ class TurnQueue:
         raise QueueUnavailable
 
     async def dispatch(
-        self, scope: Scope, run_id: UUID, key: UUID, perform: Callable[[], Awaitable[None]]
+        self, scope: Scope, run_id: UUID, key: UUID, perform: Callable[[TurnLease], Awaitable[None]]
     ):
         await self.start()
         # 같은 키가 재접수돼도 다른 프로세스/턴의 업무를 새 작업으로 실행하지 않는다.
@@ -359,7 +370,7 @@ class TurnQueue:
         ):
             raise QueueUnavailable
         ref = read.evidence if read else uuid4()
-        turn = self._turns[ref] = _Turn(scope, run_id, perform)
+        turn = self._turns[ref] = _Turn(scope, run_id, key, perform)
         try:
             try:
                 receipt = await self._submit(scope, ref, key, read)
@@ -393,12 +404,12 @@ class TurnQueue:
             if turn.task:
                 await asyncio.gather(turn.task, return_exceptions=True)
 
-    def bind_resume(self, scope: Scope, run_id: UUID, key: UUID, queue_id: UUID):
+    def bind_resume(self, scope: Scope, run_id: UUID, key: UUID, queue_id: UUID, value: dict):
         # 첫 Worker가 다른 복원 대상까지 선점할 수 있으므로 기동 전에 모두 연결한다.
         ref = resume_ref(run_id, key)
         if ref in self._turns:
             raise WaitConflict
-        self._turns[ref] = _Turn(scope, run_id, None, queue_id=queue_id)
+        self._turns[ref] = _Turn(scope, run_id, key, None, queue_id=queue_id, restored=value)
         self._jobs.unconfirmed.add(queue_id)
 
     async def discard_bound(self, scope: Scope, run_id: UUID, ref: UUID):
@@ -451,7 +462,7 @@ class TurnQueue:
         scope: Scope,
         run_id: UUID,
         key: UUID,
-        perform: Callable[[], Awaitable[None]],
+        perform: Callable[[TurnLease], Awaitable[None]],
         write: ResumeWrite | None,
         *,
         accepted: Callable[[], None],
@@ -474,7 +485,7 @@ class TurnQueue:
                 or write.value.get("resume_input") != str(ref)
             ):
                 raise WaitConflict
-            turn = self._turns[ref] = _Turn(scope, run_id, perform)
+            turn = self._turns[ref] = _Turn(scope, run_id, key, perform)
         try:
             while True:
                 try:
@@ -496,6 +507,23 @@ class TurnQueue:
                     return False
                 if turn.queue_id != queue_id:
                     raise WaitConflict
+            elif turn.restored is not None:
+                # 미진입 티켓이 남았으면 기존 sweep이 같은 작업을 회수할 때까지 기다린다.
+                # unconfirmed를 풀기 직전에 영수증·원본·미진입 여부를 다시 확인한다.
+                while True:
+                    try:
+                        match = await recover_turn(self._pool, scope, turn.restored)
+                    except Exception as exc:
+                        logger.warning("7a 기동 후속 대조 미확정 (%s)", type(exc).__name__)
+                    else:
+                        if not match or match[0] != turn.queue_id:
+                            raise WaitConflict
+                        if match[1]:
+                            turn.restored = None
+                            break
+                    if not self.available:
+                        raise WaitConflict
+                    await asyncio.sleep(1)
             accepted()
             turn.admitted.set()
             self._jobs.unconfirmed.discard(turn.queue_id)
@@ -522,6 +550,10 @@ class TurnQueue:
             raise
         except Exception as exc:
             logger.warning("7a 처리 미확정 (%s)", type(exc).__name__)
+            if isinstance(turn.error, WaitConflict) or (turn.task and not turn.finished.is_set()):
+                # 실행 중 Dispatcher가 중단되면 이전 Worker가 아직 쓰는 중일 수 있다.
+                # 호출자가 실행권 없이 실패 표식을 덮어쓰지 않는다.
+                raise WaitConflict from None
             raise QueueUnavailable from None
         if turn.error is not None:
             raise turn.error

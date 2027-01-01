@@ -5,6 +5,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from inspect import iscoroutine
 from time import monotonic, time
 from typing import Any, Protocol, TypeVar, overload
 from uuid import UUID, uuid4
@@ -24,6 +25,7 @@ from app.contracts.interfaces import StepDriver
 from app.core.logging import MOBILE_FAILURE_CODES, RunLog
 from app.core.throttling import failure_code
 from app.core.usage import UsageTracker
+from app.core.worker import active_turn
 
 from .state import GoalStep, RunProgress, StepState
 
@@ -257,6 +259,25 @@ class RunTrace:
             failure_code=self.model_failure_code if failure else None,
         )
 
+    async def _invoke(self, call: Awaitable[Result]) -> Result:
+        lease = active_turn.get()
+        if lease is None:
+            return await call
+        try:
+            await lease.check()
+            self.raise_if_stopped()
+        except BaseException:
+            if iscoroutine(call):
+                call.close()
+            raise
+        try:
+            result = await call
+        finally:
+            if not asyncio.current_task().cancelling():
+                await lease.check()
+        self.raise_if_stopped()
+        return result
+
     async def invoke_model(self, call: Awaitable[Result]) -> Result:
         self.model_calls += 1
         index = self.model_calls
@@ -264,7 +285,7 @@ class RunTrace:
         self.emit(AgentEventType.MODEL_STARTED, call_index=index)
         try:
             with self.log.call("model", index):
-                reply = await call
+                reply = await self._invoke(call)
         except asyncio.CancelledError:
             self.emit(AgentEventType.MODEL_CANCELLED, started=started, call_index=index)
             raise
@@ -362,7 +383,7 @@ class RunTrace:
         kept: Any = None
         try:
             with self.log.call("tool", fields["call_index"]):
-                result = kept = await call
+                result = kept = await self._invoke(call)
             if isinstance(result, ToolMessage) and result.status == "error":
                 # ToolNode가 실행 예외를 오류 메시지로 변환한 경우다.
                 return result

@@ -24,6 +24,7 @@ from app.contracts import AgentEventType, Task, ToolOutcome
 from app.contracts.interfaces import Arguments, StepDriver, StepSpec, StepStop, ToolSpec
 from app.core.bedrock_limiter import guard_sends
 from app.core.usage import active_usage, using
+from app.core.worker import active_turn
 from app.memory.evidence import MemoryInput
 
 from .state import AgentState, StepState
@@ -409,12 +410,18 @@ class ToolDispatcher:
 
         try:
             require_current()
+            lease = active_turn.get()
+            if lease:
+                await lease.check()
+                require_current()
             if observer is not None:
                 observer.before_step(step["call_id"], driver, execute=execute)
             if execute:
                 with trace.log.phase("action", step=step["steps"]):
                     async with within_deadline():
                         await driver.act_one()
+                if lease:
+                    await lease.check()
                 require_current()
                 with trace.log.phase("verify", step=step["steps"]):
                     finished = driver.verify_one()
@@ -429,6 +436,8 @@ class ToolDispatcher:
                     async with within_deadline():
                         with planning_scope():
                             action = await driver.plan_one()
+                if lease:
+                    await lease.check()
                 require_current()
                 if action is not None:
                     # 행동을 보내기 전에 한도를 차감하고 종류만 저장한다.

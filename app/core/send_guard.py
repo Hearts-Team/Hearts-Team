@@ -12,6 +12,7 @@ from .bedrock_limiter import check_before_send, verify_evidence
 from .budget import BudgetExceeded, Reservation
 from .pricing import PRICES
 from .quota import QuotaManager, QuotaSettings, QuotaSubject
+from .worker import active_turn
 
 if TYPE_CHECKING:
     from .plan_transport import PlanTransfer
@@ -134,6 +135,8 @@ async def check_openai_send(request) -> None:
     await check_input()
     if hold:
         await asyncio.to_thread(hold.confirm_balance)
+        if lease := active_turn.get():
+            await lease.check()
     guard.allow(hold, settings, generation, body=request.content if guard.plan else None)
 
 
@@ -161,4 +164,6 @@ def check_bedrock_send(**kwargs) -> None:
     if hold:
         verify()
         hold.confirm_balance()
+    if active_turn.get():
+        verify()
     guard.allow(hold, settings, generation)
