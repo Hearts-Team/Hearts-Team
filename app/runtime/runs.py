@@ -29,6 +29,9 @@ from app.contracts import (
     Clarification,
     ClarificationAnswer,
     Context,
+    LocationReply,
+    LocationRequest,
+    NearbyMap,
     ProgressPreview,
     ResultPreview,
     Scope,
@@ -48,6 +51,7 @@ from app.core.config import (
     BEDROCK_PRESETS,
     BEDROCK_THROTTLE_DELAYS,
     CLARIFICATION_TTL,
+    LOCATION_TTL,
     MEMORY_ANSWER_MAX_TOKENS,
     BedrockConfigError,
     BedrockPreset,
@@ -63,11 +67,11 @@ from app.core.throttling import failure_code
 from app.core.usage import UsageTracker, active_usage, using
 from app.core.worker import active_turn
 from app.integration import public_tools
-from app.integration.connectors import schedule
+from app.integration.connectors import kakao_local, schedule
 from app.integration.connectors import search as search_provider
 from app.integration.files import files_for
 from app.integration.venues import Book, CalendarPlan, Changed
-from app.interaction import web_search
+from app.interaction import nearby, web_search
 from app.interaction.computer_use import transport
 from app.interaction.computer_use.agent import WEB_RULES, browser_spec, build_browser_model
 from app.interaction.phone import PHONE_RULES, PhoneService, phone_tool
@@ -294,6 +298,8 @@ class RunView(BaseModel):
     booking_result: BookingResult | None = Field(default=None, exclude_if=lambda v: v is None)
     result_version: int | None = Field(default=None, exclude_if=lambda v: v is None)
     clarification: Clarification | None = None
+    location_request: LocationRequest | None = Field(default=None, exclude_if=lambda v: v is None)
+    nearby_map: NearbyMap | None = Field(default=None, exclude_if=lambda v: v is None)
     frame: int = 0
     jpeg: str | None = None
     browser_progress: str | None = None
@@ -347,6 +353,9 @@ class RunRecord(BaseModel):
     file_revisions: dict[UUID, str] = Field(default_factory=dict, exclude_if=lambda v: not v)
     # 요청을 받은 시각. 재시작한 뒤에도 "이번 주"를 말한 날로 계산한다. 이전 기록에는 없다.
     received_at: datetime | None = None
+    # 기기의 위치 사용 허용 여부만 저장한다. 받은 좌표는 저장하지 않는다.
+    location: bool = Field(default=False, strict=True, exclude_if=lambda v: not v)
+    can_show_map: bool = Field(default=False, strict=True, exclude_if=lambda v: not v)
     search: web_search.SearchPreview | None = None
     # 기존 승인 대기 기록에는 표시 정보가 없다.
     previews: RunPreviews = Field(default_factory=RunPreviews)
@@ -605,6 +614,8 @@ class Run:
         record_start: datetime | None = None,
         previous_visit: tuple[UUID, str] | None = None,
         chat_round: UUID | None = None,
+        location: bool = False,
+        can_show_map: bool = False,
     ):
         task = (
             tool_read.task
@@ -620,6 +631,8 @@ class Run:
         self.queued = queued
         self.decision_7c = decision_7c
         self.request_id = request_id
+        self.location = location
+        self.can_show_map = can_show_map
         self.files = list(files)
         self.file_revisions = dict(file_revisions or {})
         self.file_tools_pending = bool(files or any(previous_files))
@@ -739,6 +752,12 @@ class Run:
         self.venue_calendar: CalendarPlan | None = None
         self.venue_follow_up = False
         self.received_at: datetime | None = None
+        self.location = False
+        self.can_show_map = False
+        self.location_request: LocationRequest | None = None
+        self._location: asyncio.Future[LocationReply] | None = None
+        # 지도는 답변과 함께 한 번 보여 준다. 장소 좌표를 실행 기록에 저장하지 않는다.
+        self.nearby: nearby.Found | None = None
         self.voice_character = voice_character
         self.lookups: list[Lookup] = []
         self.approval: Approval | None = None
@@ -879,6 +898,8 @@ class Run:
         run.search = record.search
         run.approval = record.approval
         run.clarification = record.clarification
+        run.location = record.location
+        run.can_show_map = record.can_show_map
         run.answer = record.answer
         run.waiting = record.waiting
         run.memory_note = conversation.safe_note(record.memory_note)
@@ -1131,6 +1152,41 @@ class Run:
         self.search = preview
         self._publish(self.events.next_event("search", search=preview.model_dump(mode="json")))
 
+    async def _locate(self) -> nearby.Point | None:
+        """앱에 현재 위치를 한 번 요청한다. 좌표는 반환만 하고 이벤트와 실행 기록에 넣지 않는다."""
+        self._location = asyncio.get_running_loop().create_future()
+        self.location_request = LocationRequest(
+            request_id=uuid4(), expires_at=datetime.now(UTC) + LOCATION_TTL
+        )
+        try:
+            # 복원한 실행은 새로 요청하므로 지난 요청을 저장하지 않는다.
+            data = {"run_id": str(self.id), **self.location_request.model_dump(mode="json")}
+            self.events.live(LiveFrame(self.events.last_sse_id + 1, "location_request", data))
+            self.changed.set()
+            async with asyncio.timeout(LOCATION_TTL.total_seconds()):
+                return (await self._location).point
+        except TimeoutError:
+            return None
+        finally:
+            self.location_request = self._location = None
+
+    def _nearby_found(self, found: nearby.Found) -> None:
+        self.nearby = self.nearby.merged(found) if self.nearby else found
+
+    def _nearby_map(self) -> NearbyMap | None:
+        if not (self.can_show_map and self.nearby and self.result):
+            return None
+        if self.result.status != TaskStatus.COMPLETED:
+            return None
+        return self.nearby.shown(self.result.message)
+
+    def submit_location(self, reply: LocationReply) -> bool:
+        request = self.location_request
+        if not request or request.request_id != reply.request_id or self._location.done():
+            return False
+        self._location.set_result(reply)
+        return True
+
     def _browser_progress(self, progress, jpeg, url):
         self.browser_progress = progress
         if jpeg:
@@ -1283,6 +1339,8 @@ class Run:
             clarification=public_check_question(self.pending_question)
             if self.check
             else self.pending_question,
+            location_request=self.location_request,
+            nearby_map=self._nearby_map(),
             task_preview=self.previews.task(self.task.source),
             progress_preview=progress,
             result_preview=result,
@@ -1534,6 +1592,8 @@ class Run:
             events=self.events.saved,
             last_sse_id=self.events.last_sse_id,
             lookups=self.lookups,
+            location=self.location,
+            can_show_map=self.can_show_map,
             search=self.search,
             trace=self.trace.snapshot() if self.trace else None,
             log_key_id=self.log_key_id,
@@ -2075,6 +2135,27 @@ class Run:
                 already_searched=self._search_finished,
             )
             tools.append(ToolSpec(tool=tool, needs_approval=False, display_name="웹 검색"))
+        if self.mode != "mock" and self.task.scope.account_id is None and kakao_local.enabled():
+            here = nearby.HERE_RULES if self.location else nearby.ASK_RULES
+            maps = nearby.MAP_RULES + nearby.SHOW_RULES if self.can_show_map else nearby.TEXT_RULES
+            rules.append(maps + nearby.RULES + here)
+            tools.append(
+                ToolSpec(
+                    tool=nearby.nearby_tool(
+                        self._locate if self.location else None, self._nearby_found
+                    ),
+                    needs_approval=False,
+                    display_name="주변 장소 찾기",
+                )
+            )
+            if self.can_show_map:
+                tools.append(
+                    ToolSpec(
+                        tool=nearby.map_tool(self._nearby_found),
+                        needs_approval=False,
+                        display_name="지도에 보여 주기",
+                    )
+                )
         if self.mode != "mock" and transport.enabled():
             rules.append(web_search.BROWSER_RULES if search else WEB_RULES)
             tools.append(

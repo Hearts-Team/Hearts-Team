@@ -60,6 +60,11 @@ class Config(BaseModel):
     phone_enabled: bool = False
     memory_enabled: bool = False
     memory: MemoryConfig = MemoryConfig()
+    location_requests: bool = Field(
+        default=False,
+        description="true이면 실행을 시작할 때 location과 can_show_map을 보낼 수 있고 "
+        "location_request에 POST /api/runs/{run_id}/location으로 답합니다.",
+    )
     continues_runs: bool = Field(
         default=False, description="실행을 시작할 때 previous_run_id를 받을 수 있는지"
     )

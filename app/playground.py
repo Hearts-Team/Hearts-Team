@@ -61,10 +61,21 @@ from app.core.server_logging import protect_server_logs
 from app.developer_openapi import SCHEMA_PATH, developer_schema
 from app.developer_openapi import Config as ServerConfig
 from app.integration import gmail_connection, gmail_mail, google_login, social_login
-from app.integration.connectors import schedule
+from app.integration.connectors import kakao_local, schedule
 from app.integration.connectors import search as search_provider
 from app.integration.connectors.kat import RESULT_PATH, KatClient, KatSettings
-from app.interaction import account, agenda, answer_reports, booking, inbox, phone, web_search
+from app.interaction import (
+    account,
+    agenda,
+    ai_consent,
+    answer_reports,
+    booking,
+    inbox,
+    nearby,
+    phone,
+    web_search,
+)
+from app.interaction.ai_consent import Consent as ExternalConsent
 from app.interaction.booking_partner import Partner
 from app.interaction.computer_use import transport
 from app.interaction.computer_use.agent import WEB_DESCRIPTION
@@ -108,6 +119,7 @@ SIGNUP_PREFIXES = (google_login.PUBLIC_PREFIX, *social_login.PUBLIC_PREFIXES)
 
 
 class Config(ServerConfig):
+    ai_consent: ExternalConsent | None = Field(default=None, exclude_if=lambda value: value is None)
     match: dict[str, int | bool] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -264,6 +276,7 @@ def install_playground(
             "/runs/records/search",
             "/api/runs/records/search",
             "/api/account",
+            "/api/runs/ai-consent",
             "/runs/read",
             "/runs/tools",
             "/runs/gateway",
@@ -390,6 +403,21 @@ def install_playground(
         except HTTPException as exc:
             return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
 
+    async def account_choice(connection, owner: str):
+        # 앱과 쿠키 세션의 대화는 분리하되 같은 키 소유자의 외부 전송 선택은 하나다.
+        store = connection.state.storage.store
+        if not isinstance(store, RuntimeStore) and not owner.startswith(SIGNUP_PREFIXES):
+            return None  # DB 없이 쓰는 팀 테스트 서버
+        return await ai_consent.state(store, scope_for("api", owner))
+
+    async def permitted(connection, owner: str) -> bool:
+        choice = await account_choice(connection, owner)
+        # 구버전은 계정 선택 전까지 기존 기기 동의를 사용한다. 철회 후에는 예외가 없다.
+        legacy = "x-iris-ai-consent" not in connection.headers
+        if choice is None:
+            return legacy
+        return choice.agreed or (legacy and choice.revision == 0)
+
     async def authenticated(
         request: Request,
         call_next,
@@ -425,6 +453,14 @@ def install_playground(
             scope_for("api", identity[1]) if request.state.web_session else None
         )
         path = request.url.path
+        request.state.ai_consent = None
+        if identity[0] in {"api", "session"}:
+            if path in {"/api/config", "/config"} and isinstance(
+                request.state.storage.store, RuntimeStore
+            ):
+                request.state.ai_consent = await account_choice(request, identity[1])
+            elif ai_consent.requires_check(request) and not await permitted(request, identity[1]):
+                return JSONResponse({"detail": "외부 AI 전송 동의가 필요해요."}, status_code=428)
         # 첨부는 본문을 읽기 전에 알린 크기로 거절한다. 실제 크기는 라우터가 읽으면서 다시 확인한다.
         if request.method == "POST" and path in file_api.UPLOAD_PATHS:
             if refusal := file_api.refused_size(request):
@@ -546,6 +582,9 @@ def install_playground(
         ]
         if search_provider.provider() is not None:
             tools.append({"name": "web_search", "description": web_search.DESCRIPTION})
+        if kakao_local.enabled():
+            tools.append({"name": "find_nearby_places", "description": nearby.DESCRIPTION})
+            tools.append({"name": "show_on_map", "description": nearby.MAP_DESCRIPTION})
         if transport.enabled():
             tools.append({"name": "browser_use", "description": WEB_DESCRIPTION})
         for tool in (ask_user, planner.plan_task):
@@ -573,7 +612,9 @@ def install_playground(
             "runtime_7a": queue_available,
             "runtime_read_receipts": queue_available,
             "continues_runs": True,
+            "location_requests": kakao_local.enabled(),
             "user_id": request.state.scope.user_id,
+            "ai_consent": request.state.ai_consent,
             "shared": shared,
             "web_session": request.state.web_session,
             "developer_keys": request.state.can_manage_keys,
@@ -759,7 +800,9 @@ def install_playground(
             if key_id is None:
                 return True
             with accounts.enter(identity[1], False):
-                return await session_user(socket, key_id) == identity[1]
+                return await session_user(socket, key_id) == identity[1] and await permitted(
+                    socket, identity[1]
+                )
 
         def command_access():
             # HTTP와 같이 명령 처리와 계정 삭제가 겹치지 않게 한다. 구독 중에는 점유하지 않는다.
@@ -787,6 +830,7 @@ def install_playground(
             },
         )
         api.include_router(account.router)
+        api.include_router(ai_consent.router)
         api.include_router(answer_reports.router)
         api.include_router(mobile_router)
         api.get("/runs/{run_id}/timeline", include_in_schema=False)(android_timeline)

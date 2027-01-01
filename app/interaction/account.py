@@ -15,6 +15,7 @@ from psycopg_pool import PoolTimeout
 from app.contracts import ApprovalStatus, Scope
 from app.core.developer_keys import digest
 from app.integration.widget_store import owner_key
+from app.interaction import ai_consent
 from app.interaction.widget_provider import HeartsWidgets
 from app.runtime.checkpoint import RuntimeStore
 from app.runtime.queued_turn import erase_turns
@@ -71,6 +72,7 @@ async def erase_scope(conn, scope: Scope):
     pair = f"{u}.{a}"
     # 원문을 쓰는 작업은 동의 행을 잠근다. 동의부터 지워야 뒤이어 지운 원문이 다시 생기지 않는다.
     await conn.execute("DELETE FROM runtime.store WHERE prefix=%s", (consent_prefix(scope),))
+    await conn.execute("DELETE FROM runtime.store WHERE prefix=%s", (ai_consent.prefix(scope),))
     for qualified in TABLES:
         table = sql.Identifier(*qualified.split("."))
         await conn.execute(

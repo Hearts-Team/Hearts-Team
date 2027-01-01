@@ -83,10 +83,10 @@ class RunEvent(BaseModel, frozen=True, extra="forbid"):
 
 @dataclass(frozen=True)
 class LiveFrame:
-    """음성·예약 제안 알림은 복원 때 본문을 재전송하지 않는다."""
+    """음성·위치 요청·예약 제안 알림은 복원 때 본문을 재전송하지 않는다."""
 
     sse_id: int
-    kind: VoiceKind | Literal["approval", "clarification"]
+    kind: VoiceKind | Literal["location_request", "approval", "clarification"]
     data: dict
 
 

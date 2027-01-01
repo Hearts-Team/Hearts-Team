@@ -35,9 +35,9 @@ Pydantic 모델로 데이터 형식을 검증합니다.
 | [verification.py](../app/contracts/verification.py) | Verification | operation_id, verdict, checked_at, evidence, reason(선택) | integration → runtime |
 | [interfaces.py](../app/contracts/interfaces.py) | ToolSpec | tool, needs_approval, prepare(선택), preview(선택), revise(선택), recover(선택), retry_on_unknown(선택), stepper(선택), direct_answer(선택), display_name(선택) | interaction, integration → runtime |
 
-## iOS 첫 대화
+## iOS와 Android 첫 대화
 
-[첫 대화 라우터](../app/runtime/match.py)는 공용 서버의 기존 API 키와 `X-Hearts-Platform: ios`를 사용합니다.
+[첫 대화 라우터](../app/runtime/match.py)는 공용 서버의 기존 API 키와 `X-Hearts-Platform` 헤더 하나를 사용합니다. 값은 `ios` 또는 `android`입니다. 같은 계정은 두 플랫폼에서 진행 중인 대화, 남은 시간, 확인 글과 확정한 기억을 공유합니다.
 `RUNTIME_DATABASE_URL`로 연결한 PostgreSQL, `HEARTS_MEMORY=1`, 기존 `memory_extract` 모델 설정,
 음성 전용 `HEARTS_MATCH_OPENAI_API_KEY`와 대상 `HEARTS_MATCH_USER_ID`가 필요합니다.
 대상은 `/api/config`의 user_id 한 개입니다. 전체 계정에 열 때만 `all`로 지정합니다.
@@ -50,14 +50,14 @@ Pydantic 모델로 데이터 형식을 검증합니다.
 | GET /api/config | 대상에게만 `match`에 `{"version":1,"seconds":600,"voice":true}`를 줍니다. 로그인 전에는 전체 활성화 시에만 GET /api/runs/match/capabilities에서 같은 공개 설정을 줍니다. |
 | GET /api/runs/match | `status`는 none, talking, decide, declined, review, done 중 하나입니다. 진행 중이면 id, agent, mode, assistant, seconds_left가 있습니다. |
 | POST /api/runs/match | request_id(UUID), agent(dawnmist, moonhalo, tangerine), language(ko 또는 en), mode(voice 또는 text), consent(true). 재연결과 방식 변경에도 첫 시작 시각부터 600초입니다. |
-| POST /api/runs/match/{id}/voice | request_id, consent, sdp(오디오만). NDJSON의 answer.sdp로 WebRTC를 잇습니다. ready, ping, clock.seconds_left, user.text, assistant.text, verdict.together, end.reason을 보냅니다. |
+| POST /api/runs/match/{id}/voice | request_id, consent, sdp(오디오만). 선택 필드 `voice`는 연결마다 `noeul`(기본) 또는 `sandeul`입니다. 다시 연결해도 기존 대화와 종료 시각을 유지합니다. NDJSON의 answer.sdp로 WebRTC를 잇습니다. ready, ping, clock.seconds_left, user.text, assistant.text, verdict.together, end.reason을 보냅니다. |
 | POST /api/runs/match/{id}/messages | request_id, text. 같은 NDJSON으로 다음 질문을 반환합니다. 같은 요청을 재전송해도 새 턴을 만들지 않습니다. |
 | POST /api/runs/match/{id}/decision | `{"together":true}`면 확인 글을 엽니다. false이면 초안을 폐기합니다. 서버는 호칭 외에 사용자 발화로 확인된 내용이 하나라도 있을 때만 결정을 묻습니다. |
 | GET /api/runs/match/{id}/review | 대화 중 준비한 `{"segments":[{"text":"답은 "},{"text":"짧게","fact":"f1"},{"text":" 드릴게요."}]}`를 읽습니다. 공백을 유지합니다. |
 | PUT /api/runs/match/{id}/review | `{"edits":[{"fact":"f1","text":""}]}`처럼 변경분만 보냅니다. 빈 값은 제외하고 수정하지 않은 것은 강조된 원문만 기존 기억으로 옮깁니다. 확인과 초안 삭제는 한 트랜잭션입니다. |
 | GET /api/runs/match/{id}/morning | 삭제한 기억은 빼고 같은 segments 규격으로 인사를 만듭니다. |
 
-음성과 자막의 보관 범위는 [첫 대화와 기억 확인](privacy.md#ios-첫-대화와-기억-확인)을 따릅니다.
+음성과 자막의 보관 범위는 [첫 대화와 기억 확인](privacy.md#ios와-android-첫-대화와-기억-확인)을 따릅니다.
 키를 비워 기능을 중지해도 확정한 기억은 기존 기억 API에서 관리할 수 있습니다.
 
 ## iPhone 예약 알림과 제안함
@@ -196,6 +196,21 @@ API 키로 호출할 때는 경로 앞에 `/api`를 붙입니다. 소유자는 �
 - `items`가 비어 있으면 유효한 기억이 없는 것입니다. 서버가 기억을 새로 저장하는지는 `GET /config`의 `memory_enabled`로 확인합니다.
 - `text`에는 사용자가 쓴 글이 그대로 들어 있으므로 화면에는 문자로만 표시하고 HTML로 해석하지 않습니다.
 - Playground에서는 상단의 **기억**에서 목록을 보고 한 건씩 고치거나 지웁니다. 바꿔 말하기 전의 말은 따로 저장돼 있으므로, 나중에 한 말만 지우면 예전 말이 다시 쓰일 수 있다고 삭제 확인 창에서 알립니다.
+
+### 외부 AI 전송 동의
+
+공용 서버의 `GET /api/config` 응답에 `ai_consent`가 있습니다. 로그인 키가 달라져도 같은 소유자의 앱과 웹은 같은 선택을 읽습니다. `user_id`는 요청 본문으로 받지 않습니다.
+
+| 요청 | 동작 |
+| --- | --- |
+| `GET /api/runs/ai-consent` | 처음에는 `{"version":3,"revision":0,"agreed":false,"decided_at":null}`을 반환합니다. |
+| `PUT /api/runs/ai-consent` | 화면에 표시한 안내 버전과 마지막 조회 번호를 담아 `{"version":3,"revision":0,"agreed":true}`를 보냅니다. 철회는 `agreed`를 `false`로 바꿉니다. 응답은 조회와 같은 형식입니다. |
+
+- 변경마다 서버가 `revision`을 하나 올리고 `decided_at`에 UTC 시각을 기록합니다. 이미 적용한 선택을 다시 보내면 처음 저장한 값을 돌려줍니다.
+- 안내가 바뀌면 이전 동의는 효력이 없습니다. 안내 버전이 다르거나 철회 전 화면에서 뒤늦게 동의하면 409입니다. 저장 응답을 잃거나 503이 오면 현재 상태를 다시 조회합니다. 단말에 있던 동의만으로 서버 동의를 만들지 않습니다.
+- 새 앱과 웹 프록시는 요청에 `X-Iris-AI-Consent: 3`을 보냅니다. 이 헤더가 없고 계정에 선택 이력이 없을 때만 기존 기기 동의를 사용하도록 허용합니다. 철회나 안내 변경으로 기존 동의가 무효가 되면 구버전도 차단합니다.
+- 428은 외부 AI 전송 동의가 필요하다는 뜻입니다. 새 작업을 재전송하지 말고 설정을 다시 조회하세요. 회원탈퇴, 신고, 실행 취소, 통화 종료 및 별도 기록 선택은 철회 후에도 가능합니다.
+- [저장 범위와 삭제](privacy.md#외부-ai-전송-동의)는 아래 민감정보 기억과 개선용 사용 기록의 선택과 별개입니다.
 
 ### 민감정보 기억 동의
 
@@ -671,6 +686,7 @@ iPhone의 [화면 이미지 전송](mobile-use.md#iphone-화면-이미지)은 �
 | `GET /runs/{run_id}` | status, 최종 message, 요약 summary, 가상 일정 입출력 lookups를 반환합니다. 추가 질문은 `waiting_clarification`과 `clarification`에서 확인합니다. 답변 저장 중에는 503을 반환하므로 조회만 재시도합니다. 일반 도구의 승인 대기 중에는 `status`가 `waiting_approval`이고 `approval`에 승인안이 있습니다. [테스트용 예약 승인 표시](notification-contracts.md#앱에-선택지를-표시할-때)는 별도 필드를 사용합니다. |
 | `GET /runs/{run_id}/events` | SSE로 AgentEvent, 공개 검색 진행 상황, 추가 질문 알림, 승인 요청, 요청한 음성 출력을 보내고 마지막에 `result`로 조회 응답을 보냅니다. |
 | `POST /runs/{run_id}/answer` | [추가 질문](#추가-질문)에 답합니다. 실행 소유자가 현재 질문 ID와 답변을 하나만 보냅니다. 답변과 재개 상태의 저장을 확인하면 200, 확인하지 못하면 503을 반환합니다. |
+| `POST /runs/{run_id}/location` | [서버가 요청한 현재 위치](#주변-장소-찾기)를 한 번 보냅니다. 204를 반환합니다. |
 | `POST /runs/{run_id}/decision` | 일반 도구는 `{"approval_id":"…","approve":true}`로 승인하거나 `false`로 거절합니다. 승인 시 도구가 허용한 변경만 `edits`에 담을 수 있습니다. [테스트용 예약 결정](notification-contracts.md#앱에-선택지를-표시할-때)은 승인 시 `option_id`가 필요하며 `edits`를 받지 않습니다. 결정을 [실행 저장소](development.md#실행-상태-저장)에 저장하면 200을 반환합니다. 도구 실행 결과는 별도로 확인합니다. 유효하지 않은 수정이나 선택은 422, 이미 처리했거나 만료된 승인안은 409, 저장을 확인할 수 없으면 503을 반환합니다. 응답이 끊기거나 503을 받으면 실행 상태를 먼저 조회하세요. |
 | `POST /runs/{run_id}/cancel` | 종료 저장을 확인한 뒤 200과 확정된 결과를 반환합니다. 정상 완료가 앞섰다면 기존 결과를 반환합니다. 저장 여부가 불명확하면 503입니다. 같은 실행을 조회하고 필요하면 취소를 다시 요청하세요. 재시작 후 404만으로 취소 성공을 판단할 수 없습니다. |
 | `POST /runs/files`, `DELETE /runs/files/{file_id}` | [채팅에 첨부할 파일](#채팅-첨부)을 올리거나 지웁니다. |
@@ -1029,6 +1045,32 @@ ElevenLabs에 보내는 텍스트는 최종 답변의 문장으로 한정합니�
 ### 공공데이터 조회
 
 [공공 API 도구](public-api-catalog.md)는 활용 승인을 받고 서버가 허용한 서비스 중에서 선택합니다. 페이지를 지원하는 조회는 선택 인자 `page`로 한 페이지씩 요청합니다.
+
+### 주변 장소 찾기
+
+서버에 `KAKAO_REST_API_KEY`가 있으면 `GET /config`의 `location_requests`가 true이고 `tools`에 `find_nearby_places`와 `show_on_map`이 있습니다. 모델은 정해진 낱말이 아니라 사용자가 갈 곳을 고르거나 위치를 알아야 하는 상황인지를 보고 두 도구를 고릅니다. `find_nearby_places`는 거리순으로 이름, 주소, 직선거리와 카카오맵 링크를 찾습니다. 1km 안에 없으면 3km, 10km로 넓혀 찾고, 사용자가 거리를 말했으면 그 안에서만 찾습니다. `show_on_map`은 이름을 아는 장소를 지도에 보여 주며 기기 위치를 요청하지 않습니다. 이름이 같은 다른 곳이 있으면 그 주소를, 일부만 조회하지 못했으면 그 이름을 모델에 알립니다. 평점과 영업시간은 없습니다. 규격은 [LocationRequest, LocationReply와 NearbyMap](../app/contracts/location.py)입니다.
+
+1. 사용자가 앱에서 현재 위치 사용을 허용했으면 `POST /runs`에 `"location": true`를 넣습니다. 좌표는 넣지 않습니다. `location_requests`가 없는 서버는 이 필드를 422로 거절하므로 먼저 확인합니다.
+   지도를 그릴 수 있는 앱은 `"can_show_map": true`도 함께 넣습니다. 이 값이 없으면 `show_on_map`과 `nearby_map` 없이 장소의 이름, 주소와 링크로 답합니다. iOS와 웹은 아직 보내지 않습니다.
+2. 사용자가 “강남역 근처 카페”처럼 장소를 말하면 기기 위치를 요청하지 않습니다. 장소가 없고 위치 사용을 허용했으면 SSE로 `location_request`를 보내고 실행 조회에도 같은 `request_id`와 `expires_at`을 표시합니다. 실행 상태는 `running`입니다.
+3. 앱은 20초 안에 `POST /runs/{run_id}/location`으로 답합니다. 거부했거나 읽지 못했으면 `request_id`만 보냅니다.
+4. 완료된 실행의 결과에 `nearby_map`이 있으면 앱이 지도를 그립니다. 답변에 이름이 나온 장소를 가까운 순서로 최대 5곳 보냅니다. 이름이 하나도 없으면 가까운 5곳입니다. `show_on_map`으로 고른 장소는 모두 보내고 `distance_m`은 null입니다. `show_on_map`을 다시 부르면 나중에 고른 장소만 보냅니다.
+
+```json
+{"request_id":"4b8d3c1e-6a53-4a0e-9b0c-2f6f1f3f7a10","latitude":37.123456,"longitude":127.654321}
+```
+
+```json
+{"nearby_map":{"center":null,"places":[{"name":"가상 카페","latitude":37.124,"longitude":127.654,"address":"가상시 가상로 1","distance_m":60,"url":"https://place.map.kakao.com/1"}]}}
+```
+
+- 위치를 받지 못하거나 허용하지 않은 기기이면 모델이 [추가 질문](#추가-질문)으로 지역을 묻습니다.
+- 한 번에 여러 곳을 찾아도 위치는 한 번만 요청합니다. 추가 질문에 답해 재개했거나 서버가 재시작했으면 다시 요청할 수 있습니다.
+- 이미 받았거나 만료된 요청은 409, 형식 오류는 422입니다. 다시 받은 과거 이벤트에 답해도 409이며 실행에는 영향이 없습니다.
+- `center`는 사용자가 말한 기준 장소입니다. 현재 위치로 찾았으면 null이며 앱이 자기가 보낸 위치를 표시합니다. 서버는 받은 위치를 돌려주지 않습니다.
+- `url`은 카카오맵 장소 페이지입니다. 리뷰, 사진, 길찾기는 이 링크로 엽니다.
+- `nearby_map`은 서버 메모리에만 있습니다. 서버가 재시작하면 글 답변만 남습니다.
+- 현재 위치 좌표는 저장하지 않습니다. 카카오에는 약 100m로 줄여 보내고 거리는 서버가 원래 좌표로 계산합니다. [외부 전송 범위](privacy.md#외부로-보내는-정보)
 
 ### 공용 웹 탐색
 

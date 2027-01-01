@@ -1940,6 +1940,19 @@ def test_dispatcher_loss_does_not_replace_active_run_with_failure(postgres, monk
         await until(offline.is_set)
         raise queued_turn.QueueUnavailable
 
+    cancellations = []
+    decide = _Jobs.decide
+
+    async def observe_cancel(self, scope, run_id, command, **kwargs):
+        try:
+            result = await decide(self, scope, run_id, command, **kwargs)
+        except Rejected as exc:
+            cancellations.append((run_id, command, exc.code))
+            raise
+        cancellations.append((run_id, command, "accepted"))
+        return result
+
+    monkeypatch.setattr(_Jobs, "decide", observe_cancel)
     monkeypatch.setattr(DemoModel, "ainvoke", block)
     monkeypatch.setattr(queued_turn.TurnQueue, "_wait", unavailable)
     with local_client() as client:
@@ -1952,19 +1965,27 @@ def test_dispatcher_loss_does_not_replace_active_run_with_failure(postgres, monk
         offline.set()
         client.portal.call(until, lambda: run.worker.done())
         assert run.expired and not run.result
-        # 재요청 전에 _retire가 중단된 작업을 취소한다. 이 명령의 영수증만 한 건 늘어난다.
-        cancelled = resume_snapshot(postgres, run_id)
-        assert cancelled == {**original, "receipts": original["receipts"] + 1}
+        # 작업 종료가 _retire의 취소보다 빠르면 ENDED로 거절되어 영수증을 발급하지 않는다.
+        ((queue_id, command, outcome),) = cancellations
+        assert queue_id == original["queue_id"] and command.action == "cancel"
+        assert outcome in ("accepted", "ENDED")
         assert postgres.execute(
+            "SELECT state FROM runtime.rt_run WHERE run_id=%s", (queue_id,)
+        ).fetchone() == ("ended",)
+        expected = [(command.command_id, "accepted", "cancel")] if outcome == "accepted" else []
+        cancelled = resume_snapshot(postgres, run_id)
+        assert cancelled == {**original, "receipts": original["receipts"] + len(expected)}
+        actual = postgres.execute(
             """
-            SELECT h.state, c.decision->>'action'
+            SELECT h.key_id, h.state, c.decision->>'action'
             FROM runtime.rt_receipt h
             JOIN runtime.rt_client_command c
               ON c.owner=h.owner AND c.command_id=h.key_id AND c.run_id=h.run_id
             WHERE h.run_id=%s AND h.kind='command'
             """,
-            (original["queue_id"],),
-        ).fetchall() == [("accepted", "cancel")]
+            (queue_id,),
+        ).fetchall()
+        assert actual == expected
         if evicted:
             client.app_state["runs"].pop(run.id)
         assert client.post("/runs", json=direct(body)).status_code == 503

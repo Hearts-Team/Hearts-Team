@@ -32,6 +32,8 @@ MAX_THROTTLE_WAIT = 90
 # 실행 상태를 저장하고 멈추므로 사용자가 나중에 돌아와 승인할 수 있다.
 APPROVAL_TTL = timedelta(minutes=30)
 CLARIFICATION_TTL = timedelta(minutes=30)
+# 앱이 화면에 떠 있을 때 위치를 한 번 읽어 보내는 시간. 지나면 지역을 묻는다.
+LOCATION_TTL = timedelta(seconds=20)
 # 마지막 저장부터 복구에 쓸 실행과 통화 기록을 보관한다. 입력 대기보다 길어야 한다.
 RUNTIME_RETENTION_MINUTES = 2 * 60
 MAX_CLARIFICATIONS = 3

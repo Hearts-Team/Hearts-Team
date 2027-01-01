@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 
 from app.contracts import Action
 from app.core.developer_keys import issue
+from app.interaction import ai_consent
 from app.playground import scope_for
 from tests.interaction.test_phone import FakeKat
 
@@ -25,6 +26,11 @@ def fake():
 
 @pytest.fixture
 def client(proxy, engine, monkeypatch, fake):
+    # 이 시험은 동의한 사용자에게 발신 규칙이 동일하게 적용되는지 검사한다.
+    async def accepted(store, scope):
+        return ai_consent.Consent(agreed=True, revision=1)
+
+    monkeypatch.setattr(ai_consent, "state", accepted)
     monkeypatch.setenv("KAT_API_KEY", "fake")
     monkeypatch.delenv("KAT_RESULT_URL", raising=False)
     monkeypatch.delenv("KAT_RESULT_SECRET", raising=False)

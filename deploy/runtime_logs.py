@@ -43,8 +43,8 @@ LABELS = {
     "tool_outcome": {"succeeded", "partial", "failed", "unknown"},
     "tool_name": frozenset(
         (
-            "browser_use get_schedule make_phone_call other public_data "
-            "update_calendar_event web_search"
+            "browser_use find_nearby_places get_schedule make_phone_call other public_data "
+            "show_on_map update_calendar_event web_search"
         ).split()
     ),
     "model_id": frozenset(

@@ -15,7 +15,7 @@ from app.memory.match_store import Match, MatchStore
 from app.memory.store import MemoryStore
 from app.playground import scope_for
 from app.runtime import match
-from app.runtime.match_voice import Interview
+from app.runtime.match_voice import Interview, initial_input
 
 from .api_helpers import shared_client
 from .test_live_voice import offer
@@ -59,6 +59,20 @@ def test_only_exact_non_sensitive_user_evidence():
     assert blocked("인증번호 123456")
     assert not blocked(ANSWER)
     assert "10분" in script("moonhalo", "ko", 600)
+
+
+def test_greeting_uses_selected_language_and_resume_keeps_evidence_unprivileged():
+    state = Match(request_id=uuid4(), agent="moonhalo", language="en", mode="voice", deadline=600)
+    (greeting,) = initial_input(state)
+    assert greeting["role"] == "developer"
+    assert "Moon Halo" in greeting["content"][0]["text"]
+    state.draft = grounded(Draft(), "", ANSWER, composition(candidate()))
+    user, resume = initial_input(state)
+    assert user == {"role": "user", "content": [{"type": "input_text", "text": "수채화"}]}
+    assert resume["role"] == "developer"
+    assert "Resume" in resume["content"][0]["text"]
+    assert "수채화" not in resume["content"][0]["text"]
+    assert "Moon Halo" not in resume["content"][0]["text"]
 
 
 def test_names_alone_and_fragment_boundaries():
@@ -179,12 +193,20 @@ def test_abort_and_discard(service):
 
 
 @pytest.mark.runtime_db
-def test_webrtc_wire_to_prepared_review(service, transport, monkeypatch):
+@pytest.mark.parametrize("platform", ["ios", "android"])
+@pytest.mark.parametrize("selection", [{}, {"voice": "sandeul"}])
+def test_webrtc_wire_to_prepared_review(service, transport, monkeypatch, platform, selection):
     client, scope = service
+    client.headers["X-Hearts-Platform"] = platform
+    assert client.get("/api/config").json()["match"] == match.SUPPORT
     base = start(client, "voice")
     assert (
         client.post(base + "/voice", json=offer() | {"sdp": "v=0\r\nm=video 0"}).status_code == 422
     )
+    for value in ("custom-id", {"id": "unlisted"}, None):
+        assert client.post(base + "/voice", json=offer() | {"voice": value}).status_code == 422
+    assert not transport.requests
+    assert stored(client, scope).connections == 0
     transport.emit("session.started")
     transport.emit("session.output_transcript.delta", delta="취미는요?")
     transport.emit("session.input_transcript.delta", delta=ANSWER)
@@ -193,14 +215,21 @@ def test_webrtc_wire_to_prepared_review(service, transport, monkeypatch):
     monkeypatch.setattr(
         Match, "remaining", lambda self, now: 0 if self.draft.facts else original(self, now)
     )
-    result = client.post(base + "/voice", json=offer()).raise_for_status()
+    result = client.post(base + "/voice", json=offer() | selection).raise_for_status()
     events = [json.loads(line) for line in result.iter_lines()]
     assert events[0] == {"type": "answer", "sdp": "answer"}
     assert any(e["type"] == "user" for e in events)
     assert events[-2]["type"] == "verdict" and events[-2]["together"]
     assert stored(client, scope).draft.facts[0].quote == "수채화"
     assert transport.requests[0]["session"]["store"] is False
+    assert transport.requests[0]["session"]["audio"]["output"]["voice"] == selection.get(
+        "voice", "noeul"
+    )
     assert transport.requests[0]["session"]["model"] == "gpt-live-1.2"
+    (greeting,) = transport.requests[0]["session"]["input"]
+    assert greeting["role"] == "developer"
+    assert "반가워요, 귤이에요" in greeting["content"][0]["text"]
+    assert not any(e["type"] == "session.commentary.append" for e in transport.sent)
     assert any(e["type"] == "session.close" for e in transport.sent)
 
 
@@ -217,7 +246,10 @@ def test_scope_key_and_rate_gate(service, monkeypatch):
     monkeypatch.setenv("HEARTS_MATCH_USER_ID", str(scope.user_id))
     assert client.get(PATH + "/capabilities").status_code == 404
     assert client.get(PATH).json() == {"status": "none"}
-    assert client.get(PATH, headers={"X-Hearts-Platform": "android"}).status_code == 404
+    assert client.get(PATH, headers={"X-Hearts-Platform": "android"}).status_code == 200
+    for bad in ["web", "", "android, ios"]:
+        assert client.get(PATH, headers={"X-Hearts-Platform": bad}).status_code == 404
+        assert "match" not in client.get("/api/config", headers={"X-Hearts-Platform": bad}).json()
     for _ in range(3):
         base = start(client, "text")
         client.post(base + "/decision", json={"together": False}).raise_for_status()
@@ -271,3 +303,28 @@ def test_only_explicit_corrections_remove_previous_facts():
     corrected = grounded(previous, "", "수채화 아니고 유화예요", change)
     assert [f.text for f in corrected.facts] == ["유화"]
     assert "수채화" not in str(corrected)
+
+
+@pytest.mark.runtime_db
+def test_same_owner_continues_on_other_mobile_platform(service, engine):
+    client, scope = service
+    client.headers["X-Hearts-Platform"] = "android"
+    base = start(client, "text")
+    client.post(
+        base + "/messages", json={"text": ANSWER, "request_id": str(uuid4())}
+    ).raise_for_status()
+    before = stored(client, scope)
+    other = {"X-API-Key": issue(engine, "different").api_key, "X-Hearts-Platform": "ios"}
+    assert client.get(PATH, headers=other).json() == {"status": "none"}
+    client.headers["X-Hearts-Platform"] = "ios"
+    assert start(client, "text") == base
+    assert stored(client, scope).deadline == before.deadline
+    stored(client, scope, expire=True)
+    assert client.get(PATH).json()["status"] == "decide"
+    client.post(base + "/decision", json={"together": True}).raise_for_status()
+    client.headers["X-Hearts-Platform"] = "android"
+    assert client.get(base + "/review").json()["segments"] == before.draft.segments
+    client.put(base + "/review", json={"edits": []}).raise_for_status()
+    client.headers["X-Hearts-Platform"] = "ios"
+    assert client.get(PATH).json()["status"] == "done"
+    assert len(client.get("/api/runs/memory").json()["items"]) == 2
