@@ -112,6 +112,13 @@ def test_selective_check_skipped_counts_as_first_pass_but_failure_and_rerun_are_
     assert event["ci"] == "pass"
     assert event["signals"]["counters"] == {"first_pass": 1, "observed_prs": 1, "reruns": 0}
 
+    passed_run = _pr(
+        statusCheckRollup=[*base_checks, _check(name, conclusion="SUCCESS", runAttempt=1)]
+    )
+    passed_event = sources.pr(passed_run, _HEAD)
+    assert passed_event["ci"] == "pass"
+    assert passed_event["signals"]["counters"] == {"first_pass": 1, "observed_prs": 1, "reruns": 0}
+
     rerun_after_fail = _pr(
         statusCheckRollup=[
             *base_checks,

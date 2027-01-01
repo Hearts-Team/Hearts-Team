@@ -533,6 +533,14 @@ def test_workflow_wiring_and_deploy_gate_never_bypass_selective_jobs():
         assert job["env"]["CHROMIUM_REPORT_GROUPS"].split() == report_groups
     assert JOBS["playground-ui"]["steps"] == JOBS["browser-agent-ui"]["steps"]
     assert JOBS["playground-ui"]["steps"] == JOBS["browser-orders-ui"]["steps"]
+    chromium_step_text = "\n".join(str(step) for step in JOBS["playground-ui"]["steps"])
+    for token in (
+        "apparmor_parser",
+        "hearts-ci-chromium",
+        "HEARTS_CHROMIUM_TESTS",
+        "python tools/ci_test_report.py",
+    ):
+        assert token in chromium_step_text
 
     build_step = next(
         step
@@ -568,6 +576,10 @@ def test_workflow_wiring_and_deploy_gate_never_bypass_selective_jobs():
     ):
         assert required_job in deploy["needs"]
     deploy_if = " ".join(deploy["if"].split())
+    assert (
+        "!cancelled() && !failure() && github.event_name != 'pull_request' && "
+        "github.ref == 'refs/heads/dev'"
+    ) in deploy_if
     all_core_success = " && ".join(
         f"needs.{job_id}.result == 'success'" for job_id in CORE_ALWAYS_ON_JOBS
     )
@@ -672,6 +684,36 @@ def test_workflow_wiring_and_deploy_gate_never_bypass_selective_jobs():
                     results=results,
                 )
                 is True
+            )
+            assert (
+                _eval_deploy_gate(
+                    event_name=event_name,
+                    ref="refs/heads/main",
+                    run_id=run_id,
+                    same_range="true",
+                    selective_passed={
+                        **{k: "true" for _, k in PR_SELECTIVE_JOBS},
+                        "playground_ui": passed,
+                    },
+                    image_ok=True,
+                    results=results,
+                )
+                is False
+            )
+            assert (
+                _eval_deploy_gate(
+                    event_name="pull_request",
+                    ref="refs/heads/dev",
+                    run_id=run_id,
+                    same_range="true",
+                    selective_passed={
+                        **{k: "true" for _, k in PR_SELECTIVE_JOBS},
+                        "playground_ui": passed,
+                    },
+                    image_ok=True,
+                    results=results,
+                )
+                is False
             )
 
     # PR: 6개 경로별 선택 잡은 무관한 PR은 건너뛰고, 관련 PR·누락(빈 값)은 실행한다.

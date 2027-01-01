@@ -115,8 +115,8 @@ PR에서는 `check`(`Check core`·`Check runtime` 집계), `Gitleaks`, `Docker` 
 변경된 영역과 연결된 PostgreSQL·Chromium 선택 잡 6개(`Memory DB`, `Runtime DB`, `Runtime Queue DB`,
 `Booking Phone DB`, `Browser Agent UI`, `Browser Orders UI`)만 함께 실행합니다.
 공통 인프라·계약·코어·워크플로가 바뀌었거나 변경 범위를 확인할 수 없으면 6개 선택 잡을 모두 안전하게
-실행합니다. `Playground UI`는 모든 PR에서 건너뛰고 `dev`·`main` 푸시 및 수동/자동 머지 실행에서
-실행해 통과한 뒤 배포합니다(전환기 PR에서 동일 트리로 이미 통과한 기록이 있으면 재사용 가능).
+실행합니다. `Playground UI`는 모든 PR에서 건너뛰고 `dev`·`main` 푸시 및 수동/자동 머지 실행에서 실행하며,
+`dev`에서는 통과한 뒤 배포합니다(전환기 PR에서 동일 트리로 이미 통과한 기록이 있으면 재사용 가능).
 같은 PR에 커밋을 연달아 푸시하면 PR 번호 단위로 이전 실행을 자동 취소하며,
 `push`(`dev`·`main`)와 `workflow_dispatch`는 실행별 고유 그룹(`run_id`)으로 분리해 서로 취소하지 않습니다.
 `auto_merge_sha`를 비운 수동 실행(`workflow_dispatch`)과 `dev`·`main` 푸시에서는 `Playground UI`와
