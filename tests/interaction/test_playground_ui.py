@@ -98,12 +98,13 @@ def reload_playground(page):
     page.locator("#connection.ready").wait_for()
 
 
-def enable_queue(page):
+def enable_queue(page, **options):
     config = {
         "default_mode": "mock",
         "openai_model": "gpt-6-luna",
         "bedrock_model": "test",
         "runtime_7a": True,
+        **options,
     }
     page.route("**/config", lambda route: route.fulfill(json=config))
 
@@ -3729,6 +3730,105 @@ def test_queue_retries_reuse_id_only_for_the_same_runtime(playground):
     assert UUID(body.pop("request_id")).version == UUID(default.pop("request_id")).version == 4
     assert body == {"message": "같은 질문", "mode": "mock", "runtime": "7a", "agent_loop": "7c"}
     assert legacy == "/runs/read" and default == {"message": "같은 질문", "mode": "mock"}
+
+
+@pytest.mark.parametrize(
+    "first", ["submitted", "full", "accepted", "unknown_outcome", "offline", "wrong_run", "503"]
+)
+def test_queue_read_receipt_recovers_without_another_submission(websocket, first):
+    from playwright.sync_api import expect
+
+    page, view, _, _, requests = websocket
+    enable_queue(page, runtime_read_receipts=True)
+    reload_playground(page)
+    page.locator("#queueRuntime").check()
+    page.locator("#readLoop").check()
+    view.update(runtime="7a", agent_loop="7c", mode="mock")
+    body = {"message": "월요일 일정", "mode": "mock", "runtime": "7a", "agent_loop": "7c"}
+    key = {"request_id": "7a145116-558d-8857-8e85-8d859767a6d2"}
+    posts = []
+
+    def receive(route):
+        path = urlsplit(route.request.url).path
+        if route.request.method == "POST":
+            posts.append(route.request.post_data_json)
+        if path == "/runs/queue/prepare":
+            route.fulfill(json=key)
+        elif path == "/runs/queue/submit":
+            if first == "full" and len(posts) == 2:
+                route.fulfill(status=429, json={"detail": "7a 큐가 가득 찼습니다."})
+            elif first == "503":
+                route.fulfill(status=503, json={"detail": "접수 미확인"})
+            elif first in {"full", "submitted"}:
+                route.fulfill(status=202, json=view)
+            else:
+                route.abort()
+        elif path == "/runs/status":
+            if len(posts) == 3 and first == "offline":
+                route.abort()
+            elif len(posts) == 3 and first == "unknown_outcome":
+                route.fulfill(json={"state": first})
+            else:
+                route.fulfill(json={"state": "accepted", "run_id": "r1"})
+        elif path == "/runs/r1":
+            wrong = len(posts) == 3 and first == "wrong_run"
+            route.fulfill(json={**view, "run_id": "r2" if wrong else "r1"})
+        else:
+            route.abort()
+
+    page.route("**/runs/**", receive)
+    expected = [("POST", "/runs/queue/prepare"), ("POST", "/runs/queue/submit")]
+    lookup = ("POST", "/runs/status")
+    original = ("GET", "/runs/r1")
+    if first == "full":
+        page.locator("#question").fill(body["message"])
+        page.locator("#send").click()
+        expect(page.locator(".answer")).to_contain_text("7a 큐가 가득 찼습니다.")
+        assert requests == expected
+        expected.append(("POST", "/runs/queue/submit"))
+    elif first not in {"submitted", "accepted", "503"}:
+        page.locator("#question").fill(body["message"])
+        page.locator("#send").click()
+        warning = "실행 상태" if first == "wrong_run" else "접수 여부"
+        expect(page.locator(".answer")).to_contain_text(warning + "를 확인하지 못했습니다")
+        expect(page.locator(".answer")).to_contain_text("상태만 조회")
+        expect(page.locator("#status")).to_have_text("미확인")
+        expected.append(lookup)
+        if first == "wrong_run":
+            expected.append(original)
+        assert requests == expected
+        assert page.evaluate("({...sessionStorage, ...localStorage})") == {}
+        assert page.evaluate("subscriptions") == []
+
+    start(page, body["message"])
+    if first not in {"submitted", "full"}:
+        expected.extend([lookup, original])
+    assert requests == expected
+    assert posts == [body] + [body | key] * (2 if first == "full" else 1) + [key] * expected.count(
+        lookup
+    )
+    assert page.evaluate("subscriptions") == ["/runs/r1/events"]
+    assert page.evaluate("({...sessionStorage, ...localStorage})") == {"hearts-run": "r1"}
+
+
+def test_queue_read_receipts_only_apply_to_mock_7a_7c(playground):
+    page, view, _ = playground
+    enable_queue(page, runtime_read_receipts=True)
+    reload_playground(page)
+    page.route("**/runs/queue", lambda route: route.fulfill(json=view))
+    page.route("**/runs/read", lambda route: route.fulfill(json=view))
+    for runtime, loop, mode, path in [
+        ("queueRuntime", "defaultLoop", "mock", "queue"),
+        ("queueRuntime", "readLoop", "openai", "queue"),
+        ("defaultRuntime", "readLoop", "mock", "read"),
+    ]:
+        page.locator("#" + runtime).check()
+        page.locator("#" + loop).check()
+        page.locator("#mode").select_option(mode)
+        with page.expect_request("**/runs/" + path) as request:
+            start(page, "월요일 일정")
+        assert UUID(request.value.post_data_json["request_id"]).version == 4
+        emit(page, "result", {**view, "status": "completed", "message": "조회 완료"})
 
 
 def test_tools_retry_separates_runtime_and_provider_without_gateway(playground):
