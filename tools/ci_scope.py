@@ -1,4 +1,7 @@
-"""PR 변경 경로를 보고 선택 실행 대상 DB·Chromium 잡(7개)의 실행 여부를 판별한다."""
+"""PR 변경 경로를 보고 선택 실행 대상 DB·Chromium 잡(6개)의 실행 여부를 판별한다.
+
+Playground UI는 모든 PR에서 건너뛰고 dev·main 머지/배포 전(및 수동 실행)에만 실행한다.
+"""
 
 import os
 import subprocess
@@ -25,12 +28,11 @@ SELECTIVE_KEYS = (
     "runtime_db",
     "runtime_queue_db",
     "booking_phone",
-    "playground_ui",
     "browser_agent_ui",
     "browser_orders_ui",
 )
 
-# 전역 공통 인프라·설정·계약·코어: 바뀌면 7개 선택 잡을 모두 실행한다.
+# 전역 공통 인프라·설정·계약·코어: 바뀌면 6개 PR 선택 잡을 모두 실행한다.
 GLOBAL_EXACT = frozenset(
     {
         ".github/workflows/ci.yml",
@@ -178,32 +180,6 @@ _RUNTIME_QUEUE_PREFIXES = (
     "tests/runtime/queue/",
 )
 
-_PLAYGROUND_UI_EXACT = frozenset(
-    {
-        "app/main.py",
-        "app/playground.py",
-        "app/developer_openapi.py",
-        "app/interaction/account.py",
-        "app/interaction/router.py",
-        "app/interaction/widgets.py",
-        "app/interaction/widget_provider.py",
-        "app/interaction/booking.py",
-        "app/interaction/booking_inbox.py",
-        "app/interaction/inbox.py",
-        "app/integration/google_login.py",
-        "app/integration/social_login.py",
-        "app/integration/files.py",
-        "tests/runtime/api_helpers.py",
-        "tests/runtime/run_helpers.py",
-        "tests/runtime/openai_helpers.py",
-        "tests/runtime/test_playground_websocket.py",
-    }
-)
-_PLAYGROUND_UI_PREFIXES = (
-    "app/web/",
-    "app/websocket_v1/",
-)
-
 _BROWSER_AGENT_EXACT = frozenset(
     {
         "app/main.py",
@@ -326,22 +302,6 @@ def needs_runtime_queue_db(paths: Iterable[str]) -> bool:
     return False
 
 
-def needs_playground_ui(paths: Iterable[str]) -> bool:
-    for raw in paths:
-        path = _normalize(raw)
-        if _is_global(path) or path in _PLAYGROUND_UI_EXACT:
-            return True
-        if path.startswith(_PLAYGROUND_UI_PREFIXES):
-            return True
-        if path.startswith("app/runtime/") and not path.startswith("app/runtime/queue/"):
-            return True
-        if path.startswith("tests/interaction/") and not path.startswith(
-            "tests/interaction/computer_use/"
-        ):
-            return True
-    return False
-
-
 def needs_browser_agent_ui(paths: Iterable[str]) -> bool:
     for raw in paths:
         path = _normalize(raw)
@@ -367,7 +327,7 @@ def needs_browser_orders_ui(paths: Iterable[str]) -> bool:
 
 
 def select_jobs(paths: Iterable[str]) -> dict[str, bool]:
-    """변경 경로 목록에 따라 7개 선택 잡의 실행 여부를 반환한다."""
+    """변경 경로 목록에 따라 6개 PR 선택 잡의 실행 여부를 반환한다."""
     normalized = [_normalize(raw) for raw in paths]
     common_db = any(_is_global(path) or _is_db_common(path) for path in normalized)
     return {
@@ -375,7 +335,6 @@ def select_jobs(paths: Iterable[str]) -> dict[str, bool]:
         "runtime_db": needs_runtime_db(normalized),
         "runtime_queue_db": needs_runtime_queue_db(normalized),
         "booking_phone": common_db or needs_booking_phone(normalized),
-        "playground_ui": needs_playground_ui(normalized),
         "browser_agent_ui": needs_browser_agent_ui(normalized),
         "browser_orders_ui": needs_browser_orders_ui(normalized),
     }
@@ -386,27 +345,39 @@ def _all_true() -> dict[str, bool]:
 
 
 def resolve_scope(event_name: str, repo: Path = Path(".")) -> tuple[dict[str, bool], str]:
-    """판별할 수 없거나 PR이 아니면 7개 선택 잡을 모두 안전하게 실행(True)한다."""
+    """판별할 수 없거나 PR이 아니면 6개 PR 선택 잡을 모두 안전하게 실행(True)한다."""
     if event_name != "pull_request":
-        return _all_true(), f"이벤트({event_name})는 7개 선택 잡을 모두 대상으로 둡니다."
+        return (
+            _all_true(),
+            f"이벤트({event_name})는 6개 선택 잡과 Playground UI를 모두 대상으로 둡니다.",
+        )
     try:
         paths = pr_changed_paths(repo)
     except (OSError, subprocess.SubprocessError, UnicodeDecodeError) as exc:
         print(
             f"::warning::PR 변경 경로 판별 실패 ({type(exc).__name__}). "
-            "7개 선택 잡을 모두 실행합니다."
+            "6개 선택 잡을 모두 실행합니다."
         )
-        return _all_true(), "변경 경로를 확인할 수 없어 안전하게 7개 선택 잡을 모두 실행합니다."
+        return (
+            _all_true(),
+            "변경 경로를 확인할 수 없어 안전하게 6개 선택 잡을 모두 실행합니다(Playground UI는 머지 후 실행).",
+        )
     selected = select_jobs(paths)
     active = [key for key in SELECTIVE_KEYS if selected[key]]
     skipped = [key for key in SELECTIVE_KEYS if not selected[key]]
     if not active:
-        return selected, "선택 실행 대상 경로 변경이 없어 PR에서는 DB·Chromium 7개 잡을 건너뜁니다."
+        return (
+            selected,
+            "선택 실행 대상 경로 변경이 없어 PR에서는 6개 선택 잡과 Playground UI를 건너뜁니다.",
+        )
     if not skipped:
-        return selected, "공통 경로 또는 전체 영역이 바뀌어 PR에서 7개 선택 잡을 모두 실행합니다."
+        return (
+            selected,
+            "공통 경로 또는 전체 영역이 바뀌어 PR에서 6개 선택 잡을 모두 실행합니다(Playground UI는 머지 후 실행).",
+        )
     return (
         selected,
-        f"PR 선택 실행: 실행({', '.join(active)}) / 건너뜀({', '.join(skipped)})",
+        f"PR 선택 실행: 실행({', '.join(active)}) / 건너뜀({', '.join(skipped)}, playground_ui)",
     )
 
 
