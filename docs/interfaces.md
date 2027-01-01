@@ -35,9 +35,9 @@ Pydantic 모델로 데이터 형식을 검증합니다.
 | [verification.py](../app/contracts/verification.py) | Verification | operation_id, verdict, checked_at, evidence, reason(선택) | integration → runtime |
 | [interfaces.py](../app/contracts/interfaces.py) | ToolSpec | tool, needs_approval, prepare(선택), preview(선택), revise(선택), recover(선택), retry_on_unknown(선택), stepper(선택), direct_answer(선택), display_name(선택) | interaction, integration → runtime |
 
-## iOS 첫 대화
+## iOS와 Android 첫 대화
 
-[첫 대화 라우터](../app/runtime/match.py)는 공용 서버의 기존 API 키와 `X-Hearts-Platform: ios`를 사용합니다.
+[첫 대화 라우터](../app/runtime/match.py)는 공용 서버의 기존 API 키와 `X-Hearts-Platform` 헤더 하나를 사용합니다. 값은 `ios` 또는 `android`입니다. 같은 계정은 두 플랫폼에서 진행 중인 대화, 남은 시간, 확인 글과 확정한 기억을 공유합니다.
 `RUNTIME_DATABASE_URL`로 연결한 PostgreSQL, `HEARTS_MEMORY=1`, 기존 `memory_extract` 모델 설정,
 음성 전용 `HEARTS_MATCH_OPENAI_API_KEY`와 대상 `HEARTS_MATCH_USER_ID`가 필요합니다.
 대상은 `/api/config`의 user_id 한 개입니다. 전체 계정에 열 때만 `all`로 지정합니다.
@@ -57,7 +57,7 @@ Pydantic 모델로 데이터 형식을 검증합니다.
 | PUT /api/runs/match/{id}/review | `{"edits":[{"fact":"f1","text":""}]}`처럼 변경분만 보냅니다. 빈 값은 제외하고 수정하지 않은 것은 강조된 원문만 기존 기억으로 옮깁니다. 확인과 초안 삭제는 한 트랜잭션입니다. |
 | GET /api/runs/match/{id}/morning | 삭제한 기억은 빼고 같은 segments 규격으로 인사를 만듭니다. |
 
-음성과 자막의 보관 범위는 [첫 대화와 기억 확인](privacy.md#ios-첫-대화와-기억-확인)을 따릅니다.
+음성과 자막의 보관 범위는 [첫 대화와 기억 확인](privacy.md#ios와-android-첫-대화와-기억-확인)을 따릅니다.
 키를 비워 기능을 중지해도 확정한 기억은 기존 기억 API에서 관리할 수 있습니다.
 
 ## iPhone 예약 알림과 제안함
