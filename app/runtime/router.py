@@ -1,6 +1,7 @@
 """개발용 단일 프로세스의 Agent 실행 API."""
 
 import asyncio
+import json
 import sqlite3
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
@@ -1309,9 +1310,50 @@ def _record_access(*permissions: Literal["can_manage_keys", "can_view_dashboard"
 # 기존 CLI의 검색 경로와 전용 호스트의 조회 권한을 분리한다.
 OperatorRecords = Annotated[RunRecords, Depends(_record_access("can_manage_keys"))]
 DashboardRecords = Annotated[RunRecords, Depends(_record_access("can_view_dashboard"))]
-DetailRecords = Annotated[
-    RunRecords, Depends(_record_access("can_manage_keys", "can_view_dashboard"))
-]
+_detail_records = _record_access("can_manage_keys", "can_view_dashboard")
+DetailRecords = Annotated[RunRecords, Depends(_detail_records)]
+
+
+def _inspector_records(request: Request) -> RunRecords | None:
+    if getattr(request.state, "can_view_dashboard", False) is not True:
+        raise HTTPException(403, "대시보드 조회 권한이 필요합니다.")
+    if getattr(request.state, "inspector_configured", False) is not True:
+        return None
+    return request.state.storage.records
+
+
+def _inspector_choice(body: bytes) -> bool:
+    # 중복 키가 마지막 값으로 덮이지 않게 객체의 모든 항목을 검사한다.
+    try:
+        pairs = json.loads(body, object_pairs_hook=tuple)
+        if isinstance(pairs, tuple) and len(pairs) == 1:
+            ((name, value),) = pairs
+            if name == "enabled" and type(value) is bool:
+                return value
+    except (ValueError, RecursionError):
+        pass
+    raise HTTPException(422, "표시 설정을 확인하세요.")
+
+
+@dashboard_router.api_route("/dashboard/inspect", methods=["GET", "POST"])
+async def inspector_settings(request: Request):
+    records = _inspector_records(request)
+    manager = getattr(request.state, "can_manage_inspector", False) is True
+    if request.query_params:
+        raise HTTPException(422, "조회 조건을 확인하세요.")
+    try:
+        if request.method == "POST":
+            if not manager:
+                raise HTTPException(403, "표시 설정을 변경할 권한이 필요합니다.")
+            if records is None:
+                raise HTTPException(503, "표시 설정을 저장할 수 없습니다.")
+            enabled = _inspector_choice(await request.body())
+            await records.set_inspector(enabled)
+        else:
+            enabled = records is not None and await records.inspector_enabled()
+    except (DatabaseError, PoolTimeout):
+        raise HTTPException(503, "표시 설정을 확인하지 못했습니다.") from None
+    return {"enabled": enabled, "can_manage": manager and records is not None}
 
 
 @dashboard_router.get("/dashboard")
@@ -1360,9 +1402,22 @@ async def search_records_body(request: Request, records: DashboardRecords, wante
 
 
 @router.get("/records/{run_id}", include_in_schema=False)
-async def read_record(request: Request, records: DetailRecords, run_id: UUID):
+async def read_record(request: Request, response: Response, run_id: UUID):
     try:
-        rows = await records.read(run_id, actor=request.state.scope.user_id)
+        if "inspect" in request.query_params:
+            records = _inspector_records(request)
+            if request.query_params.getlist("inspect") != ["true"]:
+                raise HTTPException(422, "조회 조건을 확인하세요.")
+            rows = (
+                await records.inspect(run_id, actor=request.state.scope.user_id)
+                if records is not None
+                else None
+            )
+            if rows is None:
+                raise HTTPException(403, "메시지 보기가 꺼져 있습니다.")
+        else:
+            records = _detail_records(request, response)
+            rows = await records.read(run_id, actor=request.state.scope.user_id)
     except (DatabaseError, PoolTimeout):
         raise HTTPException(503, "사용 기록을 불러오지 못했습니다.") from None
     if not rows:

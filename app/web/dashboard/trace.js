@@ -137,12 +137,13 @@ function describe(rows, i) {
   );
   const summary = [
     ["메시지", d.message],
-    ["앞 대화", d.history],
+    ["앞 대화", d.previous?.messages ?? d.history],
     ["모델 입력", d.messages],
     ["화면", d.screen],
     ["허용 동작", d.allowed_actions],
     ["모델 응답", d.reply],
     ["결과", d.result],
+    ["명령 인자", d.args],
     ["메모", d.text],
   ].filter(([, v]) => v != null);
   return `<h3>#${i + 1} ${label(eventLabel, e.kind)}</h3>
@@ -459,6 +460,7 @@ function diagnosticTimeline(run, gaps) {
         .filter(([, v]) => v != null)
         .map(([k, v]) => prop(k, v))
         .join("")}</dl>
+      <button type="button" class="text inspect-event" data-inspect="${i}">이 단계의 메시지·명령어 보기</button>
     </details></li>`;
   });
   return `<ol class="diag-timeline" aria-label="진단 이벤트 시간순">${lines.join("")}</ol>`;
@@ -492,12 +494,282 @@ export function diagnosticDetail(run) {
       ${kpi("관측 비용 · 추정", run.cost > 0 && run.cost < 0.0001 ? "$0.0001 미만" : dollars(run.cost))}</dl>
     ${run.partial || caution.length ? `<p class="server-note">${notice}${caution.length ? " · " + caution.join(" · ") : ""}</p>` : ""}
     <div class="diag-summary">
-      ${firstIssue ? `<p class="bad"><strong>첫 이상</strong> · ${position(firstIssue)} · ${eventState(firstIssue)} ${esc(firstIssue.error_code ?? "")}</p>` : ""}
-      ${slow ? `<p><strong>${events.length === 1 ? "관측 시간" : "가장 오래 걸린 단계"}</strong> · ${position(slow)} · ${time(slow.duration_ms)}${["approval", "clarification"].includes(slow.stage) ? " · 사용자 응답 대기" : ""}</p>` : ""}
+      ${firstIssue ? `<p class="bad"><strong>첫 이상</strong> · ${position(firstIssue)} · ${eventState(firstIssue)} ${esc(firstIssue.error_code ?? "")} <button class="text" data-inspect="${events.indexOf(firstIssue)}">첫 이상 원문</button></p>` : ""}
+      ${slow ? `<p><strong>${events.length === 1 ? "관측 시간" : "가장 오래 걸린 단계"}</strong> · ${position(slow)} · ${time(slow.duration_ms)}${["approval", "clarification"].includes(slow.stage) ? " · 사용자 응답 대기" : ""} <button class="text" data-inspect="${events.indexOf(slow)}">${events.length === 1 ? "해당 단계" : "최장 단계"} 원문</button></p>` : ""}
     </div>
     ${events.length > 1 ? diagnosticFlow(run, gaps) : ""}
     <div class="row"><h2>진단 이벤트 ${number(events.length)}건</h2><small>한국 시간 · 관측 순서 · 행을 펼쳐 호출 관계 확인</small></div>
     <p class="muted">CloudWatch 표본 기준입니다. 막대는 가장 긴 하위 단계 대비 소요 시간입니다. 중첩된 호출은 시간이 겹칠 수 있습니다.</p>
     ${diagnosticTimeline(run, gaps)}
+  </section>`;
+}
+
+// 하나의 run_id로 조회한 기록만 받는다. 두 기록 체계의 시각·구간·순번은 연결 키가 아니다.
+const callUUID = (value) =>
+  typeof value === "string" && /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i.test(value)
+    ? value.toLowerCase()
+    : null;
+function inspectMatch(rows, event) {
+  const scope = {
+    kind: "run",
+    message: event
+      ? "같은 실행의 기록입니다. 선택한 단계에 직접 대응하는 기록을 확인하지 못했습니다."
+      : "동의한 범위에서 수집한 기록을 저장 순서대로 표시합니다.",
+  };
+  if (!event) return scope;
+  const call = callUUID(event.call_id);
+  const model = event.stage === "llm";
+  if (call && (model || event.stage === "tool")) {
+    const matches = rows.filter(
+      ({ kind, data }) =>
+        kind === (model ? "model" : "tool") &&
+        callUUID(data.call_id) === call &&
+        (!model ||
+          (Number.isSafeInteger(event.attempt) && event.attempt >= 0 && data.attempt === event.attempt)),
+    );
+    if (matches.length === 1)
+      return {
+        kind: "exact",
+        row: matches[0],
+        message: model
+          ? "선택한 모델 호출의 ID와 전송 차수가 일치합니다."
+          : "선택한 도구 호출의 ID가 일치합니다.",
+      };
+  }
+  // 웹 동작은 상위 도구와 연결할 수 있지만 개별 명령에는 진단 호출 ID가 없다.
+  const parent = callUUID(event.parent_call_id);
+  if (parent && ["plan", "action", "verify"].includes(event.stage)) {
+    const matches = rows.filter(({ kind, data }) => kind === "tool" && callUUID(data.call_id) === parent);
+    if (matches.length === 1)
+      return {
+        kind: "parent",
+        row: matches[0],
+        message: "선택한 단계의 상위 도구를 펼쳤습니다. 개별 동작과 직접 연결된 기록은 없습니다.",
+      };
+  }
+  if (call && ["model", "plan", "tool"].includes(event.stage)) {
+    const children = rows.filter(
+      ({ kind, data }) => ["model", "api"].includes(kind) && callUUID(data.parent_call_id) === call,
+    );
+    if (children.length)
+      return {
+        kind: "children",
+        row: children.length === 1 ? children[0] : null,
+        message: `선택한 단계에 연결된 하위 호출 기록 ${number(children.length)}건입니다. 개별 전송과의 일치는 확인할 수 없습니다.`,
+        children: new Set(children),
+      };
+  }
+  return scope;
+}
+
+const speakerNames = {
+  user: "사용자",
+  human: "사용자",
+  assistant: "아이리스",
+  ai: "아이리스",
+  AIMessageChunk: "아이리스",
+  system: "시스템",
+  tool: "도구",
+};
+const inspectStates = {
+  ...statusNames,
+  tool_completed: "호출 완료",
+  tool_failed: "호출 실패",
+  tool_cancelled: "호출 취소",
+  received: "수신",
+  blocked: "차단",
+  filtered: "필터 적용",
+  issued: "발급",
+  applied: "적용",
+  discarded: "폐기",
+  observed: "관찰",
+  sent: "전송",
+  error: "오류",
+  omitted: "생략",
+  included: "입력 준비",
+  empty: "결과 없음",
+};
+const omittedTypes = new Set([
+  "image",
+  "image_url",
+  "input_image",
+  "file",
+  "input_file",
+  "audio",
+  "media",
+  "document",
+]);
+function displayedValue(key, value) {
+  if (key === "encrypted_content") return undefined;
+  if (/(?:password|passwd|passcode|secret|api[_-]?key|token|authorization|otp)$/i.test(key)) return "[가림]";
+  if (value?.omitted === true || omittedTypes.has(value?.type)) return "[첨부 생략]";
+  return value;
+}
+function inspectField(title, value) {
+  if (value == null || value === "") return "";
+  const text = typeof value === "string" ? value : JSON.stringify(value, displayedValue, 2);
+  const body = `<pre>${esc(text)}</pre>`;
+  if (text.length > 1200 || text.split("\n", 18).length >= 18)
+    return `<details class="inspect-fold"><summary>${esc(title)} · ${number(text.length)}자</summary>${body}</details>`;
+  return `<div class="inspect-field"><b>${esc(title)}</b>${body}</div>`;
+}
+function inspectTurn(message) {
+  if (typeof message === "string") return inspectField("본문", message);
+  if (!message) return "";
+  if (displayedValue("", message) === "[첨부 생략]") return inspectField("첨부", "[첨부 생략]");
+  const role = message.type || message.role;
+  const name = [nameOf(speakerNames, role), message.name].filter(Boolean).map(esc).join(" · ");
+  const content = message.content ?? message.text;
+  const blocks = Array.isArray(content)
+    ? content
+        .map((part) =>
+          displayedValue("", part) === "[첨부 생략]"
+            ? "[첨부 생략]"
+            : (part?.text ?? (typeof part === "string" ? part : JSON.stringify(part, displayedValue, 2))),
+        )
+        .join("\n")
+    : content;
+  const body =
+    inspectField("본문", blocks) +
+    inspectField("요청한 도구", message.tool_calls?.length ? message.tool_calls : null) +
+    inspectField(
+      "형식 오류가 있는 호출",
+      message.invalid_tool_calls?.length ? message.invalid_tool_calls : null,
+    ) +
+    inspectField("도구 응답 ID", message.tool_call_id);
+  return `<div class="inspect-turn"><small>${name}</small>${body || inspectField("내용", message)}</div>`;
+}
+function inspectTurns(title, messages, previous = false) {
+  const values = Array.isArray(messages) ? messages : messages == null ? [] : [messages];
+  if (!values.length) return "";
+  const prefix = previous ? values : values.slice(0, -1);
+  const folded = prefix.length
+    ? `<details class="inspect-fold"><summary>${title} · 앞선 메시지 ${number(prefix.length)}건</summary>${prefix.map(inspectTurn).join("")}</details>`
+    : "";
+  if (previous) return folded;
+  return `<div class="inspect-field"><b>${title}</b>${folded}${inspectTurn(values.at(-1))}</div>`;
+}
+function inspectPayload({ kind, data: d }) {
+  const field = inspectField;
+  switch (kind) {
+    case "request":
+      return (
+        inspectTurns("앞 대화", d.previous?.messages, true) +
+        field("요청 원문", d.message) +
+        field("허용한 앱", d.mobile)
+      );
+    case "model":
+      return (
+        inspectTurns("모델 입력", d.messages) +
+        field("사용 가능한 도구", d.tools?.length ? d.tools : null) +
+        (inspectTurns("모델 응답", d.reply) || '<p class="muted">기록된 모델 응답이 없습니다.</p>')
+      );
+    case "tool":
+      return (
+        field("명령 인자", d.args) +
+        (field("도구 응답", d.result) || '<p class="muted">기록된 도구 응답이 없습니다.</p>')
+      );
+    case "command":
+      return field("기기 명령 인자", d.args);
+    case "wait":
+      return field("승인 요청", d.approval) + field("추가 질문", d.question);
+    case "decision":
+      return field("사용자 답변", d.answer) + field("수정한 항목", d.edits);
+    case "end":
+      return field(typeof d.message === "object" ? "처리 결과" : "최종 답변", d.message);
+    case "note":
+      return field("검토 메모", d.text || d.review);
+    default:
+      return "";
+  }
+}
+const inspectProps = {
+  source: "요청 출처",
+  input_type: "입력 형식",
+  files: "첨부 수",
+  by: "처리 주체",
+  reason: "사유",
+  error_code: "오류 코드",
+  failure_code: "실패 코드",
+  outcome: "도구 결과",
+  http_status: "HTTP 상태",
+  answer: "응답 형식",
+  app: "앱",
+  screen_rev: "화면 버전",
+  intent_rev: "지시 버전",
+  turn_id: "관찰 번호",
+  target_index: "선택한 항목",
+  items: "화면 항목",
+  actions: "동작",
+  actions_removed: "제외한 동작",
+  scroll_directions_removed: "제외한 스크롤 방향",
+  index: "웹 대상 번호",
+  step: "웹 단계",
+  state: "화면 상태",
+  links: "링크 수",
+  controls: "조작 항목 수",
+  frames: "프레임 수",
+  tool_calls: "도구 호출 수",
+  model_calls: "모델 호출 수",
+  stage: "처리 단계",
+  size: "파일 크기(B)",
+  media_type: "파일 형식",
+  pages: "페이지 수",
+  command_id: "명령 ID",
+  call_id: "호출 ID",
+  parent_call_id: "상위 호출 ID",
+};
+function inspectMetadata(row) {
+  const fields = [
+    ["역할", row.role],
+    ["Skill", row.skill],
+    ["Playbook", row.guide],
+  ];
+  for (const [key, title] of Object.entries(inspectProps)) {
+    if (key === "answer" && row.kind !== "model") continue;
+    fields.push([title, row.data[key]]);
+  }
+  const list = fields
+    .filter(([, v]) => v != null && v !== "" && typeof v !== "object")
+    .map(([key, v]) => `<div><dt>${key}</dt><dd>${esc(v)}</dd></div>`)
+    .join("");
+  return list ? `<dl class="props">${list}</dl>` : "";
+}
+
+export function inspectRecords(rows, event = null) {
+  if (!rows?.length) return '<p class="server-note">조회할 수 있는 상세 기록이 없습니다.</p>';
+  const match = inspectMatch(rows, event);
+  const first = rows.find((row) => row.kind === "request") || rows[0];
+  const last = rows.findLast((row) => row.kind === "end");
+  const items = rows.map((row, index) => {
+    const { kind, data: d } = row;
+    const exact = match.kind === "exact" && match.row === row;
+    const open = match.row ? row === match.row : row === first || row === last;
+    const heading = [
+      kind === "request" && d.source !== "user" ? "요청" : nameOf(eventLabel, kind),
+      d.model,
+      d.name,
+      d.op,
+    ]
+      .filter(Boolean)
+      .map(esc)
+      .join(" · ");
+    const context = [
+      exact ? "선택한 호출" : match.children?.has(row) ? "하위 호출" : match.row === row ? "상위 도구" : null,
+      Number.isSafeInteger(d.attempt) ? (d.attempt ? `${d.attempt}차 전송` : "전송 전 중단") : null,
+      nameOf(inspectStates, d.status),
+      measured(d.duration_ms) ? time(d.duration_ms) : null,
+      row.at ? date(row.at) : null,
+    ]
+      .filter(Boolean)
+      .map(esc)
+      .join(" · ");
+    return `<details class="inspect-row${exact ? " is-match" : ""}" data-kind="${esc(kind)}"${exact ? " data-inspect-focus" : ""}${open ? " open" : ""}>
+      <summary><span>${index + 1}</span><strong>${heading}</strong><small${blocked(row) ? ' class="bad"' : ""}>${context}</small></summary>
+      <div class="inspect-body">${inspectPayload(row)}${inspectField("오류", d.error)}${inspectMetadata(row)}</div>
+    </details>`;
+  });
+  return `<section class="inspect-records" aria-label="동의한 실행의 상세 기록">
+    <p class="inspect-match" data-match="${match.kind}">${match.message}</p>${items.join("")}
   </section>`;
 }

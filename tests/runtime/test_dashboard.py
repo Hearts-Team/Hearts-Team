@@ -47,7 +47,7 @@ def test_only_structured_manual_misses_can_carry_a_cause(bad):
 def dashboard_headers(monkeypatch):
     from app.core.dashboard_access import DashboardAccess
 
-    def verify(self, token):
+    def verify(self, token, *, request=None):
         assert token == "test.jwt.placeholder"
         return "account-test"
 

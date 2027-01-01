@@ -905,6 +905,9 @@ LangChain이 반환하는 `input_tokens`에는 캐시 토큰이 포함됩니다.
 | `GET /admin/runs/dashboard` | 동의한 실행을 기간과 조건별로 집계합니다. 요청 본문 없이 단계, 경로, 상태, 검토, 분석 기준별 통계와 실행 ID 목록을 반환합니다. |
 | `POST /admin/runs/records/search` | 기존 `GET /admin/runs/records`의 조건을 JSON 본문으로 받아 조회합니다. 검색어를 URL에 넣지 않습니다. |
 | `GET /admin/runs/records/{run_id}` | 열람 이력을 남기고 저장된 순서대로 해당 실행의 이벤트를 반환합니다. |
+| `GET /admin/runs/dashboard/inspect` | 테스트용 원문 보기 설정 `enabled`와 현재 운영자의 변경 권한 `can_manage`를 반환합니다. |
+| `POST /admin/runs/dashboard/inspect` | 지정 소유자만 `{"enabled":false}` 또는 `{"enabled":true}`로 표시 여부를 변경합니다. 반환값은 조회와 같습니다. 기존 동의 기록과 수집 설정은 변경하지 않습니다. |
+| `GET /admin/runs/records/{run_id}?inspect=true` | 위 설정이 켜져 있을 때 동의한 실행의 기록을 조회하고 열람 이력을 남깁니다. 꺼져 있거나 권한이 없으면 403, 기록이 없으면 404입니다. |
 | `POST /admin/runs/records/{run_id}/review` | 구조화된 검토를 메모로 추가합니다. 성공 시 204, 기록이 없거나 만료되었으면 404입니다. 자유 메모는 기존 `/note` 경로를 사용합니다. |
 | `GET /admin/runs/metrics` | 서버 전체의 익명 통계와 단계별 지연 시간입니다. 상세 실행 필터가 적용되지 않습니다. |
 | `GET /admin/runs/dashboard/usage` | 모델 사용량, 비용과 설정된 예산을 반환합니다. 키별 집계에 ID와 이름을 포함하지 않습니다. |

@@ -163,9 +163,9 @@ def test_dashboard_has_an_isolated_loopback_listener_and_no_legacy_ui():
     assert "location / { return 404; }" in site
 
 
-def test_dashboard_proxy_only_allows_the_servers_read_and_annotation_paths():
-    blocks = re.findall(r'    location (?:= (/)|~ "([^"]+)") \{\n(.*?)\n    \}', DASHBOARD, re.S)
-    assert len(blocks) == DASHBOARD.count("proxy_pass ") == 4
+def test_dashboard_proxy_only_allows_the_servers_dashboard_paths():
+    blocks = re.findall(r'    location (?:= (/\S*)|~ "([^"]+)") \{\n(.*?)\n    \}', DASHBOARD, re.S)
+    assert len(blocks) == DASHBOARD.count("proxy_pass ") == 5
     assets = CONFIG.parents[1] / "app" / "web" / "dashboard"
     files = [p.name for p in assets.iterdir() if not p.name.startswith(".") and p.is_file()]
     read = {
@@ -175,6 +175,7 @@ def test_dashboard_proxy_only_allows_the_servers_read_and_annotation_paths():
             "/admin" + path: path
             for path in (
                 "/runs/dashboard",
+                "/runs/dashboard/inspect",
                 "/runs/dashboard/aws",
                 "/runs/dashboard/usage",
                 "/runs/metrics",
@@ -184,6 +185,7 @@ def test_dashboard_proxy_only_allows_the_servers_read_and_annotation_paths():
         },
     }
     write = [
+        "/runs/dashboard/inspect",
         "/runs/records/search",
         f"/runs/records/{RUN_ID}/note",
         f"/runs/records/{RUN_ID}/review",
@@ -196,13 +198,15 @@ def test_dashboard_proxy_only_allows_the_servers_read_and_annotation_paths():
             assert "proxy_pass http://127.0.0.1:8000;" in body
             rewrite = "^/admin(/.*)$ $1" if path.startswith("/admin/") else "^/(.*)$ /dashboard/$1"
             assert f"rewrite {rewrite} break;" in body
-        allow = "GET" if path in read else "POST"
+        allow = (
+            "GET POST" if path in read and upstream in write else "GET" if path in read else "POST"
+        )
         assert f"limit_except {allow} {{ deny all; }}" in body
         for method in ("GET", "HEAD", "POST", "PATCH", "PUT", "DELETE"):
             request = Request({"type": "http", "method": method, "path": upstream})
             # Nginx에서 GET을 허용하면 HEAD도 허용된다.
             assert dashboard_access.permitted(request) == (
-                method == allow or (method == "HEAD" and allow == "GET")
+                method in allow.split() or (method == "HEAD" and "GET" in allow.split())
             )
     for path in (
         "/admin/",
@@ -217,6 +221,9 @@ def test_dashboard_proxy_only_allows_the_servers_read_and_annotation_paths():
         "/admin/runs/records/invalid/review",
         f"/admin/runs/records/{RUN_ID}/delete",
         "/admin/runs/dashboard/aws/extra",
+        "/admin/runs/dashboard/inspect/extra",
+        "/runs/dashboard/inspect",
+        "/api/runs/dashboard/inspect",
         "/demo.js",
         "/dashboard.js.map",
         "/playground.js",
