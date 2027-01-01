@@ -1,4 +1,4 @@
-"""Authenticated iOS first conversation. All state changes are scoped to one owner."""
+"""Authenticated mobile first conversation. All state changes are scoped to one owner."""
 
 import asyncio
 import os
@@ -50,7 +50,7 @@ def available(request: Request) -> bool:
     return bool(
         enabled()
         and getattr(request.state, "mobile_api", False)
-        and request.headers.get("x-hearts-platform") == "ios"
+        and request.headers.getlist("x-hearts-platform") in (["ios"], ["android"])
         and isinstance(request.state.storage.store, RuntimeStore)
         and os.getenv("HEARTS_MATCH_USER_ID", "").strip().lower()
         in ("all", str(request.state.scope.user_id))

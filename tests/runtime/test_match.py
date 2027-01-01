@@ -179,8 +179,11 @@ def test_abort_and_discard(service):
 
 
 @pytest.mark.runtime_db
-def test_webrtc_wire_to_prepared_review(service, transport, monkeypatch):
+@pytest.mark.parametrize("platform", ["ios", "android"])
+def test_webrtc_wire_to_prepared_review(service, transport, monkeypatch, platform):
     client, scope = service
+    client.headers["X-Hearts-Platform"] = platform
+    assert client.get("/api/config").json()["match"] == match.SUPPORT
     base = start(client, "voice")
     assert (
         client.post(base + "/voice", json=offer() | {"sdp": "v=0\r\nm=video 0"}).status_code == 422
@@ -217,7 +220,10 @@ def test_scope_key_and_rate_gate(service, monkeypatch):
     monkeypatch.setenv("HEARTS_MATCH_USER_ID", str(scope.user_id))
     assert client.get(PATH + "/capabilities").status_code == 404
     assert client.get(PATH).json() == {"status": "none"}
-    assert client.get(PATH, headers={"X-Hearts-Platform": "android"}).status_code == 404
+    assert client.get(PATH, headers={"X-Hearts-Platform": "android"}).status_code == 200
+    for bad in ["web", "", "android, ios"]:
+        assert client.get(PATH, headers={"X-Hearts-Platform": bad}).status_code == 404
+        assert "match" not in client.get("/api/config", headers={"X-Hearts-Platform": bad}).json()
     for _ in range(3):
         base = start(client, "text")
         client.post(base + "/decision", json={"together": False}).raise_for_status()
@@ -271,3 +277,28 @@ def test_only_explicit_corrections_remove_previous_facts():
     corrected = grounded(previous, "", "수채화 아니고 유화예요", change)
     assert [f.text for f in corrected.facts] == ["유화"]
     assert "수채화" not in str(corrected)
+
+
+@pytest.mark.runtime_db
+def test_same_owner_continues_on_other_mobile_platform(service, engine):
+    client, scope = service
+    client.headers["X-Hearts-Platform"] = "android"
+    base = start(client, "text")
+    client.post(
+        base + "/messages", json={"text": ANSWER, "request_id": str(uuid4())}
+    ).raise_for_status()
+    before = stored(client, scope)
+    other = {"X-API-Key": issue(engine, "different").api_key, "X-Hearts-Platform": "ios"}
+    assert client.get(PATH, headers=other).json() == {"status": "none"}
+    client.headers["X-Hearts-Platform"] = "ios"
+    assert start(client, "text") == base
+    assert stored(client, scope).deadline == before.deadline
+    stored(client, scope, expire=True)
+    assert client.get(PATH).json()["status"] == "decide"
+    client.post(base + "/decision", json={"together": True}).raise_for_status()
+    client.headers["X-Hearts-Platform"] = "android"
+    assert client.get(base + "/review").json()["segments"] == before.draft.segments
+    client.put(base + "/review", json={"edits": []}).raise_for_status()
+    client.headers["X-Hearts-Platform"] = "ios"
+    assert client.get(PATH).json()["status"] == "done"
+    assert len(client.get("/api/runs/memory").json()["items"]) == 2
