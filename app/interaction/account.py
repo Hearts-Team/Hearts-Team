@@ -24,6 +24,7 @@ from app.runtime.run_records import consent_prefix
 router = APIRouter(tags=["계정"])
 TABLES = (
     "public.oauth_connections",
+    "public.proactivity_mail_notices",
     "public.proactivity_device_claims",
     "public.proactivity_device_acceptance",
     "public.proactivity_pushes",
