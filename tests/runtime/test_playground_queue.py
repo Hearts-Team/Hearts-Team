@@ -1952,12 +1952,25 @@ def test_dispatcher_loss_does_not_replace_active_run_with_failure(postgres, monk
         offline.set()
         client.portal.call(until, lambda: run.worker.done())
         assert run.expired and not run.result
+        # 재요청 전에 _retire가 중단된 작업을 취소한다. 이 명령의 영수증만 한 건 늘어난다.
+        cancelled = resume_snapshot(postgres, run_id)
+        assert cancelled == {**original, "receipts": original["receipts"] + 1}
+        assert postgres.execute(
+            """
+            SELECT h.state, c.decision->>'action'
+            FROM runtime.rt_receipt h
+            JOIN runtime.rt_client_command c
+              ON c.owner=h.owner AND c.command_id=h.key_id AND c.run_id=h.run_id
+            WHERE h.run_id=%s AND h.kind='command'
+            """,
+            (original["queue_id"],),
+        ).fetchall() == [("accepted", "cancel")]
         if evicted:
             client.app_state["runs"].pop(run.id)
         assert client.post("/runs", json=direct(body)).status_code == 503
         assert client.post(QUEUE, json=body).status_code == 503
+        assert resume_snapshot(postgres, run_id) == cancelled
         if not evicted:
-            assert resume_snapshot(postgres, run_id) == original
             client.portal.call(client.app_state["storage"].store.adelete, RUNS, run_id)
             use(monkeypatch, script("새 요청"))
             new = client.post("/runs", json=direct(body)).raise_for_status().json()
