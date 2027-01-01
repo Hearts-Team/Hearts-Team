@@ -11,7 +11,7 @@ import pytest
 import yaml
 
 from tools.ci_booking_phone import needs_booking_phone, pr_changed_paths, should_run
-from tools.ci_reuse import BOOKING_PHONE, CHECKS
+from tools.ci_reuse import BOOKING_PHONE, CHECKS, SELECTIVE_CHECKS
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
@@ -275,8 +275,8 @@ def test_booking_phone_marker_matches_exact_seven_runtime_modules():
     assert found_booking_files == expected
 
 
-def _eval_booking_phone_job(event_name: str, booking_phone: str, run_id: str, passed: str) -> bool:
-    return (event_name == "pull_request" and booking_phone != "false") or (
+def _eval_selective_job(event_name: str, selected: str, run_id: str, passed: str) -> bool:
+    return (event_name == "pull_request" and selected != "false") or (
         event_name != "pull_request" and (run_id == "" or passed != "true")
     )
 
@@ -297,16 +297,19 @@ def _eval_check_gate(
     return "failure"
 
 
-ALWAYS_ON_JOBS = (
+CORE_ALWAYS_ON_JOBS = (
     "check",
     "check-core",
     "check-runtime",
-    "memory-db",
-    "runtime-db",
-    "runtime-queue-db",
-    "playground-ui",
-    "browser-agent-ui",
-    "browser-orders-ui",
+)
+SELECTIVE_JOBS = (
+    ("memory-db", "memory_db"),
+    ("runtime-db", "runtime_db"),
+    ("runtime-queue-db", "runtime_queue_db"),
+    ("booking-phone-db", "booking_phone"),
+    ("playground-ui", "playground_ui"),
+    ("browser-agent-ui", "browser_agent_ui"),
+    ("browser-orders-ui", "browser_orders_ui"),
 )
 
 
@@ -316,7 +319,7 @@ def _eval_deploy_gate(
     ref: str,
     run_id: str,
     same_range: str,
-    booking_phone_passed: str,
+    selective_passed: dict[str, str],
     image_ok: bool,
     results: dict[str, str],
 ) -> bool:
@@ -332,35 +335,88 @@ def _eval_deploy_gate(
     gitleaks_ok = results["gitleaks"] == "success" or (
         results["gitleaks"] == "skipped" and run_id != "" and same_range == "true"
     )
-    booking_ok = results["booking-phone-db"] == "success" or (
-        results["booking-phone-db"] == "skipped" and run_id != "" and booking_phone_passed == "true"
+    core_ok = all(results[k] == "success" for k in CORE_ALWAYS_ON_JOBS) or (
+        run_id != "" and all(results[k] == "skipped" for k in CORE_ALWAYS_ON_JOBS)
     )
-    core_ok = all(results[k] == "success" for k in ALWAYS_ON_JOBS) or (
-        run_id != "" and all(results[k] == "skipped" for k in ALWAYS_ON_JOBS)
+    selective_ok = all(
+        results[job_id] == "success"
+        or (results[job_id] == "skipped" and run_id != "" and selective_passed.get(key) == "true")
+        for job_id, key in SELECTIVE_JOBS
     )
-    return docker_ok and gitleaks_ok and booking_ok and core_ok
+    return docker_ok and gitleaks_ok and core_ok and selective_ok
 
 
-def test_workflow_wiring_and_deploy_gate_never_bypass_booking_phone_db():
+def test_workflow_wiring_and_deploy_gate_never_bypass_selective_jobs():
+    concurrency = WORKFLOW["concurrency"]
+    assert " ".join(concurrency["group"].split()) == (
+        "backend-ci-${{ github.event_name == 'pull_request' && "
+        "format('pr-{0}', github.event.pull_request.number) || github.run_id }}"
+    )
+    assert concurrency["cancel-in-progress"] == "${{ github.event_name == 'pull_request' }}"
+    assert JOBS["deploy"]["concurrency"] == "hearts-dev"
+    assert JOBS["deploy-rebuilt"]["concurrency"] == "hearts-dev"
+
+    # 동시성 그룹·취소 분리 평가: PR은 번호별 자동 취소, push·workflow_dispatch는 run_id별 독립 비취소.
+    def eval_concurrency(event_name: str, pr_number: int | None, run_id: int) -> tuple[str, bool]:
+        if event_name == "pull_request":
+            return f"backend-ci-pr-{pr_number}", True
+        return f"backend-ci-{run_id}", False
+
+    assert eval_concurrency("pull_request", 42, 101) == ("backend-ci-pr-42", True)
+    assert eval_concurrency("pull_request", 42, 102) == ("backend-ci-pr-42", True)
+    assert eval_concurrency("pull_request", 43, 103) == ("backend-ci-pr-43", True)
+    non_pr_groups = [
+        eval_concurrency(ev, None, rid)
+        for ev, rid in (
+            ("push", 201),
+            ("push", 202),
+            ("push", 203),
+            ("workflow_dispatch", 204),
+            ("workflow_dispatch", 205),
+        )
+    ]
+    assert all(cancel is False and grp != "hearts-dev" for grp, cancel in non_pr_groups)
+    assert len({grp for grp, _ in non_pr_groups}) == 5
+
     plan = JOBS["plan"]
     checkout = next(
         step for step in plan["steps"] if step.get("uses", "").startswith("actions/checkout@")
     )
     assert checkout["with"]["fetch-depth"] == 2
-    assert plan["outputs"]["booking_phone"] == "${{ steps.scope.outputs.booking_phone }}"
-    assert plan["outputs"]["booking_phone_passed"] == (
-        "${{ steps.reuse.outputs.booking_phone_passed }}"
-    )
+    scope_step = next(step for step in plan["steps"] if step.get("id") == "scope")
+    assert scope_step["run"] == "python3 -I tools/ci_scope.py"
+    for _, key in SELECTIVE_JOBS:
+        assert plan["outputs"][key] == f"${{{{ steps.scope.outputs.{key} }}}}"
+        assert plan["outputs"][f"{key}_passed"] == f"${{{{ steps.reuse.outputs.{key}_passed }}}}"
+
+    assert JOBS["plan"]["name"] == "CI plan"
+    assert JOBS["booking-phone-db"]["name"] == BOOKING_PHONE
+    assert {
+        JOBS[job_id].get("name", job_id) for job_id in (*CORE_ALWAYS_ON_JOBS, "gitleaks", "docker")
+    } == CHECKS
+    assert {
+        key: JOBS[job_id].get("name", job_id) for job_id, key in SELECTIVE_JOBS
+    } == SELECTIVE_CHECKS
+
+    for job_id, key in SELECTIVE_JOBS:
+        job = JOBS[job_id]
+        assert job["needs"] == "plan"
+        assert " ".join(job["if"].split()) == (
+            f"(github.event_name == 'pull_request' && needs.plan.outputs.{key} != 'false') || "
+            "(github.event_name != 'pull_request' && "
+            f"(needs.plan.outputs.run_id == '' || needs.plan.outputs.{key}_passed != 'true'))"
+        )
+
+    memory_job = JOBS["memory-db"]
+    assert memory_job["name"] == "Memory DB"
+    memory_run = memory_job["steps"][-1]["run"]
+    assert "python -m tools.memory_lab db test --workers 4 --" in memory_run
+    assert "-m 'memory_db or proactivity_db' tests/memory tests/proactivity" in memory_run
+    assert "tests.memory tests.proactivity" in memory_run
 
     booking = JOBS["booking-phone-db"]
-    assert booking["name"] == "Booking Phone DB"
-    assert booking["needs"] == "plan"
-    assert " ".join(booking["if"].split()) == (
-        "(github.event_name == 'pull_request' && needs.plan.outputs.booking_phone != 'false') || "
-        "(github.event_name != 'pull_request' && "
-        "(needs.plan.outputs.run_id == '' || needs.plan.outputs.booking_phone_passed != 'true'))"
-    )
     booking_run = booking["steps"][-1]["run"]
+    assert "python -m tools.memory_lab db test --workers 4 --" in booking_run
     assert "-m 'runtime_db and booking_phone_db' tests/runtime" in booking_run
     for module in (
         "tests.runtime.test_booking_confirm_calls",
@@ -373,17 +429,10 @@ def test_workflow_wiring_and_deploy_gate_never_bypass_booking_phone_db():
     ):
         assert module in booking_run
 
-    assert JOBS["plan"]["name"] == "CI plan"
-    assert JOBS["booking-phone-db"]["name"] == BOOKING_PHONE
-    assert {
-        JOBS[job_id].get("name", job_id) for job_id in (*ALWAYS_ON_JOBS, "gitleaks", "docker")
-    } == CHECKS
-
     runtime_job = JOBS["runtime-db"]
     assert runtime_job["name"] == "Runtime DB"
-    assert runtime_job["needs"] == "plan"
-    assert runtime_job["if"] == "needs.plan.outputs.run_id == ''"
     runtime_run = runtime_job["steps"][-1]["run"]
+    assert "python -m tools.memory_lab db test --workers 4 --" in runtime_run
     assert "-m 'runtime_db and not booking_phone_db' tests/runtime" in runtime_run
     assert "--ignore=tests/runtime/queue" in runtime_run
     assert "--ignore=tests/runtime/test_playground_queue.py" in runtime_run
@@ -391,9 +440,8 @@ def test_workflow_wiring_and_deploy_gate_never_bypass_booking_phone_db():
 
     queue_job = JOBS["runtime-queue-db"]
     assert queue_job["name"] == "Runtime Queue DB"
-    assert queue_job["needs"] == "plan"
-    assert queue_job["if"] == "needs.plan.outputs.run_id == ''"
     queue_run = queue_job["steps"][-1]["run"]
+    assert "python -m tools.memory_lab db test --workers 4 --" in queue_run
     assert "-m 'runtime_db and not booking_phone_db'" in queue_run
     assert "tests/runtime/queue tests/runtime/test_playground_queue.py" in queue_run
     assert "tests.runtime.queue tests.runtime.test_playground_queue" in queue_run
@@ -459,8 +507,6 @@ def test_workflow_wiring_and_deploy_gate_never_bypass_booking_phone_db():
     for job_id, (display_name, pytest_args, report_groups) in chromium_expected.items():
         job = JOBS[job_id]
         assert job["name"] == display_name
-        assert job["needs"] == "plan"
-        assert job["if"] == "needs.plan.outputs.run_id == ''"
         assert "\n" not in job["env"]["CHROMIUM_PYTEST_ARGS"]
         assert "\n" not in job["env"]["CHROMIUM_REPORT_GROUPS"]
         assert job["env"]["CHROMIUM_PYTEST_ARGS"] == pytest_args
@@ -487,25 +533,36 @@ def test_workflow_wiring_and_deploy_gate_never_bypass_booking_phone_db():
     assert pr_upload_step["uses"].startswith("actions/upload-artifact@")
     assert pr_upload_step["with"]["name"] == "pr-api-${{ github.run_attempt }}"
     assert JOBS["rebuild"]["steps"] == JOBS["docker"]["steps"]
+    assert JOBS["rebuild"]["needs"] == "deploy"
+    assert "needs.deploy.outputs.rebuild == 'true'" in JOBS["rebuild"]["if"]
+    assert JOBS["deploy-rebuilt"]["needs"] == ["plan", "rebuild"]
+    assert "needs.rebuild.result == 'success'" in JOBS["deploy-rebuilt"]["if"]
 
     deploy = JOBS["deploy"]
-    for required_job in (*ALWAYS_ON_JOBS, "booking-phone-db", "gitleaks", "docker", "plan"):
+    for required_job in (
+        *CORE_ALWAYS_ON_JOBS,
+        *(job_id for job_id, _ in SELECTIVE_JOBS),
+        "gitleaks",
+        "docker",
+        "plan",
+    ):
         assert required_job in deploy["needs"]
     deploy_if = " ".join(deploy["if"].split())
-    assert (
-        "(needs.booking-phone-db.result == 'success' || "
-        "(needs.booking-phone-db.result == 'skipped' && needs.plan.outputs.run_id != '' && "
-        "needs.plan.outputs.booking_phone_passed == 'true'))"
-    ) in deploy_if
-    all_success_clause = " && ".join(
-        f"needs.{job_id}.result == 'success'" for job_id in ALWAYS_ON_JOBS
+    all_core_success = " && ".join(
+        f"needs.{job_id}.result == 'success'" for job_id in CORE_ALWAYS_ON_JOBS
     )
-    all_skipped_clause = " && ".join(
-        f"needs.{job_id}.result == 'skipped'" for job_id in ALWAYS_ON_JOBS
+    all_core_skipped = " && ".join(
+        f"needs.{job_id}.result == 'skipped'" for job_id in CORE_ALWAYS_ON_JOBS
     )
     assert (
-        f"(({all_success_clause}) || (needs.plan.outputs.run_id != '' && {all_skipped_clause}))"
+        f"(({all_core_success}) || (needs.plan.outputs.run_id != '' && {all_core_skipped}))"
     ) in deploy_if
+    for job_id, key in SELECTIVE_JOBS:
+        assert (
+            f"(needs.{job_id}.result == 'success' || "
+            f"(needs.{job_id}.result == 'skipped' && needs.plan.outputs.run_id != '' && "
+            f"needs.plan.outputs.{key}_passed == 'true'))"
+        ) in deploy_if
 
     # check 집계 잡 진리표: PR에서는 실패·취소 시 반드시 failure가 되어 브랜치 보호를 우회할 수 없다.
     for plan_res, core_res, rt_res in product(
@@ -561,54 +618,87 @@ def test_workflow_wiring_and_deploy_gate_never_bypass_booking_phone_db():
         )
 
     # PR: 무관한 PR은 건너뛰고, 관련 PR·누락(빈 값)은 실행한다.
-    assert _eval_booking_phone_job("pull_request", "false", "", "") is False
-    assert _eval_booking_phone_job("pull_request", "true", "", "") is True
-    assert _eval_booking_phone_job("pull_request", "", "", "") is True
+    assert _eval_selective_job("pull_request", "false", "", "") is False
+    assert _eval_selective_job("pull_request", "true", "", "") is True
+    assert _eval_selective_job("pull_request", "", "", "") is True
 
-    # push/workflow_dispatch: PR에서 Booking Phone DB까지 통과한 동일 트리만 재사용한다.
-    assert _eval_booking_phone_job("push", "", "12", "true") is False
-    assert _eval_booking_phone_job("push", "", "12", "false") is True
-    assert _eval_booking_phone_job("push", "", "", "") is True
-    assert _eval_booking_phone_job("workflow_dispatch", "", "12", "true") is False
-    assert _eval_booking_phone_job("workflow_dispatch", "", "12", "false") is True
-    assert _eval_booking_phone_job("workflow_dispatch", "", "", "") is True
+    # push/workflow_dispatch: PR에서 해당 선택 잡까지 통과한 동일 트리만 재사용한다.
+    for event_name in ("push", "workflow_dispatch"):
+        assert _eval_selective_job(event_name, "", "12", "true") is False
+        assert _eval_selective_job(event_name, "", "12", "false") is True
+        assert _eval_selective_job(event_name, "", "12", "") is True
+        assert _eval_selective_job(event_name, "", "", "") is True
 
-    # Deploy dev 진리표: booking-phone-db 및 분할된 상시 잡 통과 증명 없이 절대 배포할 수 없다.
-    for event_name, bp_res, run_id, bp_passed in product(
-        ("push", "workflow_dispatch"),
-        ("success", "skipped", "failure", "cancelled"),
-        ("", "12"),
-        ("", "false", "true"),
-    ):
-        results = {
-            "plan": "success",
-            **{job_id: "skipped" if run_id else "success" for job_id in ALWAYS_ON_JOBS},
-            "gitleaks": "skipped" if run_id else "success",
-            "docker": "skipped" if run_id else "success",
-            "booking-phone-db": bp_res,
-        }
-        allowed = _eval_deploy_gate(
-            event_name=event_name,
-            ref="refs/heads/dev",
-            run_id=run_id,
-            same_range="true",
-            booking_phone_passed=bp_passed,
-            image_ok=True,
-            results=results,
-        )
-        expected = bp_res == "success" or (
-            bp_res == "skipped" and run_id != "" and bp_passed == "true"
-        )
-        assert allowed is expected
+    # Deploy dev 진리표: 7개 선택 잡 각각의 통과 증명 없이는 절대 배포할 수 없다.
+    for target_job, target_key in SELECTIVE_JOBS:
+        for event_name, res, run_id, passed_val in product(
+            ("push", "workflow_dispatch"),
+            ("success", "skipped", "failure", "cancelled"),
+            ("", "12"),
+            ("", "false", "true"),
+        ):
+            passed_map = {key: "true" for _, key in SELECTIVE_JOBS}
+            passed_map[target_key] = passed_val
+            results = {
+                "plan": "success",
+                **{k: "skipped" if run_id else "success" for k in CORE_ALWAYS_ON_JOBS},
+                "gitleaks": "skipped" if run_id else "success",
+                "docker": "skipped" if run_id else "success",
+                **{jid: "skipped" if run_id else "success" for jid, _ in SELECTIVE_JOBS},
+                target_job: res,
+            }
+            allowed = _eval_deploy_gate(
+                event_name=event_name,
+                ref="refs/heads/dev",
+                run_id=run_id,
+                same_range="true",
+                selective_passed=passed_map,
+                image_ok=True,
+                results=results,
+            )
+            expected = res == "success" or (
+                res == "skipped" and run_id != "" and passed_val == "true"
+            )
+            assert allowed is expected
 
-    # 상시 분할 잡 중 하나만 누락·실패·혼합 스킵되면 배포할 수 없다.
-    for job_id in ALWAYS_ON_JOBS:
+    # 부분 재사용(2^7): push·workflow_dispatch 모두 PR 통과 잡만 skipped, 나머지는 dev 실행 후 배포 허용.
+    for event_name in ("push", "workflow_dispatch"):
+        for bits in product((False, True), repeat=len(SELECTIVE_JOBS)):
+            passed_map = {
+                key: "true" if passed else "false"
+                for (_, key), passed in zip(SELECTIVE_JOBS, bits, strict=True)
+            }
+            results = {
+                "plan": "success",
+                **{k: "skipped" for k in CORE_ALWAYS_ON_JOBS},
+                "gitleaks": "skipped",
+                "docker": "skipped",
+                **{
+                    jid: "skipped" if passed else "success"
+                    for (jid, _), passed in zip(SELECTIVE_JOBS, bits, strict=True)
+                },
+            }
+            assert (
+                _eval_deploy_gate(
+                    event_name=event_name,
+                    ref="refs/heads/dev",
+                    run_id="12",
+                    same_range="true",
+                    selective_passed=passed_map,
+                    image_ok=True,
+                    results=results,
+                )
+                is True
+            )
+
+    # 핵심 상시 잡 중 하나만 누락·실패·혼합 스킵되면 배포할 수 없다.
+    for job_id in CORE_ALWAYS_ON_JOBS:
         mixed = {
             "plan": "success",
-            **{k: "success" for k in ALWAYS_ON_JOBS},
+            **{k: "success" for k in CORE_ALWAYS_ON_JOBS},
+            **{jid: "success" for jid, _ in SELECTIVE_JOBS},
             "gitleaks": "success",
             "docker": "success",
-            "booking-phone-db": "success",
         }
         for bad in ("skipped", "failure", "cancelled"):
             mixed[job_id] = bad
@@ -618,7 +708,7 @@ def test_workflow_wiring_and_deploy_gate_never_bypass_booking_phone_db():
                     ref="refs/heads/dev",
                     run_id="12" if bad == "skipped" else "",
                     same_range="true",
-                    booking_phone_passed="true",
+                    selective_passed={key: "true" for _, key in SELECTIVE_JOBS},
                     image_ok=True,
                     results=mixed,
                 )

@@ -6,7 +6,7 @@ import re
 import subprocess
 import time
 
-from tools.ci_reuse import CHECKS, SHA, successful_step
+from tools.ci_reuse import CHECKS, SELECTIVE_CHECKS, SHA, successful_step
 from tools.pr_body import door
 
 REPO = "Hearts-Team/Hearts-Team"
@@ -40,12 +40,12 @@ def api(path, *args):
     return json.loads(result.stdout) if result.stdout.strip() else None
 
 
-def passed_jobs(request, source, filename):
-    """같은 head의 최신 실행과 회차만 본다. 먼저 끝난 이전 실행은 머지 근거가 될 수 없다."""
+def _latest_jobs(request, source, filename):
+    """같은 head의 최신 실행과 회차의 잡 목록을 반환한다. 먼저 끝난 이전 실행은 머지 근거가 될 수 없다."""
     path = f"actions/workflows/{filename}/runs?event=pull_request&head_sha={source['head_sha']}"
     runs = request(f"{path}&per_page=1")["workflow_runs"]
     if not runs:
-        return {}
+        return None
     run = runs[0]
     if (
         run["path"] != f".github/workflows/{filename}"
@@ -60,9 +60,18 @@ def passed_jobs(request, source, filename):
             and (run["id"], run["run_attempt"]) != (source["id"], source["run_attempt"])
         )
     ):
-        return {}
+        return None
     attempt = run["run_attempt"]
     jobs = request(f"actions/runs/{run['id']}/attempts/{attempt}/jobs?per_page=100")["jobs"]
+    return attempt, jobs
+
+
+def passed_jobs(request, source, filename):
+    """같은 head의 최신 실행과 회차에서 성공한 잡만 돌려준다."""
+    latest = _latest_jobs(request, source, filename)
+    if not latest:
+        return {}
+    attempt, jobs = latest
     return {
         job["name"]: job
         for job in jobs
@@ -111,10 +120,20 @@ def decision(pr, source, base):
 
 def checked_pr(source, request):
     # workflow_run.pull_requests는 비어 있을 수 있어 CI plan이 검사한 PR과 부모를 대조한다.
-    jobs = passed_jobs(request, source, "ci.yml")
-    if not CHECKS.union({"CI plan"}) <= jobs.keys():
+    latest = _latest_jobs(request, source, "ci.yml")
+    if not latest:
         return
-    proof = successful_step(jobs["CI plan"], rf"PR #([1-9][0-9]*) into dev at ({SHA})")
+    attempt, raw_jobs = latest
+    same_attempt = {job["name"]: job for job in raw_jobs if job["run_attempt"] == attempt}
+    passed = {name: job for name, job in same_attempt.items() if job["conclusion"] == "success"}
+    if not CHECKS.union({"CI plan"}) <= passed.keys():
+        return
+    # 선택 잡은 모두 같은 회차에 존재하며 success 또는 skipped여야 한다(분할 전 PR·부분 재실행·실패 차단).
+    for name in SELECTIVE_CHECKS.values():
+        job = same_attempt.get(name)
+        if not job or job["conclusion"] not in ("success", "skipped"):
+            return
+    proof = successful_step(passed["CI plan"], rf"PR #([1-9][0-9]*) into dev at ({SHA})")
     if not proof:
         return
     number, tested = proof.groups()

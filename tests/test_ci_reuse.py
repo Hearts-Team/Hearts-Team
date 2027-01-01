@@ -1,5 +1,6 @@
 """PR의 검사 결과를 머지 후 어느 범위까지 사용할 수 있는지 확인한다."""
 
+import json
 import subprocess
 
 from tools import ci_reuse
@@ -73,6 +74,9 @@ def pr_run():
     return plan, pr, run, jobs, merged, responses
 
 
+ALL_PASSED = {f"{key}_passed": "true" for key in ci_reuse.SELECTIVE_CHECKS}
+
+
 def test_same_tree_reuses_checks_but_history_and_image_need_separate_proof():
     plan, _, _, jobs, merged, _ = pr_run()
     expected = {
@@ -80,7 +84,7 @@ def test_same_tree_reuses_checks_but_history_and_image_need_separate_proof():
         "attempt": "2",
         "tested": TESTED,
         "same_range": "true",
-        "booking_phone_passed": "true",
+        **ALL_PASSED,
         "image_sha": "a" * 64,
         "openapi_sha": "b" * 64,
     }
@@ -94,15 +98,41 @@ def test_same_tree_reuses_checks_but_history_and_image_need_separate_proof():
     assert plan() == {}
 
 
-def test_skipped_or_stale_booking_phone_db_cannot_be_reused_as_passed():
+def test_skipped_stale_or_missing_selective_jobs_cannot_be_reused_as_passed():
     plan, _, _, jobs, _, _ = pr_run()
-    jobs["Booking Phone DB"]["conclusion"] = "skipped"
-    assert plan()["booking_phone_passed"] == "false"
-    jobs["Booking Phone DB"].update(conclusion="success", run_attempt=1)
-    assert plan()["booking_phone_passed"] == "false"
-    jobs["Booking Phone DB"].update(conclusion="success", run_attempt=2)
-    jobs.pop("Booking Phone DB")
-    assert plan()["booking_phone_passed"] == "false"
+    for key, name in ci_reuse.SELECTIVE_CHECKS.items():
+        jobs[name]["conclusion"] = "skipped"
+        assert plan()[f"{key}_passed"] == "false"
+        # 동일 회차에서 선택 잡이 비정상 결론(실패·취소·진행 중)이면 전체 재사용을 거부한다.
+        for bad in ("failure", "cancelled", None):
+            jobs[name]["conclusion"] = bad
+            assert plan() == {}
+        jobs[name].update(conclusion="success", run_attempt=1)
+        assert plan()[f"{key}_passed"] == "false"
+        jobs[name].update(conclusion="success", run_attempt=2)
+        saved = jobs.pop(name)
+        assert plan()[f"{key}_passed"] == "false"
+        jobs[name] = saved
+
+    # 모든 7개 선택 잡이 PR에서 건너뛰었더라도 핵심 5개와 이미지는 재사용하고, 7개는 모두 false로 남긴다.
+    for name in ci_reuse.SELECTIVE_CHECKS.values():
+        jobs[name]["conclusion"] = "skipped"
+    partial = plan()
+    assert partial["run_id"] == "12"
+    for key in ci_reuse.SELECTIVE_CHECKS:
+        assert partial[f"{key}_passed"] == "false"
+
+    # main 브랜치 push에서도 부분 재사용 시 미증명 선택 잡은 false로 반환한다.
+    pr_main_plan, pr_main, _, jobs_main, _, _ = pr_run()
+    pr_main["base"]["ref"] = "main"
+    jobs_main["CI plan"]["steps"] = [
+        {"name": f"PR #7 into main at {TESTED}", "conclusion": "success"}
+    ]
+    jobs_main["Booking Phone DB"]["conclusion"] = "skipped"
+    main_partial = pr_main_plan(branch="main", event="push")
+    assert main_partial["run_id"] == "12"
+    assert main_partial["booking_phone_passed"] == "false"
+    assert main_partial["memory_db_passed"] == "true"
 
 
 def test_failed_booking_phone_db_or_ambiguous_prs_reject_reuse_and_cli_fails_safe(
@@ -124,20 +154,28 @@ def test_failed_booking_phone_db_or_ambiguous_prs_reject_reuse_and_cli_fails_saf
     summary_file = tmp_path / "summary.txt"
     output_file.write_text("", encoding="utf-8")
 
-    def boom(*_args, **_kwargs):
-        raise subprocess.CalledProcessError(1, ["gh", "api"])
+    for exc in (
+        subprocess.CalledProcessError(1, ["gh", "api"]),
+        subprocess.TimeoutExpired(["gh", "api"], 15),
+        json.JSONDecodeError("bad", "", 0),
+    ):
+        output_file.write_text("", encoding="utf-8")
+        summary_file.write_text("", encoding="utf-8")
 
-    monkeypatch.setattr(ci_reuse, "github", boom)
-    monkeypatch.setenv("GITHUB_REPOSITORY", REPO)
-    monkeypatch.setenv("GITHUB_REF_NAME", "dev")
-    monkeypatch.setenv("GITHUB_SHA", MERGED)
-    monkeypatch.setenv("BEFORE", BASE)
-    monkeypatch.setenv("GITHUB_SERVER_URL", "https://github.com")
-    monkeypatch.setenv("GITHUB_OUTPUT", str(output_file))
-    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary_file))
-    ci_reuse.main()
-    assert output_file.read_text(encoding="utf-8") == ""
-    assert "전체 검사를 실행합니다." in summary_file.read_text(encoding="utf-8")
+        def boom(*_args, err=exc, **_kwargs):
+            raise err
+
+        monkeypatch.setattr(ci_reuse, "github", boom)
+        monkeypatch.setenv("GITHUB_REPOSITORY", REPO)
+        monkeypatch.setenv("GITHUB_REF_NAME", "dev")
+        monkeypatch.setenv("GITHUB_SHA", MERGED)
+        monkeypatch.setenv("BEFORE", BASE)
+        monkeypatch.setenv("GITHUB_SERVER_URL", "https://github.com")
+        monkeypatch.setenv("GITHUB_OUTPUT", str(output_file))
+        monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary_file))
+        ci_reuse.main()
+        assert output_file.read_text(encoding="utf-8") == ""
+        assert "전체 검사를 실행합니다." in summary_file.read_text(encoding="utf-8")
 
 
 def test_unrelated_or_incomplete_pr_cannot_skip_checks():
@@ -150,31 +188,25 @@ def test_unrelated_or_incomplete_pr_cannot_skip_checks():
     pr["number"] = 8
     assert plan() == {}
     pr["number"] = 7
-    jobs["Runtime DB"]["conclusion"] = "skipped"
-    assert plan() == {}
-    jobs["Runtime DB"].update(conclusion="success", run_attempt=1)
-    assert plan() == {}
-    jobs["Runtime DB"].update(conclusion="success", run_attempt=2)
-    # 분할된 상시 잡과 집계 잡 중 하나라도 누락·건너뜀·이전 회차이면 재사용하지 않는다.
-    new_shards = (
+    # 핵심 상시 잡과 CI plan 중 하나라도 누락·건너뜀·이전 회차이면 재사용하지 않는다.
+    for core_job in sorted(ci_reuse.CHECKS | {"CI plan"}):
+        jobs[core_job]["conclusion"] = "skipped"
+        assert plan() == {}
+        jobs[core_job].update(conclusion="success", run_attempt=1)
+        assert plan() == {}
+        jobs[core_job].update(conclusion="success", run_attempt=2)
+        saved = jobs.pop(core_job)
+        assert plan() == {}
+        jobs[core_job] = saved
+
+    # 전환기(분할 전 PR이 머지되는 경우): 새 5개 샤드가 모두 없으면 Check core/runtime 부재로 fail-closed({})한다.
+    for shard in (
         "Check core",
         "Check runtime",
         "Runtime Queue DB",
         "Browser Agent UI",
         "Browser Orders UI",
-    )
-    for shard in ("check", *new_shards):
-        jobs[shard]["conclusion"] = "skipped"
-        assert plan() == {}
-        jobs[shard].update(conclusion="success", run_attempt=1)
-        assert plan() == {}
-        jobs[shard].update(conclusion="success", run_attempt=2)
-        saved = jobs.pop(shard)
-        assert plan() == {}
-        jobs[shard] = saved
-
-    # 전환기(분할 전 PR이 분할 후 dev에 머지되는 경우): 새 5개 샤드가 모두 없어도 fail-closed({})한다.
-    for shard in new_shards:
+    ):
         jobs.pop(shard)
     assert plan() == {}
     assert plan("", event="workflow_dispatch") == {}
@@ -187,7 +219,7 @@ def test_push_requires_matching_before_for_gitleaks_reuse():
         "attempt": "2",
         "tested": TESTED,
         "same_range": "false",
-        "booking_phone_passed": "true",
+        **ALL_PASSED,
         "image_sha": "a" * 64,
         "openapi_sha": "b" * 64,
     }
@@ -203,7 +235,7 @@ def test_auto_merge_dispatch_reuses_all_checks_only_for_exact_dev_merge(monkeypa
         "attempt": "2",
         "tested": TESTED,
         "same_range": "true",
-        "booking_phone_passed": "true",
+        **ALL_PASSED,
         "image_sha": "a" * 64,
         "openapi_sha": "b" * 64,
     }
@@ -212,8 +244,13 @@ def test_auto_merge_dispatch_reuses_all_checks_only_for_exact_dev_merge(monkeypa
     assert plan("", event="pull_request") == {}
 
     jobs["Booking Phone DB"]["conclusion"] = "skipped"
-    assert plan("", event="workflow_dispatch") == expected | {"booking_phone_passed": "false"}
+    jobs["Memory DB"]["conclusion"] = "skipped"
+    assert plan("", event="workflow_dispatch") == expected | {
+        "booking_phone_passed": "false",
+        "memory_db_passed": "false",
+    }
     jobs["Booking Phone DB"]["conclusion"] = "success"
+    jobs["Memory DB"]["conclusion"] = "success"
 
     # 스쿼시, 부모 선행, 옥토퍼스 머지, 부모 순서 불일치는 Gitleaks 재사용 불가.
     for bad_parents in (
