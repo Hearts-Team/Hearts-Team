@@ -90,7 +90,7 @@ def test_erasure_and_reports(proxy, monkeypatch):
         for person in (one, two):
             for kind in ("api", "session"):
                 scope = scope_for(kind, person)
-                for table in ("memories", "ws_commands_v1"):
+                for table in ("memories", "ws_commands_v1", "match_v1"):
                     prefix = f"{table}.{scope.user_id}.{scope.assistant_id}.none"
                     if person == two:
                         kept_prefixes.add(prefix)

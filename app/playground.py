@@ -76,6 +76,7 @@ from app.proactivity.mail_run import MailRuns
 from app.proactivity.memory_proposals import MemoryProposals
 from app.proactivity.router import router as proposal_router
 from app.runtime import file_api, mobile, planner
+from app.runtime import match as first_match
 from app.runtime.check_requests import CheckProviders
 from app.runtime.checkpoint import RuntimeStore
 from app.runtime.clarification import QUESTION_RULES, ask_user
@@ -107,6 +108,9 @@ SIGNUP_PREFIXES = (google_login.PUBLIC_PREFIX, *social_login.PUBLIC_PREFIXES)
 
 
 class Config(ServerConfig):
+    match: dict[str, int | bool] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     android_7b: bool | None = Field(default=None, exclude_if=lambda value: value is None)
     attachments: FileSupport | None = Field(
         default=None, description="채팅에 파일을 첨부할 수 있는 한도. null이면 보낼 수 없습니다."
@@ -284,6 +288,8 @@ def install_playground(
             if request.method == "POST" and request.url.path in file_api.UPLOAD_PATHS:
                 file_api.record_upload_refusal(request, 422)
             return JSONResponse({"detail": "첨부 파일의 번호를 확인하세요."}, status_code=422)
+        if request.url.path.startswith("/api/runs/match"):
+            return JSONResponse({"detail": "첫 대화 입력을 확인하세요."}, status_code=422)
         if request.url.path.startswith(("/runs/memory", "/api/runs/memory")):
             # 기본 응답에는 사용자가 쓴 글이 들어간다.
             return JSONResponse(
@@ -317,6 +323,11 @@ def install_playground(
         if (path in PUBLIC_ASSETS or path == SCHEMA_PATH) and request.method in {"GET", "HEAD"}:
             return await call_next(request)
 
+        # A first installation can choose a face before signing in. Never expose user state here.
+        if path == "/api/runs/match/capabilities" and request.method == "GET":
+            if first_match.enabled() and os.getenv("HEARTS_MATCH_USER_ID") == "all":
+                return JSONResponse(first_match.SUPPORT)
+            return JSONResponse({"detail": "사용할 수 없어요."}, status_code=404)
         if path == "/logout" and request.method == "POST":
             return sessions.logout(request)
         if request.method == "POST" and path in social_paths:
@@ -548,6 +559,7 @@ def install_playground(
             },
             "phone_enabled": settings is not None,
             "android_7b": request.state.android_7b or None,
+            "match": first_match.SUPPORT if first_match.available(request) else None,
             "memory_enabled": conversation.enabled(),
             "memory": {"answers": conversation.enabled(), "proposals": conversation.enabled()},
             "runtime_7a": queue_available,
@@ -823,6 +835,7 @@ def install_playground(
         api.include_router(widget_router)
         api.include_router(inbox.router)
         api.include_router(gmail_mail.router)
+        api.include_router(first_match.router)
         api.include_router(endpoints)
         if check_providers is not None:
             app.state.check_providers = check_providers

@@ -35,6 +35,31 @@ Pydantic 모델로 데이터 형식을 검증합니다.
 | [verification.py](../app/contracts/verification.py) | Verification | operation_id, verdict, checked_at, evidence, reason(선택) | integration → runtime |
 | [interfaces.py](../app/contracts/interfaces.py) | ToolSpec | tool, needs_approval, prepare(선택), preview(선택), revise(선택), recover(선택), retry_on_unknown(선택), stepper(선택), direct_answer(선택), display_name(선택) | interaction, integration → runtime |
 
+## iOS 첫 대화
+
+[첫 대화 라우터](../app/runtime/match.py)는 공용 서버의 기존 API 키와 `X-Hearts-Platform: ios`를 사용합니다.
+`RUNTIME_DATABASE_URL`로 연결한 PostgreSQL, `HEARTS_MEMORY=1`, 기존 `memory_extract` 모델 설정,
+음성 전용 `HEARTS_MATCH_OPENAI_API_KEY`와 대상 `HEARTS_MATCH_USER_ID`가 필요합니다.
+대상은 `/api/config`의 user_id 한 개입니다. 전체 계정에 열 때만 `all`로 지정합니다.
+음성 키는 앱에 내려보내지 않습니다. OpenAI로 글과 기억을 정리할 때는 기존 `OPENAI_API_KEY`도 필요합니다.
+비용은 음성 전용 프로젝트와 기존 모델 게이트웨이에 각각 발생합니다.
+서버에서 계정마다 24시간 동안 시작 3회, 한 대화당 음성 연결 5회와 글 80회까지 허용합니다.
+
+| 요청 | 응답과 동작 |
+| --- | --- |
+| GET /api/config | 대상에게만 `match`에 `{"version":1,"seconds":600,"voice":true}`를 줍니다. 로그인 전에는 전체 활성화 시에만 GET /api/runs/match/capabilities에서 같은 공개 설정을 줍니다. |
+| GET /api/runs/match | `status`는 none, talking, decide, declined, review, done 중 하나입니다. 진행 중이면 id, agent, mode, assistant, seconds_left가 있습니다. |
+| POST /api/runs/match | request_id(UUID), agent(dawnmist, moonhalo, tangerine), language(ko 또는 en), mode(voice 또는 text), consent(true). 재연결과 방식 변경에도 첫 시작 시각부터 600초입니다. |
+| POST /api/runs/match/{id}/voice | request_id, consent, sdp(오디오만). NDJSON의 answer.sdp로 WebRTC를 잇습니다. ready, ping, clock.seconds_left, user.text, assistant.text, verdict.together, end.reason을 보냅니다. |
+| POST /api/runs/match/{id}/messages | request_id, text. 같은 NDJSON으로 다음 질문을 반환합니다. 같은 요청을 재전송해도 새 턴을 만들지 않습니다. |
+| POST /api/runs/match/{id}/decision | `{"together":true}`면 확인 글을 엽니다. false이면 초안을 폐기합니다. 서버는 호칭 외에 사용자 발화로 확인된 내용이 하나라도 있을 때만 결정을 묻습니다. |
+| GET /api/runs/match/{id}/review | 대화 중 준비한 `{"segments":[{"text":"답은 "},{"text":"짧게","fact":"f1"},{"text":" 드릴게요."}]}`를 읽습니다. 공백을 유지합니다. |
+| PUT /api/runs/match/{id}/review | `{"edits":[{"fact":"f1","text":""}]}`처럼 변경분만 보냅니다. 빈 값은 제외하고 수정하지 않은 것은 강조된 원문만 기존 기억으로 옮깁니다. 확인과 초안 삭제는 한 트랜잭션입니다. |
+| GET /api/runs/match/{id}/morning | 삭제한 기억은 빼고 같은 segments 규격으로 인사를 만듭니다. |
+
+음성과 자막의 보관 범위는 [첫 대화와 기억 확인](privacy.md#ios-첫-대화와-기억-확인)을 따릅니다.
+키를 비워 기능을 중지해도 확정한 기억은 기존 기억 API에서 관리할 수 있습니다.
+
 ## iPhone 예약 알림과 제안함
 
 Android는 `platform: android`로 등록한다. [Android 예약 알림](notification-contracts.md#android-예약-알림)은 iPhone과 달리 건강검진 **예약 시각**도 받는다. 검진 마감과 구분한다.
