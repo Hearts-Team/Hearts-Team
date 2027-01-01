@@ -7,6 +7,7 @@ import socket
 import sys
 from collections.abc import AsyncIterator, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
+from contextvars import Context
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from functools import partial
@@ -110,7 +111,7 @@ class RuntimeStore(MemoryPostgresStore):
                 {"minutes": RUNTIME_RETENTION_MINUTES},
             )
 
-    async def has_live_run(self, run_id: UUID) -> bool:
+    async def has_live_run(self, run_id: UUID | str) -> bool:
         # 본문 전체를 불러오거나 보관 기한을 연장하지 않는다.
         async with self.conn.connection() as conn:
             row = await conn.execute(
@@ -215,6 +216,12 @@ class UnconfirmedRun:
 
 
 @dataclass(frozen=True)
+class IsolatedRequest:
+    rows: frozenset[str]
+    timer: asyncio.TimerHandle
+
+
+@dataclass(frozen=True)
 class Storage:
     """saver는 그래프의 진행 상태, store는 실행과 통화의 기록을 보관한다."""
 
@@ -235,6 +242,8 @@ class Storage:
     )
     # 저장 여부를 모르는 행만 추적한다. 요청 본문과 실행 객체는 보관하지 않는다.
     unconfirmed: dict[tuple[Scope, UUID], UnconfirmedRun] = field(default_factory=dict, repr=False)
+    # 요청 ID가 유실된 행도 큐의 최초 접수 키로 대조한다.
+    isolated: dict[tuple[Scope, str], IsolatedRequest] = field(default_factory=dict, repr=False)
     # 메모리 저장소에서 접수 키와 실행 행을 함께 검사하고 한 번에 쓴다.
     check_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
     venue_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
@@ -276,6 +285,31 @@ class Storage:
     def forget_unconfirmed(self, scope: Scope, request_id: UUID) -> None:
         if previous := self.unconfirmed.pop((scope, request_id), None):
             previous.timer.cancel()
+
+    def isolate_request(self, key: tuple[Scope, str], rows: set[str]) -> None:
+        # 저장 여부가 불명인 첫 시도와 달리 재전송으로 기존 행을 덮어쓰면 안 된다.
+        if previous := self.isolated.get(key):
+            rows = rows.union(previous.rows)
+            previous.timer.cancel()
+        timer = asyncio.get_running_loop().call_later(
+            RUNTIME_RETENTION_MINUTES * 60, self.isolated.pop, key, None, context=Context()
+        )
+        self.isolated[key] = IsolatedRequest(frozenset(rows), timer)
+
+    async def release_deleted(self, key: tuple[Scope, str]) -> frozenset[str]:
+        if not (entry := self.isolated.get(key)):
+            return frozenset()
+        for row in entry.rows:
+            if isinstance(self.store, RuntimeStore):
+                present = await self.store.has_live_run(row)
+            else:
+                present = await self.store.aget(RUNS, row, refresh_ttl=False) is not None
+            if present:
+                return frozenset()
+        if self.isolated.get(key) is entry:
+            self.isolated.pop(key).timer.cancel()
+            return entry.rows
+        return frozenset()
 
 
 def memory_storage() -> Storage:

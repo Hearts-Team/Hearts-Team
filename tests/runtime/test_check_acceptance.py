@@ -127,6 +127,9 @@ def test_live_proposal_registration_and_restart_keep_original_terms(monkeypatch)
         model = prepare()
         registry = ProposalRegistry(capacity=2)
         request = body()
+        if change == "windows":
+            # 일반 채팅에서 7c 조회용으로 구분하는 UUID도 제안 원장에서는 독립적이다.
+            request = {"request_id": "7a145100-0000-8000-8000-000000000001"}
         async with serve(monkeypatch, scene, model, storage, registry=registry) as (client, checks):
             assert (await client.post(path(scene), json=request)).status_code == 404
             original = inputs_for(scene)

@@ -189,3 +189,6 @@ async def delete_account(request: Request, x_confirm_deletion: Literal["delete"]
         for subject, ref in list(request.state.storage.unconfirmed):
             if subject == scope:
                 request.state.storage.forget_unconfirmed(scope, ref)
+        for key in list(request.state.storage.isolated):
+            if key[0] == scope:
+                request.state.storage.isolated.pop(key).timer.cancel()
