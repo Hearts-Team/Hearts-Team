@@ -4,7 +4,7 @@ import asyncio
 import json
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier, Event
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import UUID, uuid4
 
 import pytest
@@ -13,6 +13,8 @@ from starlette.websockets import WebSocketDisconnect
 
 from app.core.config import LUNA_MODEL_ID, OPENAI_MODEL_ID
 from app.core.developer_keys import digest, keys
+from app.core.key_usage import UsageLedger
+from app.core.quota import QuotaManager
 from app.developer_openapi import SCHEMA_PATH
 from app.playground import scope_for
 from app.runtime import demo, queued_turn, runs
@@ -161,7 +163,7 @@ def test_explicit_queue_selection_is_web_only(proxy, engine, monkeypatch):
 
 
 @pytest.mark.runtime_db
-def test_prepared_read_binds_one_issued_key_to_the_original_web_input(postgres):
+def test_prepared_read_binds_one_issued_key_to_the_original_web_input(postgres, monkeypatch):
     with local_client() as client:
         assert client.get("/config").json()["runtime_read_receipts"] is True
         previous = set(client.app_state["runs"])
@@ -190,6 +192,12 @@ def test_prepared_read_binds_one_issued_key_to_the_original_web_input(postgres):
             assert client.post(path, json=invalid).status_code == 409
         assert set(client.app_state["runs"]) == previous and not turns(postgres)
         assert read_status(client, body) == UNKNOWN
+        with monkeypatch.context() as full:
+            full.setattr(
+                queued_turn, "capacity", AsyncMock(side_effect=Rejected(429, "USER_LIMIT"))
+            )
+            assert client.post(SUBMIT, json=body).status_code == 429
+            assert set(client.app_state["runs"]) == previous and not turns(postgres)
         view = client.post(SUBMIT, json=body).raise_for_status().json()
         assert client.post(QUEUE, json=body).status_code == 409
         wait_for_run(client, "/runs/" + view["run_id"], "completed", timeout=10)
@@ -247,11 +255,23 @@ def test_concurrent_read_submission_and_status_keep_the_public_run_after_answer(
         ).fetchone()
         assert receipt[:3] == (*issued, "accepted") and receipt[3] != UUID(run_id)
         assert UUID(receipt[4]) == receipt[5]
+
+        async def expire_receipt():
+            async with client.app_state["storage"].store.conn.connection() as conn:
+                await conn.execute(
+                    "UPDATE runtime.rt_receipt SET expires_at=clock_timestamp() WHERE key_id=%s",
+                    (body["request_id"],),
+                )
+
+        client.portal.call(expire_receipt)
+        assert read_status(client, body) == UNKNOWN
+        assert client.post(SUBMIT, json=body).status_code == 503
+        assert client.get(path).json() == final
     assert_completed_turns(postgres, body, 2)
 
 
 @pytest.mark.runtime_db
-def test_read_receipt_requires_original_scope_and_login_key(postgres, proxy, engine):
+def test_read_receipt_requires_original_scope_and_login_key(postgres, proxy, engine, monkeypatch):
     origin = {"Origin": f"https://{HOST}"}
     with shared_client(proxy) as client:
         first, second = issue(client), issue(client)
@@ -259,13 +279,23 @@ def test_read_receipt_requires_original_scope_and_login_key(postgres, proxy, eng
         body = prepare_read(client, headers=origin)
         view = client.post(SUBMIT, json=body, headers=origin).raise_for_status().json()
         run_id = view["run_id"]
-        wait_for_run(client, "/runs/" + run_id, "completed", timeout=10)
+        path = "/runs/" + run_id
+        final = wait_for_run(client, path, "completed", timeout=10)
+        reserve, settle, record = AsyncMock(), AsyncMock(), Mock()
+        monkeypatch.setattr(QuotaManager, "reserve", reserve)
+        monkeypatch.setattr(QuotaManager, "settle", settle)
+        monkeypatch.setattr(UsageLedger, "record", record)
         login(client, second)
         for headers in (origin, web("dev2")):
             assert read_status(client, body, headers=headers) == UNKNOWN
             assert client.post(SUBMIT, json=body, headers=headers).status_code == 409
         login(client, first)
         assert read_status(client, body, headers=origin) == {"state": "accepted", "run_id": run_id}
+        assert client.post(SUBMIT, json=body, headers=origin).raise_for_status().json() == final
+        assert client.get(path).json()["summary"] == final["summary"]
+        reserve.assert_not_called()
+        settle.assert_not_called()
+        record.assert_not_called()
     assert_completed_turns(postgres, body, 1)
 
 

@@ -1503,10 +1503,11 @@ async function startQueuedRead(message) {
     method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body),
   });
   const validView = view => typeof view?.run_id === "string" && view.run_id && validStatus(view.status);
-  let request_id = pendingReads.get(message);
+  const pending = pendingReads.get(message);
+  const body = {message, mode:"mock", runtime:"7a", agent_loop:"7c"};
+  let request_id = pending?.request_id;
   let view;
   if (!request_id) {
-    const body = {message, mode:"mock", runtime:"7a", agent_loop:"7c"};
     try {
       request_id = (await post("/runs/queue/prepare", body))?.request_id;
     } catch (err) {
@@ -1515,10 +1516,19 @@ async function startQueuedRead(message) {
     if (typeof request_id !== "string" || !request_id) {
       return fail("요청 ID를 받지 못해 실행을 요청하지 않았습니다.");
     }
-    pendingReads.set(message, request_id);
+  }
+  if (!pending || pending.full) {
+    pendingReads.set(message, {request_id});
     try {
       view = await post("/runs/queue/submit", {...body, request_id});
-    } catch { /* 응답이 끊겨도 같은 요청을 제출하지 않고 아래에서 접수 여부만 확인한다. */ }
+    } catch (err) {
+      // 접수 전 포화가 확실할 때만 다음 수동 전송에 같은 발급 ID를 다시 쓴다.
+      if (err.status === 429) {
+        pendingReads.set(message, {request_id, full:true});
+        return fail(err.message);
+      }
+      // 응답이 끊겼다면 아래에서 접수 여부만 확인한다.
+    }
   }
   if (!validView(view)) {
     let receipt;

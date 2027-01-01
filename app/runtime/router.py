@@ -641,6 +641,12 @@ async def submit_read(body: SubmitRead, request: Request) -> RunView:
         )
     except Rejected:
         raise HTTPException(409, "원래 발급한 요청을 확인할 수 없습니다.") from None
+    if read.admitted.done():
+        # 이미 종료된 첫 제출은 영수증과 원 실행이 모두 있을 때만 다시 보여 준다.
+        status = await request_status(RequestLookup(request_id=body.request_id), request)
+        if read.admitted.result() is None or status.state != "accepted":
+            raise HTTPException(503, "7a 접수 여부를 확인하지 못했습니다. 원 요청을 조회하세요.")
+        return await accepted_view(await get_run(request, status.run_id))
     view = await begin_run(
         StartRun(message=body.message, mode=body.mode, request_id=body.request_id),
         request,

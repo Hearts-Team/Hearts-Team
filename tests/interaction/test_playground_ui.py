@@ -3335,7 +3335,7 @@ def test_queue_retries_reuse_id_only_for_the_same_runtime(playground):
 
 
 @pytest.mark.parametrize(
-    "first", ["submitted", "accepted", "unknown_outcome", "offline", "wrong_run"]
+    "first", ["submitted", "full", "accepted", "unknown_outcome", "offline", "wrong_run", "503"]
 )
 def test_queue_read_receipt_recovers_without_another_submission(websocket, first):
     from playwright.sync_api import expect
@@ -3357,7 +3357,11 @@ def test_queue_read_receipt_recovers_without_another_submission(websocket, first
         if path == "/runs/queue/prepare":
             route.fulfill(json=key)
         elif path == "/runs/queue/submit":
-            if first == "submitted":
+            if first == "full" and len(posts) == 2:
+                route.fulfill(status=429, json={"detail": "7a 큐가 가득 찼습니다."})
+            elif first == "503":
+                route.fulfill(status=503, json={"detail": "접수 미확인"})
+            elif first in {"full", "submitted"}:
                 route.fulfill(status=202, json=view)
             else:
                 route.abort()
@@ -3378,7 +3382,13 @@ def test_queue_read_receipt_recovers_without_another_submission(websocket, first
     expected = [("POST", "/runs/queue/prepare"), ("POST", "/runs/queue/submit")]
     lookup = ("POST", "/runs/status")
     original = ("GET", "/runs/r1")
-    if first not in {"submitted", "accepted"}:
+    if first == "full":
+        page.locator("#question").fill(body["message"])
+        page.locator("#send").click()
+        expect(page.locator(".answer")).to_contain_text("7a 큐가 가득 찼습니다.")
+        assert requests == expected
+        expected.append(("POST", "/runs/queue/submit"))
+    elif first not in {"submitted", "accepted", "503"}:
         page.locator("#question").fill(body["message"])
         page.locator("#send").click()
         warning = "실행 상태" if first == "wrong_run" else "접수 여부"
@@ -3393,10 +3403,12 @@ def test_queue_read_receipt_recovers_without_another_submission(websocket, first
         assert page.evaluate("subscriptions") == []
 
     start(page, body["message"])
-    if first != "submitted":
+    if first not in {"submitted", "full"}:
         expected.extend([lookup, original])
     assert requests == expected
-    assert posts == [body, body | key] + [key] * expected.count(lookup)
+    assert posts == [body] + [body | key] * (2 if first == "full" else 1) + [key] * expected.count(
+        lookup
+    )
     assert page.evaluate("subscriptions") == ["/runs/r1/events"]
     assert page.evaluate("({...sessionStorage, ...localStorage})") == {"hearts-run": "r1"}
 
