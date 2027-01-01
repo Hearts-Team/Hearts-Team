@@ -227,7 +227,7 @@ API 서버의 `.env`에서 `WEB_SEARCH_PROVIDER`로 대화 모델의 `web_search
 
 1. [남은 결정과 확인할 설정](docs/privacy.md#남은-결정과-확인할-설정)에서 카카오 로컬 API의 처리 조건과 현재 위치 항목을 팀과 정합니다.
 2. 호스트의 [진단 로그 전송기](docs/development.md#공용-서버의-진단-로그-전송)를 먼저 갱신합니다. 이전 전송기는 새 도구 이름을 모릅니다.
-3. `/opt/hearts/.env`에 키를 넣고, `docker-compose.yml`의 `api` 환경에 `KAKAO_REST_API_KEY: "${KAKAO_REST_API_KEY:-}"`를 더해 배포합니다.
+3. `/opt/hearts/.env`에 키를 넣고, `docker-compose.yml`의 `api` 환경에 `KAKAO_REST_API_KEY: "${KAKAO_REST_API_KEY:-}"`를 더해 배포합니다. [설정 전달 검사](tests/deploy/test_compose_settings.py)의 `NOT_PASSED`에서도 이름을 지웁니다.
 
 OpenAI 또는 Bedrock 모드에서 `browser_use`가 실행 설정에 보이면 “https://playwright.dev/python/ 에서 Get started 링크를 열고 설치 방법을 알려줘”처럼 요청합니다. 일반 질문과 가상 일정 조회에는 브라우저가 필요 없습니다. Mock은 기존 일정 도구만 사용합니다.
 
