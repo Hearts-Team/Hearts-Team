@@ -21,9 +21,11 @@
     "www.naver.com": ["input#query","네이버 통합검색"],
     "www.dcinside.com": ["input#preSWord","디시인사이드 통합검색"],
     "map.naver.com": ["input[id^=input_search][role=combobox]","네이버 지도 장소 검색"],
-    "map.kakao.com": ['input[id="search.keyword.query"]',"카카오맵 장소 검색"]
+    "map.kakao.com": ['input[id="search.keyword.query"]',"카카오맵 장소 검색"],
+    "www.google.com": ['input[name=q]',"구글 지도 장소와 경로 검색"]
   }[host];
-  if (search && (path === "/" || (host === "map.naver.com" && /^\/p(?:\/|\/search\/.*)?$/.test(path)))) {
+  const home = {"map.naver.com": /^\/p(?:\/|\/search\/.*)?$/, "www.google.com": /^\/maps(?:\/.*)?$/}[host];
+  if (search && ((path === "/" && host !== "www.google.com") || home?.test(path))) {
     const fields = [...document.querySelectorAll(search[0])].filter(usable);
     if (fields.length === 1 && /^(text|search)$/.test(fields[0].type)) {
       const n = fields[0];

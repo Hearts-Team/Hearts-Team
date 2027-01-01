@@ -21,7 +21,9 @@ LABELS = {
         (
             "task model tool llm approval clarification plan action verify checkpoint cleanup "
             "activity settlement budget memory memory_load memory_write public_select speech "
-            "phone_dial scheduler collect mail_classify mail_group mail_compare check_time"
+            "phone_dial phone_result_wait device_response_wait "
+            "search_api_wait public_api_wait calendar_api_wait slot_reacquire_wait "
+            "scheduler collect mail_classify mail_group mail_compare check_time decision_7c"
         ).split()
     ),
     "status": frozenset(
@@ -34,8 +36,8 @@ LABELS = {
     "role": frozenset(
         (
             "agent chat tool_select answer reason synthesize memory_select memory_extract "
-            "browser_plan mail_classify mail_group mail_compare mail_summary phone_draft propose "
-            "notice_read"
+            "browser_plan mobile_plan mail_classify mail_group mail_compare mail_summary "
+            "phone_draft propose notice_read"
         ).split()
     ),
     "tool_outcome": {"succeeded", "partial", "failed", "unknown"},
@@ -55,9 +57,14 @@ LABELS = {
         (
             "BEDROCK_THROTTLED BUDGET_EXCEEDED MODEL_UNAVAILABLE OPENAI_ACCESS OPENAI_QUOTA "
             "OPENAI_THROTTLED QUEUE_TIMEOUT RETRY_EXHAUSTED SAVE_FAILED CLEANUP_FAILED STEP_STOP "
+            "API_HTTP_ERROR API_NETWORK_ERROR API_RESPONSE_ERROR "
             "TIMEOUT background daily invalid_estimate key_daily ledger_unavailable other "
             "period_changed policy_unavailable reservation_mismatch run unknown "
-            "unknown_price_or_limit user_daily"
+            "unknown_price_or_limit user_daily "
+            "model_handoff device_receipt_unknown device_empty_screen server_sensitive_screen "
+            "server_unknown_target server_wrong_action server_repeated_action "
+            "server_validation_failed server_handoff system_model_error system_no_decision "
+            "system_command_limit system_time_limit"
         ).split()
     ),
 }

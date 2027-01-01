@@ -212,6 +212,7 @@ def agenda_spec(
         display_name="Hearts 일정 저장",
         needs_approval=True,
         prepare=prepare,
+        target_key=lambda args: ",".join(sorted(args["reservation_ids"])),
         preview=preview,
         recover=recover,
         retry_on_unknown=False,

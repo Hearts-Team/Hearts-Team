@@ -3,6 +3,7 @@
 import asyncio
 import json
 import re
+import sys
 from collections.abc import Callable
 from contextlib import suppress
 from copy import deepcopy
@@ -11,14 +12,18 @@ from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlsplit
 
 from app.contracts import Task, ToolOutcome
+from app.core.usage import active_usage
 
-from .actions import SITE_NAMES, NextStep, explicit_filter, requested_search
+from .actions import NextStep, explicit_filter, google_maps, requested_search, site_names
 from .metrics import BrowserTimings
 from .transport import MAX_MESSAGE, https, source
 from .verification import REASONS, Evidence, StopBrowsing
 
 if TYPE_CHECKING:
     from .agent import Planner
+
+
+GOOGLE_MAPS = "https://www.google.com/maps"
 
 
 def initial_action(target: str, question: str) -> dict:
@@ -35,23 +40,26 @@ def initial_action(target: str, question: str) -> dict:
             if len(terms) != 1:
                 raise ValueError("expected one search term")
             target = terms[0].strip()
+        elif target.rstrip("/") not in question and google_maps(target):
+            return {"action": "open", "url": GOOGLE_MAPS}
         elif target.rstrip("/") not in question and (parts.path not in {"", "/"} or parts.query):
-            raise ValueError("only requested deep links are allowed")
+            # The user named the site, not this address. Send none of the model's path or query.
+            return {"action": "open", "url": f"https://{parts.hostname}/"}
         else:
             return {"action": "open", "url": target}
     if not target or len(target) > 200 or "://" in target:
         raise ValueError("expected a public HTTPS URL or short search query")
     # A bare term normally means Naver. Preserve an explicitly requested in-site search.
     compact = "".join(question.casefold().split())
-    for host in (
-        "www.dcinside.com",
-        "map.naver.com",
-        "map.kakao.com",
-        "www.korail.com",
-        "etk.srail.kr",
+    for home in (
+        "https://www.dcinside.com/",
+        "https://map.naver.com/",
+        "https://map.kakao.com/",
+        "https://www.korail.com/",
+        "https://etk.srail.kr/",
+        GOOGLE_MAPS,
     ):
-        home = f"https://{host}/"
-        if any(compact.startswith(name + "에서") for name in SITE_NAMES[host]) and requested_search(
+        if any(compact.startswith(name + "에서") for name in site_names(home)) and requested_search(
             home, question
         ):
             return {"action": "open", "url": home}
@@ -117,13 +125,40 @@ class BrowserDriver:
         self.forced = None
         self.reason = "cancelled"
 
+    def _record(self, status: str, **data) -> None:
+        usage = active_usage.get()
+        if usage and usage.task_id == self.task.task_id and usage.record:
+            usage.record("browser", status=status, step=self.timings.steps, **data)
+
+    def _observe_worker(self, op: str, response: dict) -> None:
+        # Record the worker's counts before any planner filtering, never the candidates.
+        if "error" in response:
+            code = response["error"]
+            reason = code if isinstance(code, str) and code in REASONS else "navigation_failed"
+            self._record("error", op=op, by="external", reason=reason)
+            return
+        state = response.get("state", "ready")
+        if state not in ("ready", "empty", "editing", "loading", "stale"):
+            state = "unknown"
+        self._record(
+            "observed",
+            op=op,
+            by="external",
+            state=state,
+            **{
+                key: len(response[key]) if isinstance(response.get(key), list) else 0
+                for key in ("links", "controls", "frames")
+            },
+        )
+
     @property
     def model_calls(self) -> int:
         return self.planner.calls
 
     async def plan_one(self) -> str | None:
-        """Keep the actual command local, including any form values and indices."""
+        """Keep the actual command local. Only its operation goes into the checkpoint."""
         self._prepared = None
+        self._chosen_by = "server"
         if self.page is None:
             try:
                 self.action = initial_action(self.target, self.task.goal)
@@ -154,11 +189,11 @@ class BrowserDriver:
         links = page["links"]
         if self.timings.steps == 1 and (index := named_link(self.task.goal, links)) is not None:
             return NextStep(action="follow", index=index).command(page)
-        if self.planner.pending:
-            action = self.planner.resume(page)
-        else:
-            action = explicit_filter(page, self.task.goal, self.action)
-        if action:
+        if not self.planner.pending:
+            if action := explicit_filter(page, self.task.goal, self.action):
+                return action
+        self._chosen_by = "model"
+        if self.planner.pending and (action := self.planner.resume(page)):
             return action
         # A broken link can move after back. Exclude its label at the new index too.
         if self.failed_link and self.failed_link[0] == self.url:
@@ -191,11 +226,14 @@ class BrowserDriver:
             self.timings.steps += 1
             self.evidence.before(self.action["action"], self.url)
             self.writer.write(json.dumps(self.action, ensure_ascii=False).encode() + b"\n")
+            op = self.action["action"]
+            self._record("sent", op=op, by=self._chosen_by, index=self.action.get("index"))
             await self.writer.drain()
             while True:
                 response = json.loads(await self.reader.readline())
                 if "queue" not in response:
                     self.timings.record(response)
+                    self._observe_worker(op, response)
                     self.response = response
                     return
                 self.queued = response["queue"] == "waiting"
@@ -279,6 +317,13 @@ class BrowserDriver:
         return self.evidence.result(self.reason, self.report)
 
     async def close(self) -> None:
+        # Runtime also closes the session on cancellation or an exception, without finish().
+        reason = self.reason
+        if reason == "cancelled" and isinstance(sys.exception(), Exception):
+            reason = "driver_error"
+        elif reason not in (None, "cancelled") and reason not in REASONS:
+            reason = "unknown"
+        self._record("stopped", by="server", reason=reason)
         if self.writer:
             self.writer.close()
             with suppress(OSError):

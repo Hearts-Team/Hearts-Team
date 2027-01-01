@@ -18,7 +18,7 @@ from playwright.async_api import TimeoutError as PlaywrightTimeout
 
 from app.core.config import MAX_BROWSER_STEPS
 
-from .actions import FORM_ACTIONS, NextStep
+from .actions import FORM_ACTIONS, NextStep, google_maps
 from .interactions import (
     NATIVE_DATE,
     SearchFields,
@@ -95,6 +95,14 @@ FIRST_RESULT = """() => {
     result?.scrollIntoView({block: 'center', behavior: 'instant'});
     return true;
 }"""
+
+
+# The map draws its panel late, then rewrites its own address once. A target that was read
+# before the new address is stale.
+MAPS_READY = """() => new URLSearchParams(location.search).has("entry") &&
+    (!/^\\/maps\\/(search|place|dir)\\/./.test(location.pathname) ||
+     [...document.querySelectorAll("[role=main]")]
+       .some(panel => panel.getClientRects().length && panel.innerText.trim().length > 20))"""
 
 
 async def guard(route: Route) -> None:
@@ -284,6 +292,8 @@ class Browser:
 
     async def _has_previous(self) -> bool:
         """The entry before the first page is Chromium's blank page, not a page of the run."""
+        if self.tabs.stack:
+            return True
         session = await self.page.context.new_cdp_session(self.page)
         try:
             history = await session.send("Page.getNavigationHistory")
@@ -601,8 +611,7 @@ class Browser:
             choice = NextStep.model_validate(args)
             if kind == "back":
                 # A link that failed has already moved the page since the last view.
-                can_return = bool(self.tabs.stack) or await self._has_previous()
-                self.snapshot.view["can_go_back"] = can_return
+                self.snapshot.view["can_go_back"] = await self._has_previous()
             choice.command(self.snapshot.view)
             if kind in FORM_ACTIONS or kind == "follow":
                 try:
@@ -643,6 +652,10 @@ class Browser:
                     .locator("body")
                     .wait_for(state="visible", timeout=4500)
                 )
+        if kind not in {"wait", "scroll", "find"} and state in {"ready", "submitted"}:
+            if google_maps(page.url):
+                with suppress(PlaywrightTimeout):
+                    await page.wait_for_function(MAPS_READY, timeout=6000)
         if state not in {"editing", "stale"}:
             state = (
                 "editing"
@@ -719,7 +732,7 @@ class Browser:
                 view["conditions_only"] = True
         if self.tabs.stack:
             view["can_return_to_tab"] = True
-        view["can_go_back"] = bool(self.tabs.stack) or await self._has_previous()
+        view["can_go_back"] = await self._has_previous()
         view["state"] = state
         view.update(self.found or {})
         # A staged filter, an unchanged list or a stale target is not new evidence.

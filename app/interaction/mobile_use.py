@@ -2,6 +2,7 @@
 
 import json
 import re
+from collections.abc import Callable
 from typing import Literal
 
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -10,7 +11,7 @@ from pydantic import BaseModel, ConfigDict
 from app.contracts.mobile_use import Screen
 from app.core import gateway
 from app.core.config import ModelRole
-from app.core.usage import UsageTracker
+from app.core.usage import UsageTracker, guided_by
 
 from . import mobile_cart, mobile_guides, mobile_native, mobile_native_buttons
 from .mobile_navigation import Navigation
@@ -71,6 +72,10 @@ class UnknownTarget(ValueError):
     """화면에 없는 번호이거나 번호를 여러 개 적은 답. 화면 내용은 담지 않는다."""
 
 
+class WrongAction(ValueError):
+    """항목은 맞지만 그 항목에서 할 수 없는 동작. 가능한 동작을 알려 주고 항목은 막지 않는다."""
+
+
 class Choice(BaseModel):
     model_config = ConfigDict(extra="forbid")
     goal_status: Literal["pending", "met", "blocked"] = "pending"
@@ -125,6 +130,7 @@ async def choose(
     native: mobile_native.Notes | None = None,
     added: bool = False,
     refused: dict[str, str] | None = None,
+    keep: Callable[..., None],
 ) -> Choice:
     """현재 화면에서 한 동작을 고른다. 네이티브 앱에서는 거절된 항목과 이유도 보낸다."""
     # 네이티브 항목 ID에는 계정 정보나 긴 숫자가 들어갈 수 있다. 순번은 이 화면에만 유효하다.
@@ -137,19 +143,35 @@ async def choose(
         blocked |= refused.keys()
         reasons = " ".join(dict.fromkeys(refused.values()))
         rules += f"\n방금 고른 동작은 실행하지 않았다. 이유: {reasons} 다른 동작을 고른다."
-    if "scroll" in capabilities and directions:
+    scroll_removed = len(directions) if "scroll" in capabilities else 0
+    if scroll_removed:
         available = {"up", "down"} - directions
         if available:
             rules += f"\n현재 화면에서는 scroll의 direction으로 {available.pop()}만 허용한다."
         else:
             capabilities = [op for op in capabilities if op != "scroll"]
     targets = {}
+    removed = 0
     for index, element in enumerate(view["elements"], start=1):
         key = str(index)
         if element["id"] in blocked:
+            removed += len(element["actions"])
             element["actions"] = []
         targets[key] = element["id"]
         element["id"] = key
+    if removed or scroll_removed:
+        # 같은 관찰도 이동 기록과 직전 거절에 따라 매 판단에서 허용한 동작이 다르다.
+        keep(
+            "observation",
+            app=screen.app_key,
+            screen_rev=screen.screen_rev,
+            by="server",
+            status="filtered",
+            items=len(screen.elements),
+            actions=sum(len(e.actions) for e in screen.elements),
+            actions_removed=removed,
+            scroll_directions_removed=scroll_removed,
+        )
     data = {
         "goal": instructions[0],
         "corrections": instructions[1:],
@@ -161,6 +183,7 @@ async def choose(
         data["cart_quantity"] = cart_quantity
     if native:
         data |= native.data()
+    guide = None
     if skill := task_skill(instructions[-1]):
         data["task_skill"] = skill
         # 안내도 모델이 실제로 고를 수 있는 동작을 기준으로 고른다. 수량을 허락받지 않았으면 담을 수 없다.
@@ -173,7 +196,7 @@ async def choose(
     prompt = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
     message = HumanMessage(content=prompt)
     if screen.image_jpeg is not None:
-        if not tracker.routes or not tracker.routes.uses_openai(ModelRole.TOOL_SELECT):
+        if not tracker.routes or not tracker.routes.uses_openai(ModelRole.MOBILE_PLAN):
             raise ValueError("이 모델에서 화면 이미지를 사용할 수 없습니다.")
         rules += VISION_RULES
         message = HumanMessage(
@@ -185,15 +208,16 @@ async def choose(
                 },
             ]
         )
-    choice = await gateway.structured(
-        role=ModelRole.TOOL_SELECT,
-        context=tracker,
-        schema=VisualChoice if screen.image_jpeg is not None else Choice,
-        messages=[
-            SystemMessage(content=rules),
-            message,
-        ],
-    )
+    with guided_by(skill, guide):
+        choice = await gateway.structured(
+            role=ModelRole.MOBILE_PLAN,
+            context=tracker,
+            schema=VisualChoice if screen.image_jpeg is not None else Choice,
+            messages=[
+                SystemMessage(content=rules),
+                message,
+            ],
+        )
     if choice.op == "scroll":
         # 스크롤은 화면 전체를 움직인다. 함께 적힌 번호는 쓰이지 않으므로 방향까지 버리지 않는다.
         return choice.model_copy(update={"target": ""})
@@ -261,7 +285,14 @@ def validate(
         if choice.target or choice.text or choice.direction not in ("up", "down"):
             raise ValueError("스크롤 방향을 확인하세요.")
         return {"direction": choice.direction}
-    if not target or choice.op not in target.actions or choice.direction:
+    if target and choice.op not in target.actions:
+        raise WrongAction(
+            f"그 항목에서는 {choice.op}이 아니라 {target.actions[0]}만 할 수 있습니다. "
+            "검색 버튼이면 먼저 눌러 입력란을 엽니다."
+            if target.actions
+            else "그 항목은 읽기 전용입니다. actions가 있는 항목을 고릅니다."
+        )
+    if not target or choice.direction:
         raise ValueError("대상과 동작이 맞지 않습니다.")
     kind = cart_control(target.label, native) if choice.op == "tap" else None
     writes = mobile_native_buttons.commits(target) if native else WRITE.search(target.label)

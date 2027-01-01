@@ -90,6 +90,7 @@ def calendar_change_spec(
         display_name="일정 변경",
         needs_approval=True,
         prepare=prepare,
+        target_key=lambda args: args["event_id"],
         preview=preview,
         recover=recover,
     )

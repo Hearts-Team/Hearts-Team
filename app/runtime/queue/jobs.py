@@ -110,6 +110,11 @@ async def release_slot(cur, ticket):
 
 
 class JobQueue(Commands):
+    def __init__(self, pool, registry):
+        super().__init__(pool, registry)
+        # 단일 API 프로세스가 자기 접수 거래의 결과를 대조 중인 경우에만 선점을 늦춘다.
+        self.unconfirmed: set[UUID] = set()
+
     async def register(self):
         instance = uuid4()
         async with self.transaction() as cur:
@@ -168,8 +173,9 @@ class JobQueue(Commands):
             if reconcile:
                 return None
             supported = list(set(node["handlers"]).intersection(self.registry.keys()))
-            user = await one(cur, PICK, ("user", supported))
-            background = await one(cur, PICK, ("background", supported))
+            blocked = list(self.unconfirmed)
+            user = await one(cur, PICK, ("user", supported, blocked))
+            background = await one(cur, PICK, ("background", supported, blocked))
             if not user and not background:
                 return None
             turn = state["turn"]
@@ -179,6 +185,9 @@ class JobQueue(Commands):
             else:
                 pick = user or background
             run_id = pick["run_id"]
+            # 쿼리 인자를 만든 뒤 새 접수가 커밋됐을 수 있다.
+            if run_id in self.unconfirmed:
+                return None
             row = await one(
                 cur,
                 """
@@ -317,7 +326,7 @@ class JobQueue(Commands):
             await notify(cur)
             return True
 
-    async def recover(self):
+    async def recover(self, *, handler: str | None = None):
         """동시에 최대 8개의 미반납 티켓만 있다. 후보는 잠금 뒤 다시 대조한다."""
         async with self.transaction() as cur:
             await cur.execute("""
@@ -339,7 +348,7 @@ class JobQueue(Commands):
                 if not node or not node["exit_proof"]:
                     continue
                 run, row = await locked(cur, ticket, recovery=True)
-                if not row or row["valid"]:
+                if not row or row["valid"] or (handler is not None and run["handler"] != handler):
                     continue
                 if not row["settled"] and run["state"] != "ended":
                     if run["state"] != "busy" or any(

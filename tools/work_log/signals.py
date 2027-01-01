@@ -17,6 +17,7 @@ PRODUCT_ROLES = {
     "memory_select",
     "memory_extract",
     "browser_plan",
+    "mobile_plan",
     "mail_classify",
     "mail_group",
     "mail_compare",
@@ -47,12 +48,19 @@ PRODUCT_STAGES = {
     "public_select",
     "speech",
     "phone_dial",
+    "phone_result_wait",
+    "device_response_wait",
+    "search_api_wait",
+    "public_api_wait",
+    "calendar_api_wait",
+    "slot_reacquire_wait",
     "scheduler",
     "collect",
     "mail_classify",
     "mail_group",
     "mail_compare",
     "check_time",
+    "decision_7c",
 }
 AGENT_ROLES = {"main", "child", "reviewer"}
 _AGENT_COUNTS = {"duplicate_logs", "failures", "cancelled"}

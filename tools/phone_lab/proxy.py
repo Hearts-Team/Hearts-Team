@@ -24,6 +24,7 @@ CLIENT_HEADERS = {
     b"x-file-name",
     b"x-hearts-booking-view",
     b"x-hearts-platform",
+    b"x-hearts-request-id",
     b"x-mobile-token",
 }
 

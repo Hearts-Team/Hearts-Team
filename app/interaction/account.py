@@ -17,6 +17,8 @@ from app.core.developer_keys import digest
 from app.integration.widget_store import owner_key
 from app.interaction.widget_provider import HeartsWidgets
 from app.runtime.checkpoint import RuntimeStore
+from app.runtime.queued_turn import erase_turns
+from app.runtime.run_records import consent_prefix
 
 router = APIRouter(tags=["계정"])
 TABLES = (
@@ -29,6 +31,7 @@ TABLES = (
     "public.proactivity_devices",
     "runtime.operation_store",
     "runtime.answer_reports",
+    "runtime.run_records",
 )
 
 
@@ -62,8 +65,12 @@ class AccountAccess:
 
 async def erase_scope(conn, scope: Scope):
     # 계정 전체 탈퇴이므로 해당 사용자·비서에 연결된 모든 하위 account_id가 대상이다.
+    if not await erase_turns(conn, scope):
+        raise busy()
     u, a = scope.user_id, scope.assistant_id
     pair = f"{u}.{a}"
+    # 원문을 쓰는 작업은 동의 행을 잠근다. 동의부터 지워야 뒤이어 지운 원문이 다시 생기지 않는다.
+    await conn.execute("DELETE FROM runtime.store WHERE prefix=%s", (consent_prefix(scope),))
     for qualified in TABLES:
         table = sql.Identifier(*qualified.split("."))
         await conn.execute(
@@ -100,7 +107,7 @@ async def erase_scope(conn, scope: Scope):
         DELETE FROM runtime.store
         WHERE
            (split_part(prefix,'.',1) IN
-               ('memories','memory_consent','forgotten','received','activities')
+               ('memories','memory_consent','forgotten','received','activities','ws_commands_v1','match_v1')
              AND split_part(prefix,'.',2)=%(u)s AND split_part(prefix,'.',3)=%(a)s)
            OR prefix=%(calendar)s
            OR prefix=%(inbox)s
@@ -177,6 +184,11 @@ async def delete_account(request: Request, x_confirm_deletion: Literal["delete"]
             # 진행 중인 메일 판단도 멈춘다. 읽는 스레드의 잠금을 기다릴 수 있어 이벤트 루프 밖에서 부른다.
             await asyncio.to_thread(mail.forget, scope)
         request.state.storage.activities.recent.pop(scope, None)
+        if request.state.storage.turns is not None:
+            request.state.storage.turns.reads.forget(scope)
         for subject, ref in list(request.state.storage.unconfirmed):
             if subject == scope:
                 request.state.storage.forget_unconfirmed(scope, ref)
+        for key in list(request.state.storage.isolated):
+            if key[0] == scope:
+                request.state.storage.isolated.pop(key).timer.cancel()

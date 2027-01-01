@@ -2,14 +2,14 @@
 
 import asyncio
 import sqlite3
-from collections.abc import AsyncGenerator, Awaitable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 from datetime import date
 from functools import cached_property
 from time import monotonic
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 from uuid import UUID, uuid4
 
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -40,6 +40,9 @@ from .pricing import PRICES, Price
 from .quota import QuotaManager, QuotaSubject
 from .send_guard import SendGuard, check_input
 from .throttling import failure_code
+
+if TYPE_CHECKING:
+    from .plan_transport import PlanTransfer
 
 
 def _count(value) -> bool:
@@ -207,6 +210,8 @@ class UsageTracker:
         self.quotas = quotas or QuotaManager()
         self.quota_subject = quota_subject
         self.meter: tuple[UsageLedger, UUID] | None = None
+        # 동의한 사용자의 원문 저장. 로그와 달리 입력과 답을 받으므로 저장소가 동의를 확인한다.
+        self.record: Callable[..., None] | None = None
         self.routes = routes
         # SDK 객체와 초기화 작업은 같은 요청·이벤트 루프 안에서만 공유하고 저장하지 않는다.
         self.clients = {}
@@ -311,18 +316,46 @@ class _Step:
     call_id: UUID = field(default_factory=uuid4)
     attempts: int = 0
     stream: AsyncGenerator | None = None
+    plan: "PlanTransfer | None" = None
 
 
 active_usage: ContextVar[UsageTracker | None] = ContextVar("active_usage", default=None)
 _step: ContextVar[_Step | None] = ContextVar("model_step", default=None)
+_guidance: ContextVar[tuple[str | None, str | None]] = ContextVar("guidance", default=(None, None))
+
+
+def keep_event(kind: str, **data) -> None:
+    """동의한 실행의 부가 정보만 남긴다. 호출 바깥에서는 아무것도 쓰지 않는다."""
+    tracker = active_usage.get()
+    if tracker and tracker.record:
+        tracker.record(kind, parent_call_id=tracker.log.parent_call_id, **data)
+
+
+@contextmanager
+def guided_by(skill: dict[str, str] | None, guide: dict[str, str] | None):
+    """이 판단의 입력에 실제로 넣은 업무별 Skill과 플레이북의 ID를 원문 기록에 붙인다."""
+    token = _guidance.set((skill and skill["id"], guide and guide["id"]))
+    try:
+        yield
+    finally:
+        _guidance.reset(token)
+
+
+def _tool_names(options: dict) -> list[str]:
+    tools = [tool for tool in options.get("tools") or () if isinstance(tool, dict)]
+    return [(tool.get("function") or tool).get("name", "") for tool in tools]
 
 
 @contextmanager
 def model_step(
-    *, role: ModelRole = ModelRole.AGENT, browser: bool = False, answer: str | None = None
+    *,
+    role: ModelRole = ModelRole.AGENT,
+    browser: bool = False,
+    answer: str | None = None,
+    plan: "PlanTransfer | None" = None,
 ):
     """같은 판단 단계의 두 번째 전송부터 재시도다. 병렬 브라우저 판단은 각각 새 단계다."""
-    token = _step.set(_Step(ModelRole.BROWSER_PLAN if browser else role, answer))
+    token = _step.set(_Step(ModelRole.BROWSER_PLAN if browser else role, answer, plan=plan))
     try:
         yield
     finally:
@@ -360,8 +393,20 @@ class _Response:
     attempt: _Model
     usage: dict | None = None
     unsent: bool = False
+    check_model: bool = False
+    # 원문을 남기는 실행에서만 답을 모은다.
+    replies: list | None = None
 
     def observe(self, message) -> None:
+        if self.replies is not None:
+            self.replies.append(message)
+        # 혼합 계획은 원 시도에 귀속되는 모델이 확인돼야 그 단가로 정산할 수 있다.
+        if (
+            self.check_model
+            and getattr(message, "response_metadata", {}).get("model") != self.attempt.model_id
+        ):
+            self.usage = None
+            return
         if metadata := getattr(message, "usage_metadata", None):
             self.usage = metadata
 
@@ -377,7 +422,11 @@ def track_request(
     """제한기를 통과한 뒤에만 호출한다. 스트림은 마지막 사용량을 한 번만 반영한다."""
     tracker = tracker or active_usage.get() or UsageTracker()
     step = step or _step.get() or _Step(ModelRole.AGENT)
-    response = _Response(_Model(region, model_id, missing=1))
+    response = _Response(
+        _Model(region, model_id, missing=1),
+        check_model=step.plan is not None,
+        replies=[] if tracker.record else None,
+    )
     price = PRICES.get((region, model_id))
     if step.attempts:
         counter = "retries"
@@ -531,6 +580,9 @@ async def transmission(
     tracker = active_usage.get() or UsageTracker()
     step = _step.get() or _Step(ModelRole.AGENT)
     region, model_id = model.region_name, model.model_id
+    plan = step.plan
+    if plan is not None:
+        plan.claim(tracker, step.role, region, model_id, guarded_sdk)
     reservation = response = None
     attempt_number = 0
     timing = RequestTiming()
@@ -552,12 +604,16 @@ async def transmission(
             def amount():
                 return _estimated_cost(model, messages, options)
 
-            reservation = await manager.reserve(
-                subject,
-                run_id=run_id,
-                background=background,
-                amount=amount,
-            )
+            if plan is None:
+                reservation = await manager.reserve(
+                    subject,
+                    run_id=run_id,
+                    background=background,
+                    amount=amount,
+                )
+            else:
+                await check_input()
+                reservation = await plan.prepare(messages)
             await check_input()
             price = PRICES.get((region, model_id))
             maximum = _output_limit(model, options)
@@ -569,15 +625,28 @@ async def transmission(
                 ) or maximum != _output_limit(model, options):
                     raise BudgetExceeded("unknown_price_or_limit")
 
-            reservation, settings = await manager.start(
+            if plan is None:
+                reservation, settings = await manager.start(
+                    reservation,
+                    subject,
+                    run_id=run_id,
+                    background=background,
+                    amount=amount,
+                )
+            else:
+                reservation = await plan.start(reservation, maximum)
+                # 실제 도구 정의와 옵션까지 합친 상한이 원 시도의 예약을 넘으면 인계하지 않는다.
+                if amount() > reservation.amount:
+                    raise BudgetExceeded("invalid_estimate")
+                settings = manager.settings_for(subject)
+            guard = SendGuard(
+                manager,
                 reservation,
                 subject,
-                run_id=run_id,
-                background=background,
-                amount=amount,
-            )
-            guard = SendGuard(
-                manager, reservation, subject, background, (region, model_id), check_model
+                background,
+                (region, model_id),
+                check_model,
+                plan=plan,
             )
             if guard.price != price:
                 raise BudgetExceeded("unknown_price_or_limit")
@@ -600,7 +669,7 @@ async def transmission(
                     sdk_cancelled = guarded_sdk
                     raise
                 finally:
-                    if guard.close(sdk_cancelled=sdk_cancelled):
+                    if guard.close(sdk_cancelled=sdk_cancelled) or (plan and not guard.sent):
                         response.unsent = True
                         attempt_number = 0
                     reservation = guard.hold
@@ -652,6 +721,25 @@ async def transmission(
             sdk_ms=round(1000 * timing.sdk_response, 3),
             duration_ms=round(1000 * (monotonic() - started), 3),
         )
+        if tracker.record:
+            skill, guide = _guidance.get()
+            tracker.record(
+                "model",
+                role=step.role.value,
+                skill=skill,
+                guide=guide,
+                call_id=str(step.call_id),
+                parent_call_id=tracker.log.parent_call_id,
+                attempt=attempt_number,
+                model=model_id,
+                status=status,
+                error_code=error_code,
+                duration_ms=round(1000 * (monotonic() - started)),
+                answer=step.answer,
+                tools=_tool_names(options),
+                messages=messages,
+                reply=response.replies if response else [],
+            )
         usage = None
         if attempt_number and tracker.meter is not None:
             ledger, key = tracker.meter
@@ -671,7 +759,10 @@ async def transmission(
             )
             usage = KeyUsage(key, region, model_id, delta)
         try:
-            if reservation is not None:
+            if plan is not None and not attempt_number:
+                # 직접 확보한 건만 회수한다. 중복 인계 패자는 원 예약을 정산하지 않는다.
+                await plan.release_unsent()
+            elif reservation is not None:
                 # 예약이 있으면 같은 트랜잭션에서만 집계한다. 커밋 결과가 불명확해도 재기록하지 않는다.
                 alerts = await manager.settle(reservation, cost, usage=usage)
                 for alert in alerts:

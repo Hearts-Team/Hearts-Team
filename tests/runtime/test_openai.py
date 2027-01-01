@@ -104,7 +104,7 @@ def test_default_model_reads_requested_public_pages_once_with_row_limit(client, 
     monkeypatch.setenv("PUBLIC_DATA_SERVICE_KEY", "fixture-only+key")
     pages = []
 
-    def fetch(path, params):
+    def fetch(path, params, *, attempt):
         pages.append(int(params["pageNo"]))
         start = (pages[-1] - 1) * 5
         return [{"floor": str(start + n + 1), "private": "ignored"} for n in range(7)]
@@ -363,6 +363,7 @@ def test_structured_memory_uses_terra(client, api):
 def test_cancelling_run_stops_both_memory_transports_but_keeps_unknown_cost(
     monkeypatch, budget_path
 ):
+    from contextlib import closing
     from uuid import uuid4
 
     from app.contracts import Memory
@@ -375,6 +376,17 @@ def test_cancelling_run_stops_both_memory_transports_but_keeps_unknown_cost(
     monkeypatch.setenv("HEARTS_LLM_RUN_USD", "1")
     started, closed = asyncio.Event(), asyncio.Event()
     sent, stopped = [], []
+
+    # 전송 직전의 잔액 읽기는 쓰기 잠금을 기다리지 않는다. 두 요청이 실제 예약을
+    # 모두 확정한 뒤 전송을 진행해, 둘 다 응답을 기다리는 중에 취소한다.
+    confirmed = asyncio.Barrier(2)
+    check_send = llm.check_openai_send
+
+    async def check_after_both_reservations(request):
+        await confirmed.wait()
+        await check_send(request)
+
+    monkeypatch.setattr(llm, "check_openai_send", check_after_both_reservations)
 
     async def send(request):
         name = json.loads(request.content)["tools"][0]["name"]
@@ -395,8 +407,10 @@ def test_cancelling_run_stops_both_memory_transports_but_keeps_unknown_cost(
             uuid4(), [Memory(text="친구는 고수를 싫어한다.", source="chat:friend")]
         )
         run = runs.Run("저녁 장소를 추천해 줘.", "openai", scope, storage=storage)
-        await asyncio.wait_for(started.wait(), 3)
-        await run.cancel()
+        try:
+            await asyncio.wait_for(started.wait(), 3)
+        finally:
+            await run.cancel()
         await asyncio.wait_for(closed.wait(), 1)
         assert sorted(sent) == sorted(stopped) == ["Extraction", "Selection"]
         view = run.view()
@@ -405,8 +419,11 @@ def test_cancelling_run_stops_both_memory_transports_but_keeps_unknown_cost(
         usage = view.summary.bedrock
         assert usage is not None and usage.total_requests == usage.memory_calls == 2
         assert usage.retries == 0 and usage.estimated_cost_usd is None
-        with sqlite3.connect(budget_path) as db:
-            assert dict(db.execute("SELECT bucket, amount FROM spend"))[f"run:{run.id}"] > 0
+        with closing(sqlite3.connect(budget_path)) as db:
+            spent = dict(db.execute("SELECT bucket, amount FROM spend"))[f"run:{run.id}"]
+            pending = db.execute("SELECT amount FROM open_reservations WHERE pending=1").fetchall()
+        assert len(pending) == 2
+        assert spent == sum(amount for (amount,) in pending) > 0
 
     with mock_openai(monkeypatch, send):
         asyncio.run(scenario())
@@ -867,3 +884,37 @@ def test_zero_run_limit_stops_before_sdk(client, api, monkeypatch, budget_path):
     assert result["status"] == "failed" and api[0] == []
     assert result["summary"]["failure_code"] == "BUDGET_EXCEEDED"
     assert result["summary"].get("bedrock") is None
+
+
+def test_planned_reads_reach_the_sdk_and_return_only_verified_progress(client, api):
+    sent, responses = api
+    steps = [
+        {"goal": "첫째 날 확인", "tool": "get_schedule", "after": []},
+        {"goal": "둘째 날과 비교", "tool": "get_schedule", "after": [1]},
+    ]
+    responses.extend(
+        [
+            response(call("plan_task", steps=steps)),
+            response(call("get_schedule", day="월요일") | {"id": "fc_2", "call_id": "call_2"}),
+            response(message("확인하지 않은 둘째 날도 끝냈습니다.")),
+            response(call("get_schedule", day="화요일") | {"id": "fc_3", "call_id": "call_3"}),
+            response(message("두 날을 비교했어요.")),
+        ]
+    )
+    result = run(client, "월요일 일정을 읽고 화요일 일정과 비교해줘")
+    assert result["status"] == "completed"
+    assert result["message"] == "두 날을 비교했어요."
+    assert result["summary"]["tool_calls"] == 2
+    assert result["summary"]["model_calls"] == len(sent) == 5
+    assert [field["value"] for field in result["task_preview"]["fields"]] == [
+        "가상 일정 조회 · 성공",
+        "가상 일정 조회 · 성공",
+    ]
+    assert "첫째 날 확인" not in str(result)
+    schema = next(tool["parameters"] for tool in sent[0]["tools"] if tool["name"] == "plan_task")
+    assert schema["required"] == ["steps"]
+    item = schema["properties"]["steps"]["items"]
+    assert item["properties"]["tool"]["enum"] == ["get_schedule"]
+    assert "확인하지 않은 둘째" not in str(sent[-1])
+    assert "2 pending" in str(sent[-2])
+    assert "2 succeeded" in str(sent[-1])

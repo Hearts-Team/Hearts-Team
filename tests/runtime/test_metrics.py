@@ -21,6 +21,7 @@ from app.core.budget import BudgetExceeded
 from app.core.config import OPENAI_MODEL_ID, ModelRole
 from app.core.logging import RunLog, observers
 from app.core.metrics import BOOT, STEPS, MetricsLedger, bucket
+from app.core.metrics_report import summarize
 from app.core.usage import UsageTracker, log_phase, transmission, using
 from app.integration.notices import NoticeReading
 from app.interaction.mobile_route import RouteChoice
@@ -142,9 +143,9 @@ def test_model_request_belongs_to_the_plan_step(clock, ledger):
     [
         (ModelRole.TOOL_SELECT, ReplyIntent, "llm.chat_reply"),
         (ModelRole.TOOL_SELECT, RouteChoice, "llm.mobile_route"),
-        (ModelRole.TOOL_SELECT, Choice, "llm.mobile_use"),
-        (ModelRole.TOOL_SELECT, VisualChoice, "llm.mobile_use"),
-        (ModelRole.TOOL_SELECT, ShoppingAction, "llm.shopping"),
+        (ModelRole.MOBILE_PLAN, Choice, "llm.mobile_use"),
+        (ModelRole.MOBILE_PLAN, VisualChoice, "llm.mobile_use"),
+        (ModelRole.MOBILE_PLAN, ShoppingAction, "llm.shopping"),
         (ModelRole.MEMORY_EXTRACT, Judgement, "llm.memory_judge"),
         (ModelRole.MEMORY_EXTRACT, Extraction, "llm.memory_extract"),
         (ModelRole.NOTICE_READ, NoticeReading, "llm.notice_read"),
@@ -215,6 +216,76 @@ def test_time_spent_waiting_for_a_person_is_kept_apart(clock, ledger):
     }
     assert data["tool.make_phone_call"]["o.unknown"] == 1
     assert data["checkpoint"] == {"s.failed": 1, "e.SAVE_FAILED": 1}
+
+
+@pytest.mark.parametrize(
+    ("stage", "label"),
+    [
+        ("phone_result_wait", "전화 결과 대기"),
+        ("device_response_wait", "기기 응답 대기"),
+        ("slot_reacquire_wait", "실행 슬롯 재확보 대기"),
+    ],
+)
+def test_external_wait_is_part_of_elapsed_time_but_not_runtime_self(clock, ledger, stage, label):
+    log = new_log()
+    log.event("task", "started")
+    clock.ms = 100
+    with log.phase(stage):
+        clock.ms = 1000
+    log.event("task", "completed", duration_ms=1000)
+
+    data = read(ledger)
+    assert data["task"]["wall_us"] == 1_000_000
+    assert data["task"]["self_us"] == 100_000
+    assert data[stage]["self_us"] == 900_000
+    report = {s.step: s for s in summarize(ledger.cells(date.min))}
+    assert report[stage].label == label
+    assert report[stage].calls == 1
+    assert report[stage].share == 0.9 and report["task"].share == 0.1
+
+
+def test_timed_out_phone_wait_is_subtracted_but_not_a_normal_latency(clock, ledger):
+    log = new_log()
+    log.event("task", "started")
+    with pytest.raises(TimeoutError), log.phase("phone_result_wait"):
+        clock.ms = 300_000
+        raise TimeoutError
+    clock.ms += 100
+    log.event("task", "failed", duration_ms=clock.ms)
+    data = read(ledger)
+    assert data["task"]["self_us"] == 100_000
+    wait = data["phone_result_wait"]
+    assert wait["self_us"] == 300_000_000 and wait["s.failed"] == 1
+    assert not spread(wait, "h.wall.") and not spread(wait, "h.self.")
+
+
+@pytest.mark.parametrize(
+    ("name", "stage", "label"),
+    [
+        ("make_phone_call", "phone_result_wait", "전화 결과 대기"),
+        ("web_search", "search_api_wait", "웹 검색 API 응답 대기"),
+        ("public_data", "public_api_wait", "공공데이터 API 응답 대기"),
+        ("update_calendar_event", "calendar_api_wait", "캘린더 API 응답 대기"),
+    ],
+)
+def test_nested_wait_only_reduces_the_parent_tool_self(clock, ledger, name, stage, label):
+    log = new_log()
+    log.event("task", "started")
+    tool = dict(tool_name=name, call_id=uuid4())
+    clock.ms = 100
+    log.event("tool", "started", **tool)
+    clock.ms = 300
+    with log.parent(tool["call_id"]), log.phase(stage):
+        clock.ms = 1000
+    log.event("tool", "completed", duration_ms=900, **tool)
+    log.event("task", "completed", duration_ms=1000)
+    data = read(ledger)
+    assert data["task"]["self_us"] == 100_000
+    assert data[f"tool.{name}"]["self_us"] == 200_000
+    assert data[f"tool.{name}"]["wall_us"] == 900_000
+    assert data[stage]["self_us"] == 700_000
+    report = {s.step: s for s in summarize(ledger.cells(date.min))}
+    assert report[stage].label == label and report[stage].calls == 1
 
 
 def test_cancel_during_approval_excludes_the_open_wait(clock, ledger):

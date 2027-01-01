@@ -48,7 +48,7 @@ reason ←─────────────── 도구별 ToolMessage �
 
 ### 개발용 조회 그래프
 
-[Playground의 7c 선택](interfaces.md#playground에서-agent-loop-고르기)은 등록한 가상 일정 조회를 `run_read_request`로 실행합니다. “화요일 일정과 그 장소의 날씨를 확인하고 흐리면 근처 카페도 찾아줘”로 선행 결과와 조건 분기를, “일정 알려줘”로 추가 질문을 확인할 수 있습니다. 아래 공개 문서·본인 일정 등의 별도 Python 등록 예시는 이 화면의 도구에 포함하지 않습니다.
+[Playground의 7c 선택](interfaces.md#playground에서-agent-loop-고르기)은 등록한 가상 일정 조회를 `run_read_request`로 실행합니다. “화요일 일정과 그 장소의 날씨를 확인하고 흐리면 근처 카페도 찾아줘”로 선행 결과와 조건 분기를, “일정 알려줘”로 추가 질문을 확인할 수 있습니다. **7c · 실제 조회**를 선택하면 [웹 등록부](../app/runtime/playground_read.py)가 아래 공개 문서와 본인 일정 중 요청에 명시한 항목을 등록합니다. 기존 `Run`의 실행 추적과 비용 대상을 유지하며 같은 `run_read_request`에 전달합니다. [웹 경로 테스트](../tests/runtime/test_playground_tools.py)에서 실행 범위와 도구 호출을 확인합니다.
 
 오프라인 예시는 `uv run --locked python -m app.runtime.demo --read-loop "월요일 일정과 그 장소의 날씨 알려줘"`로 실행합니다. 월요일과 화요일의 가상 일정과 가상 날씨를 사용합니다. [등록된 조건](#조건부-조회) 밖의 요청이나 장소가 모호한 요청은 보류합니다. 옵션을 생략하면 기존 그래프입니다. 이 옵션은 실제 업체 선택 옵션과 함께 사용할 수 없습니다.
 
@@ -397,6 +397,8 @@ def reservation_spec(service):
 2. **사용자 결정** · `interrupt()`로 멈추면 API 상태는 `waiting_approval`입니다. 클라이언트는 해당 실행의 `approval_id`와 결정을 [승인 API](developer-api.md)에 보냅니다. 수정 허용 시 `revise`에서 허용 필드와 최종 값을 검증합니다. 사용자가 거절하거나 기한이 지나면 발신·예약을 실행하지 않습니다.
 3. **실행** · Runtime이 모델에게 보이지 않는 `action`을 주입합니다. 서비스는 `action.scope`와 `action.arguments`를 확인하고 `action.operation_id`로 중복 실행을 막습니다. 실제 서비스의 멱등 키 또는 영속적인 중복 확인이 필요합니다. Runtime이 ID를 전달하는 것만으로 외부 서비스의 중복 방지까지 보장되지는 않습니다.
 4. **확인과 복구** · 원본 조회나 확정 응답으로 결과를 확인하고 같은 `operation_id`의 `ToolResult`를 반환합니다. `recover`에서는 결과만 조회하세요. 실행 여부가 불확실하면 [외부 작업 재확인](interfaces.md#외부-작업-재확인) 규칙을 따릅니다.
+
+[여러 도구를 잇는 계획](interfaces.md#일반-실행의-계획과-완료-판정)에서 한 단계의 성공은 도구가 반환한 정형 결과로 확인합니다. 승인 도구에는 정규화한 대상만 반환하는 순수 함수 `target_key`를 등록하세요. 예를 들어 초안 문구가 바뀌어도 같은 문서라면 문서 ID를 반환합니다. 접수 후 비동기로 끝나는 서비스는 `execution_confirmed=True`와 `outcome="unknown"`을 반환하고 읽기 전용 `recover`를 구현합니다. 알림이 있다면 `wait_result`로 조회 시점을 알려 주세요. [결과 대기와 재확인](interfaces.md#외부-작업-재확인)
 
 ## 4. 단계형 조회의 종료와 복구
 

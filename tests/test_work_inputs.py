@@ -7,7 +7,7 @@ from uuid import UUID
 import pytest
 
 from app.core.logging import SCHEMA
-from tools.ci_reuse import CHECKS
+from tools.ci_reuse import CHECKS, SELECTIVE_CHECKS
 from tools.work_log.inputs import agent, product, pull_request
 
 RUN, OTHER, CALL, CALL2, SEGMENT, SEGMENT2 = (str(UUID(int=n)) for n in range(1, 7))
@@ -362,6 +362,30 @@ BACKEND = [check(name) for name in sorted(CHECKS)]
         ([*BACKEND, door()], "pass"),
         ([*BACKEND, door(), {"context": "other", "state": "FAILURE"}], "pass"),
         ([*BACKEND, door(), check("Deploy dev", "SKIPPED")], "pass"),  # 필수 검사가 아니다.
+        ([*BACKEND, door(), check("Memory DB", "SKIPPED")], "pass"),  # 선택 잡 건너뜀은 허용한다.
+        ([*BACKEND, door(), check("Memory DB", "SUCCESS")], "pass"),
+        ([*BACKEND, door(), check("Memory DB", "FAILURE")], "fail"),
+        ([*BACKEND, door(), check("Memory DB", "CANCELLED")], "fail"),
+        ([*BACKEND, door(), check("Memory DB", "FAILURE"), check("Memory DB", "SUCCESS")], "fail"),
+        ([*BACKEND, door(), check("Memory DB", "FAILURE"), check("Memory DB", "SKIPPED")], "fail"),
+        ([*BACKEND, door(), check("Memory DB", "TIMED_OUT")], "fail"),
+        ([*BACKEND, door(), check("Memory DB", "STARTUP_FAILURE")], "fail"),
+        ([*BACKEND, door(), check("Memory DB", "ACTION_REQUIRED")], "fail"),
+        (
+            [
+                *BACKEND,
+                door(),
+                {
+                    "name": "Memory DB",
+                    "workflowName": "Backend CI",
+                    "status": "IN_PROGRESS",
+                    "conclusion": None,
+                },
+            ],
+            "pending",
+        ),
+        ([*BACKEND, door(), check("Memory DB", "")], "pending"),
+        ([*BACKEND, door(), check("Memory DB", "NEW_STATE")], "pending"),
         (BACKEND, "pending"),
         ([*BACKEND[1:], door()], "pending"),
         ([*BACKEND, check("Door")], "pending"),  # 다른 워크플로의 같은 이름
@@ -379,6 +403,12 @@ BACKEND = [check(name) for name in sorted(CHECKS)]
 )
 def test_pull_request_passes_only_with_every_required_check(checks, ci):
     assert pull_request(pr(*checks))["ci"] == ci
+
+
+@pytest.mark.parametrize("name", sorted(SELECTIVE_CHECKS.values()))
+def test_every_selective_check_skipped_passes_and_failure_fails(name):
+    assert pull_request(pr(*BACKEND, door(), check(name, "SKIPPED")))["ci"] == "pass"
+    assert pull_request(pr(*BACKEND, door(), check(name, "FAILURE")))["ci"] == "fail"
 
 
 def test_pull_request_keeps_only_counts_and_head():

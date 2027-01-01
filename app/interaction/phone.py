@@ -43,6 +43,7 @@ from app.contracts.interfaces import ActionConflict, Arguments, ToolSpec
 from app.contracts.operations import BlockReason, RecheckPolicy
 from app.core.config import RUNTIME_RETENTION_MINUTES
 from app.core.usage import log_phase
+from app.core.worker import active_turn
 from app.integration.connectors.kat import (
     MAX_SECONDS,
     OUTCOMES,
@@ -90,7 +91,9 @@ PHONE_RULES = (
     "업체나 기관에 물어보거나 요청해야 끝나는 일은 사용자에게 시키지 말고 "
     "전화 대행을 제안하세요. "
     "어느 주문이나 예약인지 분명하지 않으면 전화 이야기 없이 그것만 먼저 물으세요. "
-    "전화 대행은 make_phone_call을 단독으로 한 번만 호출하세요. "
+    "전화 대행은 make_phone_call을 한 건씩 단독으로 요청하세요. "
+    "거래처가 거절하거나 연결되지 않으면 사용자가 허용한 다른 대상에만 새 승인을 요청하세요. "
+    "사용자 거절이나 결과 미확인 시에는 다른 번호에도 걸지 마세요. "
     "번호가 불분명하면 사용자에게 묻고 추측하거나 대체하지 마세요. "
     "사용자 승인과 통화가 끝나면 결과를 참고해 요청에 남은 조회를 이어가세요. "
     "통화 결과 data.details는 사용자가 확정한 내용입니다. 처음 초안보다 우선하세요. "
@@ -607,6 +610,16 @@ class PhoneService:
                 call.agent = agent
                 # 재시작 후 발신을 요청했을 가능성이 있는지 구분할 수 있게 먼저 저장한다.
                 await self._save(call)
+                lease = active_turn.get()
+                if lease:
+                    try:
+                        await lease.check()
+                    except Exception:
+                        # 별도로 실행 중인 발신 태스크에는 Worker의 취소가 전파되지 않는다.
+                        call.agent = None
+                        call.error = "실행 권한을 확인할 수 없어 발신하지 않았습니다."
+                        await self._save(call)
+                        return
                 if call._stopped and call._stopped.is_set():
                     # 준비·저장 중에 취소되었으면 여기서 끝낸다. 발신 후에는 영수증을 보존한다.
                     call.agent = None
@@ -646,7 +659,7 @@ class PhoneService:
         if call.receipt and (
             not call.finished
             or (
-                call.inquiry
+                (call.inquiry or call.agent)
                 and call.receipt.status == "COMPLETED"
                 and not call.receipt.callHistoryId
             )
@@ -767,6 +780,36 @@ class PhoneService:
         ):
             await call.wait_for_change(min(left, POLL_SECONDS))
             await self._poll_quietly(call)
+
+    async def wait_late_result(self, action: Action, result: ToolResult) -> bool:
+        """보고가 늦은 일반 통화만 기다린다. 저장한 번호나 목적은 다시 보내지 않는다."""
+        if (
+            not self.client.settings.result_url
+            or result.data.get("status") not in {"COMPLETED", "TIMEOUT"}
+            or "outcome" in result.data
+        ):
+            return False
+        call = self.calls.get(action.operation_id)
+        if not call:
+            return False
+        if call.inquiry or call.approval.action != action:
+            raise ActionConflict("통화 기록이 승인한 작업과 다릅니다.")
+        # 보고를 받을 수 없는 통화와 최종 보고가 이미 포함된 결과는 표본에서 제외한다.
+        with log_phase("phone_result_wait"):
+            while True:
+                async with call._lock:
+                    await self._require_live(call, check_report=True)
+                    if call.finished:
+                        if (
+                            call._result() is not None
+                            or not call.receipt
+                            or call.receipt.status != "COMPLETED"
+                        ):
+                            return True
+                # 콜백이 저장되면 즉시 깨어난다. 기록 ID가 늦게 도착한 경우에도 대조한다.
+                await call.wait_for_change(5)
+                if not call.finished or (call.receipt and not call.receipt.callHistoryId):
+                    await self._poll_quietly(call)
 
     async def wait_for_result(self, call: Call) -> ToolResult:
         """통화가 끝날 때까지 상태를 조회한다. 대기 중에는 잠금을 잡지 않는다."""
@@ -967,7 +1010,8 @@ def phone_tool(service: PhoneService, *, stopped: asyncio.Event | None = None) -
     ) -> ToolResult:
         """사용자의 승인을 받아 전화하고 통화 상태와 확인한 결과를 반환합니다.
         이 도구만 단독으로 호출한 뒤 결과를 보고 다음 작업을 판단하세요.
-        받는 번호와 목적을 확인한 뒤 호출하세요. 전화번호를 추측하거나 다른 번호로 대체하지 마세요.
+        받는 번호와 목적을 확인한 뒤 호출하세요. 번호를 추측하지 마세요.
+        다른 후보는 사용자가 허용한 범위에서 새 승인을 받아야 합니다.
         """
         return await service.call_approved(action, stopped=stopped)
 
@@ -979,6 +1023,8 @@ def phone_tool(service: PhoneService, *, stopped: asyncio.Event | None = None) -
         preview=preview_call,
         revise=revise_call,
         recover=service.recover,
+        target_key=lambda args: args["phone_number"],
+        wait_result=service.wait_late_result,
         retry_on_unknown=False,
     )
 

@@ -149,13 +149,30 @@ class ToolSpec:
     recover: Callable[[Action], Awaitable[ToolResult]] | None = None
     # False면 전송 여부가 불명확해 재승인해도 기존 결과만 조회한다.
     retry_on_unknown: bool = True
+    # 승인 전 정규화된 인자에서 안정적인 대상 키를 얻는다. 목적 문구만 달라져도 같은 대상이다.
+    target_key: Callable[[Arguments], str] | None = None
+    # 접수는 확인됐지만 결과가 늦는 경우에만 사용한다. 외부 쓰기 금지.
+    # True는 재조회할 준비가 됐다는 신호다. 판정은 반드시 recover로 다시 읽는다.
+    wait_result: Callable[[Action, ToolResult], Awaitable[bool]] | None = None
+    # 원래 접수의 최종 결과를 얼마나 기다릴지 정한다. 실행 자체의 보관 기한은 연장하지 않는다.
+    result_wait_seconds: int | None = None
     stepper: StepSpec | None = None
     # 단일 일반 조회가 업무 전체를 충족할 때만 정형 답변을 반환한다. 외부 호출 금지.
     direct_answer: Callable[[Task, Arguments, str], str | None] | None = None
-    # 실행 미리보기에서만 쓰는 고정 문구. 인자나 도구 설명을 표시명으로 쓰지 않는다.
+    # 실행 미리보기와 미완료 안내에서 쓰는 고정 문구. 인자나 도구 설명을 표시명으로 쓰지 않는다.
     display_name: str | None = None
 
     def __post_init__(self):
+        if self.target_key is not None and not self.needs_approval:
+            raise ValueError("승인 도구에만 대상 키를 지정할 수 있습니다.")
+        if self.result_wait_seconds is not None and (
+            type(self.result_wait_seconds) is not int or self.result_wait_seconds <= 0
+        ):
+            raise ValueError("결과 대기 시간은 양의 정수여야 합니다.")
+        if (self.wait_result is not None or self.result_wait_seconds is not None) and (
+            not self.needs_approval or not self.recover
+        ):
+            raise ValueError("결과 대기에는 승인과 원본 조회가 필요합니다.")
         if not self.retry_on_unknown and (not self.needs_approval or self.recover is None):
             raise ValueError("재승인 시 조회만 하는 도구는 승인과 결과 조회가 필요합니다.")
         if self.display_name is not None and (

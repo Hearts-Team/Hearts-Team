@@ -24,6 +24,7 @@ from app.contracts import AgentEventType, Task, ToolOutcome
 from app.contracts.interfaces import Arguments, StepDriver, StepSpec, StepStop, ToolSpec
 from app.core.bedrock_limiter import guard_sends
 from app.core.usage import active_usage, using
+from app.core.worker import active_turn
 from app.memory.evidence import MemoryInput
 
 from .state import AgentState, StepState
@@ -82,15 +83,16 @@ async def _call_tool(
     """인자가 틀린 조회는 실행하지 않고 모델이 고쳐 다시 요청하게 한다. 도구 안의 실패와 구분한다."""
     if request.tool is None:
         return await execute(request)
+    trace: RunTrace = request.runtime.context
     try:
         validate_arguments(request.tool, request.tool_call["args"])
     except ValidationError as exc:
+        trace.keep("refused", name=request.tool.name, reason="invalid_arguments", by="server")
         return ToolMessage(
             argument_error(exc),
             tool_call_id=request.tool_call["id"],
             name=request.tool_call["name"],
         )
-    trace: RunTrace = request.runtime.context
     trace.raise_if_stopped()
     # ToolNode의 주입·검증 과정에서 모델 메시지와 체크포인트의 인자가 바뀌지 않게 한다.
     execution = request.override(tool_call=deepcopy(request.tool_call))
@@ -103,10 +105,20 @@ async def _call_tool(
             tool_call_id=request.tool_call["id"],
             name=request.tool.name,
         )
-    result = await trace.invoke_tool(request.tool.name, execute(execution))
+    result = await trace.invoke_tool(
+        request.tool.name, execute(execution), request.tool_call["args"]
+    )
     if isinstance(result, ToolMessage) and isinstance(result.artifact, ToolOutcome):
         # 분류는 이벤트에 기록했다. 체크포인트에 사용자 정의 열거형을 저장하지 않는다.
-        clean = result.model_copy(update={"artifact": None})
+        clean = result.model_copy(
+            update={
+                "artifact": None,
+                "response_metadata": {
+                    **result.response_metadata,
+                    "read_outcome": result.artifact.value,
+                },
+            }
+        )
         if observer is not None:
             if result.tool_call_id == request.tool_call["id"] and result.name == request.tool.name:
                 observer.completed(result.tool_call_id, result.artifact)
@@ -258,18 +270,19 @@ class ToolDispatcher:
             args = checked.model_dump(mode="json")
         except ValidationError as exc:
             # 실행 전 인자 오류는 실제 도구 호출로 집계하지 않는다.
+            trace.keep("refused", name=call["name"], reason="invalid_arguments", by="server")
             if not reopen:
                 message = ToolMessage(
                     argument_error(exc), tool_call_id=call["id"], name=call["name"]
                 )
                 return {"step": None, "messages": [message]}
-            trace.open_step(call["name"], step)
-            await trace.close_step(AgentEventType.TOOL_FAILED)
+            trace.open_step(call["name"], step, call["args"])
+            await trace.close_step(AgentEventType.TOOL_FAILED, result=argument_error(exc))
             return self.error(call, exc)
 
         if self.observer is not None and not self.observer.allowed(call["id"], trace.task):
             return self.error(call)
-        session = trace.open_step(call["name"], step)
+        session = trace.open_step(call["name"], step, args)
         if reopen:
             # 세션 유실 시 미확인 명령을 다시 보내지 않는다. 허용된 조회만 새로 관찰한다.
             if not policy.allow_reopen or step["reopened"]:
@@ -284,7 +297,7 @@ class ToolDispatcher:
         try:
             session.driver = policy.create(args, step["steps"], step["model_calls"])
         except Exception as exc:
-            await trace.close_step(AgentEventType.TOOL_FAILED)
+            await trace.close_step(AgentEventType.TOOL_FAILED, result=type(exc).__name__)
             return self.error(call, exc)
         if reopen:
             trace.log.event(
@@ -334,17 +347,22 @@ class ToolDispatcher:
                     observer=self.observer,
                 )
         except Exception as exc:
-            await trace.close_step(AgentEventType.TOOL_FAILED)
+            await trace.close_step(AgentEventType.TOOL_FAILED, result=type(exc).__name__)
             return self.error(call, exc)
 
         if isinstance(result, dict):
             return {"step": result}
 
         content, outcome = result
+        message = ToolMessage(
+            content,
+            tool_call_id=call["id"],
+            name=call["name"],
+            response_metadata={"read_outcome": outcome.value},
+        )
         if self.observer is not None:
             self.observer.completed(call["id"], outcome)
-        message = ToolMessage(content, tool_call_id=call["id"], name=call["name"])
-        await trace.close_step(AgentEventType.TOOL_COMPLETED, tool_outcome=outcome)
+        await trace.close_step(AgentEventType.TOOL_COMPLETED, tool_outcome=outcome, result=content)
         return {"step": None, "messages": [message]}
 
     @staticmethod
@@ -392,12 +410,18 @@ class ToolDispatcher:
 
         try:
             require_current()
+            lease = active_turn.get()
+            if lease:
+                await lease.check()
+                require_current()
             if observer is not None:
                 observer.before_step(step["call_id"], driver, execute=execute)
             if execute:
                 with trace.log.phase("action", step=step["steps"]):
                     async with within_deadline():
                         await driver.act_one()
+                if lease:
+                    await lease.check()
                 require_current()
                 with trace.log.phase("verify", step=step["steps"]):
                     finished = driver.verify_one()
@@ -412,6 +436,8 @@ class ToolDispatcher:
                     async with within_deadline():
                         with planning_scope():
                             action = await driver.plan_one()
+                if lease:
+                    await lease.check()
                 require_current()
                 if action is not None:
                     # 행동을 보내기 전에 한도를 차감하고 종류만 저장한다.

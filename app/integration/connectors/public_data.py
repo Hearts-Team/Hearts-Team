@@ -7,11 +7,14 @@ import os
 import re
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from http.client import HTTPException, HTTPSConnection
 from urllib.parse import urlencode, urlsplit
 from xml.etree import ElementTree as ET
 
 from app.contracts import ToolOutcome
+
+from ._api import ApiAttempt, ProviderError
 
 HOST = "apis.data.go.kr"
 ODCLOUD = "api.odcloud.kr"
@@ -72,14 +75,20 @@ def _xml(raw: bytes) -> list[dict[str, str]]:
             tag == "resultCode"
             and (node.text or "").strip() not in {"0", "00", "000", "0000", "INFO-000"}
         ):
-            raise ValueError("공공 API 처리 오류")
+            raise ProviderError("공공 API 처리 오류")
         if tag in {"item", "servList"}:
             rows.append({k.tag.split("}")[-1]: (k.text or "").strip() for k in node if not len(k)})
     return rows
 
 
 def _get(
-    path: str, params: dict, *, host: str = HOST, xml: bool = False, body: bytes | None = None
+    path: str,
+    params: dict,
+    *,
+    attempt: ApiAttempt,
+    host: str = HOST,
+    xml: bool = False,
+    body: bytes | None = None,
 ) -> dict | list:
     # 요청 URL에는 인증키가 포함된다. URL을 기록하거나 리디렉션을 따라가지 않는다.
     headers = {"Accept": "application/xml" if xml else "application/json"}
@@ -93,6 +102,7 @@ def _get(
             headers=headers,
         )
         with conn.getresponse() as response:
+            attempt.http_status = response.status
             if response.status != 200:
                 raise ValueError("공공 API 응답 오류")
             raw = response.read(MAX_BYTES + 1)
@@ -109,11 +119,11 @@ def _get(
             if code in {"03", "NODATA_ERROR", "INFO-200"}:
                 return []
             if code not in {"0", "00", "000", "0000", "200", "INFO-000"}:
-                raise ValueError("공공 API 처리 오류")
+                raise ProviderError("공공 API 처리 오류")
     return data
 
 
-def _request(item: dict, params: dict) -> dict | list:
+def _prepare(item: dict, params: dict) -> partial:
     req = item["request"]
     sid = item["source"]["id"]
     url = urlsplit(req["url"])
@@ -134,12 +144,14 @@ def _request(item: dict, params: dict) -> dict | list:
             number = params.pop("business_number", "")
             if req["method"] != "POST" or not re.fullmatch("[0-9]{10}", number):
                 raise ValueError("잘못된 사업자 조회")
-            return _get(path, params, host=ODCLOUD, body=json.dumps({"b_no": [number]}).encode())
+            return partial(
+                _get, path, params, host=ODCLOUD, body=json.dumps({"b_no": [number]}).encode()
+            )
         if req["method"] != "GET":
             raise ValueError("잘못된 요청 방식")
         if sid == "15098547" and params.pop("supply", "apt") == "remaining":
             path = _APPLYHOME + "getRemndrLttotPblancDetail"
-        return _get(path, params, host=ODCLOUD)
+        return partial(_get, path, params, host=ODCLOUD)
     if url.netloc != HOST or req["method"] != "GET":
         raise ValueError("허용되지 않은 서비스")
     if sid == "15098541":
@@ -152,8 +164,8 @@ def _request(item: dict, params: dict) -> dict | list:
         elif not route <= params.keys():
             raise ValueError("출발 및 도착 터미널 ID가 필요합니다")
     if req.get("format") == "xml":
-        return _get(path, params, xml=True)
-    return _get(path, params)
+        return partial(_get, path, params, xml=True)
+    return partial(_get, path, params)
 
 
 def _rows(data, fields: dict, key: str):
@@ -226,9 +238,19 @@ async def lookup(item: dict, args: dict) -> tuple[str, ToolOutcome]:
     params[req["key_param"]] = key
     try:
         timeout = _TIMEOUTS.get(urlsplit(req["url"]).path, 10)
-        async with asyncio.timeout(timeout + 2):
-            data = await asyncio.to_thread(_request, item, params)
-        rows = _rows(data, item["output_fields"], key)
+        request = _prepare(item, params)
+        provider = "odcloud" if source["id"] in _OD_PATHS else "public_data"
+        # 바깥 기한이 먼저 끝나면 작업 스레드가 뒤늦게 성공해도 다시 기록하지 않는다.
+        with ApiAttempt(provider, "lookup") as attempt:
+            with attempt.response_wait():
+                async with asyncio.timeout(timeout + 2):
+                    data = await asyncio.to_thread(request, attempt=attempt)
+            rows = _rows(data, item["output_fields"], key)
+            attempt.empty = not rows
+            if isinstance(data, dict) and "error" in data:
+                attempt.reason = "provider_error"
+            elif not isinstance(data, (dict, list)):
+                attempt.reason = "parse_error"
     except (ValueError, OSError, HTTPException, RecursionError, OverflowError):
         return failure
     if not rows:

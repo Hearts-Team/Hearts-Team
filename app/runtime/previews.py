@@ -17,16 +17,13 @@ from app.contracts import (
 )
 from app.contracts.interfaces import ToolSpec
 
+from .planner import OUTCOMES, step_status
+from .state import GoalStep
+
 SOURCES = {
     TaskSource.USER: "사용자 요청",
     TaskSource.PROACTIVE: "선제 제안",
     TaskSource.SCHEDULED: "예약 업무",
-}
-OUTCOMES = {
-    ToolOutcome.SUCCEEDED: "성공",
-    ToolOutcome.PARTIAL: "일부 처리",
-    ToolOutcome.FAILED: "실패",
-    ToolOutcome.UNKNOWN: "결과 미확인",
 }
 RESULTS = {
     TaskStatus.COMPLETED: "답변 완료",
@@ -40,6 +37,9 @@ class RunPreviews(BaseModel):
     """실행마다 하나씩 둔다. 저장할 때에는 현재 워커에만 유효한 진행 상태를 제외한다."""
 
     labels: list[str] = Field(default_factory=list)
+    steps: list[PreviewField] = Field(
+        default_factory=list, max_length=12, exclude_if=lambda v: not v
+    )
     calls: dict[int, ToolResultField] = Field(default_factory=dict)
     # 승인안 하나에는 외부 작업 하나만 연결된다. 재시작 시 복구 호출의 순번은 달라진다.
     approval_call: int | None = None
@@ -54,8 +54,17 @@ class RunPreviews(BaseModel):
         """완료된 호출은 당시의 표시명을 사용하고 새 호출에는 현재 등록을 유지한다."""
         previous = RunPreviews.model_validate(saved)
         self.labels = previous.labels
+        self.steps = previous.steps
         self.calls = previous.calls
         self.approval_call = previous.approval_call
+
+    def show_plan(self, plan: list[GoalStep]) -> None:
+        # 계획 원문에는 모델이 인용한 개인정보가 있을 수 있다. 등록된 표시명만 쓴다.
+        self.steps = []
+        for i, step in enumerate(plan, 1):
+            label = self._names.get(step["tool"], "도구")
+            status = step_status(plan, step)
+            self.steps.append(PreviewField(label=f"{i}단계", value=f"{label} · {status}"))
 
     def _label(self, name: str) -> str:
         label = self._names.get(name, "도구")
@@ -92,7 +101,8 @@ class RunPreviews(BaseModel):
         return TaskPreview(
             source=source,
             title=SOURCES[source],
-            fields=tuple(PreviewField(label="업무", value=label) for label in self.labels),
+            fields=tuple(self.steps)
+            or tuple(PreviewField(label="업무", value=label) for label in self.labels),
         )
 
     def progress(self, *, status: TaskStatus, active: bool, resuming: bool) -> ProgressPreview:

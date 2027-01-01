@@ -19,7 +19,7 @@ from .test_booking_inquiries import _calling, _notice
 from .test_booking_inquiries import live as live
 from .test_notice_proposals import put_event
 
-pytestmark = pytest.mark.runtime_db
+pytestmark = [pytest.mark.runtime_db, pytest.mark.booking_phone_db]
 TITLE = "도예 수업"
 MISSED = "자동으로 다시 걸지 않으니 필요하면 직접 연락해 주세요."
 
@@ -73,7 +73,7 @@ def test_a_check_that_ended_without_a_call_is_offered_again(
 ):
     with shared_client(proxy) as client, monkeypatch.context() as clock:
         if ending == "expired":
-            clock.setattr(graph, "APPROVAL_TTL", timedelta(seconds=3))
+            clock.setattr(graph, "APPROVAL_TTL", timedelta(seconds=1.2))
         visit = Visit(client, TITLE, deadline=deadline)
         first, slots = visit.proposal, visit.view["approval"]["allowed_windows"]
         if ending == "stale":
@@ -221,7 +221,7 @@ def test_an_ignored_check_after_a_call_is_not_offered_with_every_message(
     with shared_client(proxy) as client, monkeypatch.context() as clock:
         visit = Visit(client, TITLE, deadline=deadline)
         unanswered(visit, kat, monkeypatch)
-        clock.setattr(graph, "APPROVAL_TTL", timedelta(seconds=3))
+        clock.setattr(graph, "APPROVAL_TTL", timedelta(seconds=1.2))
         visit.rename(renamed)
         assert visit.closed()["status"] == "cancelled"
         assert hold(visit, live) == "released"

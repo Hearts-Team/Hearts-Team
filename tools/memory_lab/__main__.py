@@ -65,7 +65,7 @@ def main(argv: list[str] | None = None) -> int:
         type=positive,
         default=1,
         metavar="N",
-        help="DB를 N개 켜고 시험을 나눠 실행한다",
+        help="단일 일회용 PostgreSQL 컨테이너에 작업자별 독립 DB를 N개 만들어 시험을 나눠 실행한다",
     )
     test.add_argument("pytest", nargs=argparse.REMAINDER, metavar="-- PYTEST_ARGS")
 

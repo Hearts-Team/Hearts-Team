@@ -76,6 +76,9 @@ def test_process_exit_and_expiry_must_both_match_before_one_reassignment(reopen,
             # 만료 전에도 종료된 기동의 선점·진입·철회를 허용하지 않는다.
             assert not await a.enter(second, uuid4())
             assert not await a.revoke(second)
+            # Playground의 개별 회수는 다른 처리기의 만료 티켓과 실행권을 건드리지 않는다.
+            assert await a.recover(handler="playground.turn@1") == 0
+            assert not await a.released(old)
             assert sorted(await asyncio.gather(a.recover(), b.recover())) == [0, 1]
             assert await a.released(old)
             assert not await b.released(second)

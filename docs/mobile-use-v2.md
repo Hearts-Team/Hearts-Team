@@ -329,7 +329,7 @@ uv run --locked pytest -q -s tests/runtime/test_mobile_detail.py
 | --- | --- |
 | [요청 분류](mobile-use.md#채팅에서-앱-조작-판단) | `POST /api/runs/mobile-route`의 `chat`, `clarify`, `device`를 구분합니다. 분류에는 아직 기기 실행의 `run_id`가 없습니다. `device`는 조작 승인이 아닙니다. |
 | [기기 세션](../app/runtime/mobile.py) | 승인 뒤 `POST /api/runs`로 시작합니다. `POST /api/runs/{run_id}/mobile`의 `observe`는 화면을 보내지만 `poll`은 같은 판단의 결과만 조회합니다. 일반 채팅 이벤트만으로는 이 경로를 볼 수 없습니다. |
-| [화면 판단](../app/interaction/mobile_use.py) | `tool_select`에 보낸 화면별 순번, 문구, 주변 글, 허용 행동을 비교합니다. 첫 선택과 서버가 거부·재시도한 뒤 보낸 명령을 분리합니다. |
+| [화면 판단](../app/interaction/mobile_use.py) | `mobile_plan`에 보낸 화면별 순번, 문구, 주변 글, 허용 행동을 비교합니다. 첫 선택과 서버가 거부·재시도한 뒤 보낸 명령을 분리합니다. |
 | Android 실행 | 클라이언트의 `MobileScreenReader.kt`가 읽고 `MobileAccessibilityPolicy.kt`가 구성한 항목과 `MobileUse.kt`가 보낸 직전 명령 결과를 대조합니다. `applied`는 시도일 뿐입니다. `discarded`, `unknown`과 구분하고 **다음 `observe`**에서 실제 결과를 확인합니다. |
 
 ## 가장 작은 재현

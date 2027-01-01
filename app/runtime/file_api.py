@@ -2,10 +2,12 @@
 
 import asyncio
 import re
+from collections.abc import Callable
+from datetime import UTC, datetime
 from typing import Annotated
 from unicodedata import normalize
 from urllib.parse import unquote
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Header, HTTPException, Request, Response
 from starlette.requests import ClientDisconnect
@@ -13,6 +15,7 @@ from starlette.requests import ClientDisconnect
 from app.contracts.files import (
     FILE_TYPES,
     MAX_FILE_BYTES,
+    FileKind,
     FileProblem,
     Files,
     FileSupport,
@@ -28,6 +31,14 @@ BODY_SECONDS = 600
 IDLE_SECONDS = 30
 MAX_NAME = 120
 UNNAMED = "첨부 파일"
+_UPLOAD_REFUSALS = {
+    400: "incomplete_body",
+    404: "storage_disabled",
+    408: "upload_timeout",
+    411: "length_required",
+    413: "too_large",
+    422: "invalid_file_id",
+}
 
 router = APIRouter(prefix="/runs/files", tags=["Agent Loop"])
 
@@ -42,15 +53,68 @@ def support(request: Request) -> FileSupport | None:
     return FileSupport()
 
 
+def _declared_size(value: str) -> int | None:
+    return int(value) if len(value) <= 8 and value.isdecimal() else None
+
+
 def refused_size(request: Request) -> tuple[int, str] | None:
     """본문을 읽기 전에 알린 크기를 확인하고, 거절할 상태 코드와 안내를 돌려준다."""
     size = request.headers.get("content-length")
     if size is None:
         return 411, "파일 크기를 확인할 수 없어요. 다시 보내 주세요."
-    if not size.isdecimal() or len(size) > 8 or int(size) > MAX_FILE_BYTES:
+    if (declared := _declared_size(size)) is None or declared > MAX_FILE_BYTES:
         problem = FileProblem("too_large")
         return problem.status, problem.detail
     return None
+
+
+def _upload_recorder(request: Request) -> Callable[..., None] | None:
+    # 채팅 실행 전의 독립 요청이다. 전송 중 새로 동의해도 소급해 기록하지 않는다.
+    records = getattr(request.state.storage, "records", None)
+    if records is None:
+        return None
+    return records.bind(request.state.scope, uuid4(), started_at=datetime.now(UTC))
+
+
+def _media_type(request: Request) -> str:
+    return request.headers.get("content-type", "").partition(";")[0].strip().lower()
+
+
+def _record_refusal(
+    request: Request,
+    record: Callable[..., None] | None,
+    status: int,
+    reason: str | None = None,
+    received_size: int | None = None,
+) -> None:
+    if record is None:
+        return
+    # 라우터에 도달하기 전에는 헤더도 검증되지 않았다. 원문을 그대로 남기지 않는다.
+    media_type = _media_type(request)
+    length = request.headers.get("content-length", "")
+    try:
+        file_id = str(UUID(request.headers.get("x-file-id", "")))
+    except ValueError:
+        file_id = None
+    record(
+        "attachment",
+        stage="upload",
+        op="upload",
+        status="failed" if status >= 500 else "refused",
+        http_status=status,
+        reason=reason or _UPLOAD_REFUSALS.get(status, "upload_failed"),
+        by="server",
+        file_id=file_id,
+        input_type="image" if FILE_TYPES.get(media_type) == FileKind.IMAGE else "file",
+        media_type=media_type if media_type in FILE_TYPES else None,
+        declared_size=_declared_size(length),
+        received_size=received_size,
+    )
+
+
+def record_upload_refusal(request: Request, status: int) -> None:
+    """본문을 받기 전에 인증된 요청의 크기나 파일 번호를 거절한 경우."""
+    _record_refusal(request, _upload_recorder(request), status)
 
 
 def file_name(encoded: str | None) -> str:
@@ -136,19 +200,40 @@ async def upload_file(
         Header(alias="X-File-Name", description="UTF-8 파일 이름을 percent-encoding한 값"),
     ] = None,
 ) -> FileView:
-    files = _files(request)
-    if refusal := refused_size(request):
-        raise HTTPException(*refusal)
-    media_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
+    record = _upload_recorder(request)
+    received_size = None
     try:
+        files = _files(request)
+        if refusal := refused_size(request):
+            raise HTTPException(*refusal)
+        media_type = _media_type(request)
         if media_type not in FILE_TYPES:
             raise FileProblem("unsupported")
         # 자리가 날 때까지 본문을 읽지 않는다.
         async with request.state.storage.upload_slots:
             data = await _body(request)
+            received_size = len(data)
             saved = await files.add(file_id, file_name(name), media_type, data)
     except FileProblem as problem:
+        _record_refusal(request, record, problem.status, problem.code, received_size)
         raise _refused(problem) from None
+    except HTTPException as exc:
+        _record_refusal(request, record, exc.status_code)
+        raise
+    if record:
+        record(
+            "attachment",
+            stage="upload",
+            op="upload",
+            status="stored",
+            http_status=201,
+            by="server",
+            file_id=str(file_id),
+            input_type="image" if saved.kind == FileKind.IMAGE else "file",
+            media_type=saved.media_type if saved.media_type in FILE_TYPES else None,
+            size=saved.size,
+            received_size=received_size,
+        )
     return saved.view()
 
 

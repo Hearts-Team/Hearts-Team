@@ -6,11 +6,63 @@ Playground 상단의 **내 활동**에서 종료된 실행을 최신순으로 �
 | --- | --- | --- | --- |
 | 사용자가 한 일 확인 | 내 활동 · [목록과 삭제 API](interfaces.md#내-활동) | PostgreSQL · 저장 후 30일 | 종료 시각, 요청 출처, 실행 상태, 마지막 승인 상태, 고정 업무명과 도구별 결과 |
 | 팀이 병목과 배포 전후 변화 확인 | [기능별 병목](team-metrics.md) | SQLite · 한국 날짜 기준 90일 | 단계별 횟수, 시간, 실패, 토큰과 예상 비용의 합계. 실행이나 사람을 구분하지 않음 |
+| 개발자가 프롬프트, Skill, 플레이북, 코드를 개선 | [개선용 사용 기록](#개선용-사용-기록) | PostgreSQL · 기록 시각부터 30일 | 동의한 사용자의 요청, 모델 입력과 답, 도구 인자와 결과, 기기 명령, 결말의 원문 |
 | 담당자가 장애 분석 | CloudWatch Logs · `/hearts/dev/runtime` 그룹의 `api` 스트림 | CloudWatch Logs · 이벤트 시각부터 30일 | 실행·호출 관계, 단계, 소요 시간, 허용한 오류 코드, 모델 사용량 |
 
 활동 내역은 [완료된 실행의 미리보기](../app/runtime/activity.py)에서 정해진 값만 골라 만듭니다. 개발자 로그를 읽어 복원하지 않습니다. 업무명을 추가하려면 고정된 표시 이름인지 확인하고 `ActivityKind`에 등록합니다. 미등록 이름은 ‘도구’로 표시합니다. 사용자 입력이나 외부 서비스 응답에서 표시 이름을 만들지 마세요.
 
 새 대화는 화면을 비웁니다. 내 활동에서 항목을 삭제하면 그 항목만 없어집니다. [정보별 보관과 삭제 범위](privacy.md#내-활동)를 참고하세요.
+
+## 관리자 대시보드
+
+허용 목록의 관리자는 [Iris 대시보드](https://admin.heyiris.xyz/)에 [이메일로 인증](dashboard-access.md)합니다. 기존 Playground 키 관리자에게는 실행 설정에 바로가기가 보이며 대시보드 권한은 별도로 검증합니다. [전체 흐름과 검토 기준](dashboard-records.md)에서 경로와 단계별 병목을, [AWS 조회 설정](dashboard-aws.md)에서 수집량과 서버 상태를 확인합니다. 사용 기록에 동의하지 않은 실행도 팀 지표와 진단 이벤트에 포함될 수 있으므로 각 화면의 모집단을 확인하세요.
+
+## 개선용 사용 기록
+
+동의한 사용자의 실행을 요청부터 결말까지 원문으로 남깁니다. "어제 담기가 이상했다"는 말만으로 그 실행을 찾아, 모델이 무엇을 보고 무엇을 골랐는지 읽을 때 씁니다. [저장하는 코드](../app/runtime/run_records.py)는 진단 로그와 분리돼 있고 CloudWatch로 보내지 않습니다. `RUNTIME_DATABASE_URL`이 없는 서버와 Mock 실행에서는 남기지 않습니다.
+
+| `kind` | 남기는 때 | 볼 것 |
+| --- | --- | --- |
+| `request` | 실행이나 기기 작업 분류를 시작할 때 | 사용자가 한 말, 앞 대화 |
+| `model` | 모델에 한 번 보낼 때마다 | 입력, 답, 역할(`role`), 업무별 Skill(`skill`), 플레이북(`guide`), 모델, 오류 코드, 시간 |
+| `attachment` | 업로드, 모델 입력 준비, 전송 전 재검사 | 파일 ID, 형식, 크기, 거절·생략·잘림 이유. `included`는 입력 준비일 뿐 실제 전송 확인은 아님 |
+| `tool`, `refused` | 도구가 끝나거나 잘못된 인자를 거절할 때 | 호출 ID, 인자, 결과, 소요 시간 또는 거절 이유 |
+| `api` | 검색, 공공데이터, Hearts 일정, Google Calendar를 호출할 때 | 제공자, 동작, 소요 시간, 받은 HTTP 상태와 실패 이유. 재시도와 검증은 시도마다 한 행 |
+| `browser` | 워커에 보낸 동작, 응답, 종료 | 동작을 고른 주체, 대상 순번, 필터 전 링크와 조작 항목 수, 화면 상태나 실패 이유. 모델에 준 항목은 `model`에서 대조 |
+| `observation`, `command`, `receipt`, `refused` | 기기 화면을 받거나 명령을 발급·거절하고 결과를 받을 때 | 화면 순번과 항목 수, 제외한 동작 수, 선택 대상, 명령 ID, 기기 처리 결과와 다음 화면. 처리 성공과 목표 달성은 별개 |
+| `wait`, `decision` | 승인이나 질문을 기다리고 답을 받을 때 | 승인안, 질문, 사용자의 결정 |
+| `end` | 끝날 때 | 상태, 종료 주체(`by`), 이유(`reason`), 마지막 답. 근거가 없으면 주체는 `unknown` |
+| `note` | 개발자가 덧붙일 때 | 확인한 원인, 고친 PR |
+
+`skill`과 `guide`는 그 판단의 입력에 실제로 넣은 ID입니다. 한 실행에서도 화면마다 달라집니다. 배포한 버전은 `release`에 남습니다. 서버는 실패 원인을 판정하지 않습니다. `completed`여도 답이 틀릴 수 있으므로 원문을 읽고 `note`로 남기세요.
+
+```bash
+# 공용 서버. 비밀번호를 명령 기록에 남기지 않는다.
+export HEARTS_URL=https://<서버 주소> HEARTS_ADMIN_USER=<키 관리자>
+read -rs HEARTS_ADMIN_PASSWORD && export HEARTS_ADMIN_PASSWORD
+
+uv run --locked python -m tools.run_records find "바나나우유" --days 2
+uv run --locked python -m tools.run_records find --role mobile_plan --guide product/add --status failed
+uv run --locked python -m tools.run_records find --input-type image --feature chat
+uv run --locked python -m tools.run_records find --feature api --tool web_search --reason timeout
+uv run --locked python -m tools.run_records find --feature mobile --app org.example.shop
+uv run --locked python -m tools.run_records find --feature browser
+uv run --locked python -m tools.run_records find --request-key <연결 키>
+uv run --locked python -m tools.run_records find --file-id <파일 ID>
+uv run --locked python -m tools.run_records show <run_id>
+uv run --locked python -m tools.run_records show <run_id> --full   # 모델 입력 전체
+uv run --locked python -m tools.run_records note <run_id> "목록의 담기를 두고 상세 화면을 엶. PR #000에서 수정"
+```
+
+로컬 DB는 위 세 값 대신 `RUNTIME_DATABASE_URL`로 읽습니다. `find` 조건은 한 실행 안에서 각각 맞으면 됩니다. 예를 들어 `--reason timeout`은 실행이 성공했어도 도중에 시간 초과가 있었다면 찾습니다. `--status`는 실행의 마지막 상태만 봅니다.
+
+- 분류와 후속 실행의 ID는 다릅니다. 앱이 분류에 [같은 요청 ID](interfaces.md)를 보내야 `--request-key`로 함께 찾을 수 있습니다. 예전 기록이나 헤더가 없는 요청은 문장이나 시간으로 연결하지 않습니다.
+- 업로드는 별도 기록이라 `end`가 없습니다. 유효한 파일 ID가 있으면 `--file-id`로 첨부 실행과 함께 찾습니다. 파일을 읽지 못해 형식을 모르면 `file`로 표시합니다.
+- `show`는 같은 기록 구간에서 순번이 건너뛰면 누락 수를 표시합니다. 마지막 행이 빠졌거나 구간 전체가 없으면 개수를 알 수 없습니다. 종료 행이 없다고 실패한 것은 아닙니다.
+
+- 쓰기는 실행과 분리돼 있습니다. DB가 느리거나 멈추면 기록만 빠지고 실행은 계속됩니다. 서버가 강제로 종료되면 저장을 기다리던 마지막 기록이 없을 수 있습니다.
+- 비밀번호, 인증번호, 카드번호, 토큰처럼 [형식으로 알아볼 수 있는 값](../app/memory/extraction.py)은 가리고 이미지와 파일은 저장하지 않습니다. 이름, 메일, 주문 내용은 그대로 남습니다. 출력을 Git, PR, 다른 외부 서비스에 붙이지 마세요.
+- 동의, 철회, 열람 권한과 삭제는 [개인정보 처리 현황](privacy.md#개선용-사용-기록)을 따릅니다.
 
 ## 저장소를 분리한 이유
 
@@ -91,9 +143,15 @@ uv run --locked pytest -q -m 'not runtime_db' tests/runtime/test_logging.py --lo
 3. 같은 `call_id`로 시작과 종료를 짝짓고 `parent_call_id`로 상위 호출을 찾습니다. 승인 ID는 해당 도구의 상위 ID입니다. 단계형 도구는 `plan`, `action`, `verify`와 단계 번호 `step`을 남깁니다. 다음 동작을 정하는 모델 요청의 상위는 도구가 아니라 그 `plan`입니다. 재관찰은 `tool.reopened`입니다. 브라우저의 구체적인 중단 사유는 같은 상위 ID의 [browser_use 요약](development.md#브라우저-실행과-진단)에서 확인합니다.
 4. `duration_ms`와 `error_code`로 지연·실패 지점을 확인합니다. 도구 반환과 외부 반영 여부는 각각 `status`와 `tool_outcome`으로 구분합니다. 실행 중 프로세스가 강제로 종료되면 마지막 저장 이후 순번이 반복될 수 있습니다. 복원마다 새로 발급하는 `segment_id`와 시각을 함께 보세요. 종료 로그가 없으면 결과는 미확인입니다.
 
+[단계별 시간](team-metrics.md)에서 전화 결과(`phone_result_wait`), 기기 응답(`device_response_wait`), 웹 검색·공공데이터·캘린더 API 응답(`search_api_wait`, `public_api_wait`, `calendar_api_wait`), 실행 슬롯 재확보(`slot_reacquire_wait`) 대기를 구분합니다. 같은 `call_id`로 시작과 끝을 연결합니다. 대기 종료는 업무 성공을 보장하지 않습니다. API 대기 진단에는 URL, 검색어, 응답 내용이나 공공데이터 상세 도구명을 넣지 않습니다. 동의한 실행의 `api` 부가 기록은 기존 부모와 범위를 유지합니다. CloudWatch에서 새 단계를 보려면 서버와 별도로 배포하는 `deploy/runtime_logs.py`에도 해당 단계가 허용되어야 합니다.
+
+Android의 `decision_policy=7c`는 배정을 나타냅니다. 같은 실행의 API 진단 로그 `decision_7c.completed`는 조회 요청이나 계획을 실제로 판단한 기록이며 `decision_7c.stopped`는 연속 중복 조회나 단계를 구분할 수 없는 조회를 생략한 기록입니다. 도구 실행 횟수는 `tool` 단계로 확인합니다. 전송기 교체 전에는 새 단계가 CloudWatch에서 빠질 수 있습니다.
+
 `llm` 로그의 `attempt`는 같은 모델 판단 안의 전송 순번입니다. 예를 들어 첫 전송이 일시적인 429로 끝나면 `attempt=1`, `status=throttled`와 `OPENAI_THROTTLED` 또는 `BEDROCK_THROTTLED`가 남습니다. 상위 대화와 기억 판단은 이 요청을 자동으로 다시 보내지 않습니다. OpenAI의 결제 한도는 `OPENAI_QUOTA`로 구분합니다. 두 경우 모두 조각의 임시 사용량이나 0원을 기록하지 않고 토큰과 비용을 미확인으로 둡니다.
 
-503은 `MODEL_UNAVAILABLE`입니다. [메일·예약 알림](development.md#모델-장애-후-메일-처리)과 [브라우저 행동 계획·미리보기](development.md#브라우저-실행과-진단)에서는 같은 판단의 다음 `attempt`가 없습니다. 새 화면에서 계획하면 별도 `call_id`를 씁니다. [공통 분류](../app/core/throttling.py)에 대응하는 코드가 없는 실패는 `unknown`으로 기록합니다. 제공자의 오류 원문은 저장하지 않습니다.
+503은 `MODEL_UNAVAILABLE`입니다. [메일·예약 알림](development.md#모델-장애-후-메일-처리)과 [브라우저 행동 계획·미리보기](development.md#브라우저-실행과-진단)에서는 같은 판단의 다음 `attempt`가 없습니다. 새 화면에서 계획하면 별도 `call_id`를 씁니다. 제공자의 오류 원문은 저장하지 않습니다.
+
+모바일 탐색의 `task.failed`는 [등록한 종료 주체와 사유](../app/core/logging.py)를 `error_code`로 표시합니다. 예를 들어 `model_handoff`는 모델이 사용자에게 확인을 넘겼다는 뜻입니다. 이 코드만으로 직전 조작의 성공 여부를 판단할 수 없습니다. `device_receipt_unknown`은 기기가 직전 명령의 결과를 미확인으로 보고한 경우이고 `system_time_limit`은 탐색 시간 초과입니다. 등록한 종료 사유가 없으면 기존 [모델 오류 코드](../app/core/throttling.py)를 쓰고 둘 다 없으면 `unknown`을 유지합니다. 새 오류 코드를 허용하는 [호스트 전송기](development.md#공용-서버의-진단-로그-전송)를 API보다 먼저 설치해야 해당 행이 CloudWatch에 전달됩니다.
 
 종료 후 그래프나 종료 표시 삭제에 실패하면 `stage=cleanup`, `status=failed`, `error_code=CLEANUP_FAILED`가 남습니다. 예를 들어 `task.completed → cleanup.failed`는 답변이 완료됐지만 저장소 정리가 남았다는 뜻입니다. 다음 기동 때 종료 표시가 남아 있으면 정리만 다시 시도합니다. 이때도 실패하면 새 `segment_id`로 기록합니다. 종료 표시에는 업무 ID가 없어 재기동 후 정리 로그는 `task_id`에도 `run_id`를 사용합니다. 원래 실행은 `run_id`로 찾으세요.
 

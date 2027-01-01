@@ -5,9 +5,11 @@ import os
 from typing import Literal
 
 import httpx
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from app.core.http import direct_transport
+
+from ._api import ApiAttempt
 
 RESULT_LIMIT = 8
 EXCERPT_LIMIT = 1200
@@ -89,23 +91,36 @@ async def _request(selected: Provider, query: str) -> list[Result] | None:
         }
 
     try:
-        async with (
-            asyncio.timeout(6),
-            httpx.AsyncClient(transport=direct_transport(), trust_env=False) as client,
-        ):
-            response = await client.post(url, headers=headers, json=payload)
-            response.raise_for_status()
-            if selected == "tavily":
-                return _TavilyResponse.model_validate_json(response.content).results
-            results = _ExaResponse.model_validate_json(response.content).results
-            return [
-                Result(
-                    url=item.url,
-                    title=item.title,
-                    excerpt=" ".join(item.highlights or []),
-                    date=item.publishedDate,
-                )
-                for item in results
-            ]
+        with ApiAttempt(selected, "search") as attempt:
+            async with (
+                asyncio.timeout(6) as deadline,
+                httpx.AsyncClient(transport=direct_transport(), trust_env=False) as client,
+            ):
+                with attempt.response_wait(deadline):
+                    response = await client.post(url, headers=headers, json=payload)
+                    attempt.http_status = response.status_code
+                response.raise_for_status()
+                schema = _TavilyResponse if selected == "tavily" else _ExaResponse
+                try:
+                    parsed = schema.model_validate_json(response.content)
+                except ValidationError as exc:
+                    for error in exc.errors():
+                        data = error.get("input")
+                        if isinstance(data, dict) and "error" in data:
+                            attempt.reason = "provider_error"
+                            break
+                    raise
+                attempt.empty = not parsed.results
+                if isinstance(parsed, _TavilyResponse):
+                    return parsed.results
+                return [
+                    Result(
+                        url=item.url,
+                        title=item.title,
+                        excerpt=" ".join(item.highlights or []),
+                        date=item.publishedDate,
+                    )
+                    for item in parsed.results
+                ]
     except (TimeoutError, httpx.HTTPError, ValueError):
         return None

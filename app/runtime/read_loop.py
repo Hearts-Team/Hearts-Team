@@ -30,7 +30,7 @@ from app.core.bedrock_limiter import on_owner_loop
 from app.core.config import MAX_MODEL_CALLS, MAX_TOOL_CALLS, ModelRoutes
 
 from .completion import Fact
-from .graph import AgentRuntime
+from .graph import AgentRuntime, model_failure
 from .read_alternative import (
     AlternativePlan,
     AlternativeProposal,
@@ -39,6 +39,7 @@ from .read_alternative import (
 )
 from .read_choice import ReadChoice, choices_for
 from .read_decision import Basis, Proposal, ReadSnapshot, decide
+from .read_hybrid import HybridPlanning, Initial
 from .read_limits import ReadBudget, ReadLimits
 from .read_order import ReadStep, compile_steps, schedule, validate_options
 from .read_plan import (
@@ -56,13 +57,13 @@ from .read_plan import (
     select,
 )
 from .read_progress import Navigation, ReadProgress
-from .read_review import NoMatch, ReadCause, ReplanReview, review_reads
+from .read_review import ConflictingEvidence, NoMatch, ReadCause, ReplanReview, review_reads
 from .read_revision import ReadRevision, pending_descendants, resolve_routes
 from .state import AgentState
 from .steps import ToolDispatcher, add_leaf, validate_arguments
 from .trace import EventHandler, RunTrace
 
-Answer = Callable[[str], str | ReadValue | NoMatch | None]
+Answer = Callable[[str], str | ReadValue | NoMatch | ConflictingEvidence | None]
 
 
 @dataclass(frozen=True)
@@ -159,6 +160,7 @@ class _ReadAgent(AgentRuntime):
     """한 실행의 관찰과 목표만 보유한다. 기존 Run의 재개나 승인을 받지 않는다."""
 
     _reserve_answer_call = False
+    _supports_task_plans = False  # 조회 전용 그래프는 자체 계획과 원본 검증을 사용한다.
 
     def __init__(
         self, model, tools, goals, routes, max_model_calls, max_tool_calls, *, extra_tools=()
@@ -192,6 +194,7 @@ class _ReadAgent(AgentRuntime):
         self.facts: dict[str, Fact] = {}
         self.causes: dict[str, ReadCause] = {}
         self.unconfirmed: set[str] = set()
+        self.conflicts: set[str] = set()
         self.alternatives: dict[str, tuple[ReadCause, ...]] = {}
         self.finished: ReadSnapshot | None = None
         self.model_stop: str | None = None
@@ -340,7 +343,7 @@ class _ReadAgent(AgentRuntime):
 
     def _answer(
         self, ref: str, text: str, outcome: ToolOutcome | None
-    ) -> str | ReadValue | NoMatch | None:
+    ) -> str | ReadValue | NoMatch | ConflictingEvidence | None:
         goal = self.goals[ref]
         if outcome not in (ToolOutcome.SUCCEEDED, ToolOutcome.PARTIAL):
             return None
@@ -357,6 +360,7 @@ class _ReadAgent(AgentRuntime):
         return values.pop() if len(values) == 1 else None
 
     def _block(self, ref: str, cause: ReadCause, message: str, status: Fact = "missing") -> None:
+        self.conflicts.discard(ref)
         self.verified.pop(ref, None)
         self.proof_checks.pop(ref, None)
         self.values.pop(ref, None)
@@ -376,6 +380,15 @@ class _ReadAgent(AgentRuntime):
             self._block(
                 ref, ReadCause.VALIDATION_FAILED, "조회 결과를 검증하지 못했습니다.", "unknown"
             )
+            return
+        if isinstance(value, ConflictingEvidence) and outcome is ToolOutcome.SUCCEEDED:
+            self._block(
+                ref,
+                ReadCause.INSUFFICIENT_EVIDENCE,
+                "자료가 서로 달라 확인하지 못했습니다.",
+                "failed",
+            )
+            self.conflicts.add(ref)
             return
         if isinstance(value, NoMatch) and outcome is ToolOutcome.SUCCEEDED:
             self._block(ref, ReadCause.NO_MATCH, "조건에 맞는 결과가 없습니다.", "failed")
@@ -630,6 +643,7 @@ class _RequestAgent(_ReadAgent):
         self.issued: set[str] = set()
         self.versions: dict[str, int | None] = {}
         self.plan_ids: set[str] = set()
+        self.hybrid = HybridPlanning() if routes and routes.llm_gateway == "hybrid" else None
         self.alternative_request: AlternativeRequest | None = None
         self.alternative: AlternativeProposal | None = None
         self.revision: ReadRevision | None = None
@@ -1075,6 +1089,8 @@ class _RequestAgent(_ReadAgent):
             self.stop_cause = cause
             self.model_stop = _STOP_MESSAGES.get(cause, "조회 범위가 바뀌었습니다.")
             return {"model_calls": trace.model_calls}
+        if self.hybrid:
+            return await self._hybrid_plan(state, trace)
         repair = self.repair_scope is not None
         if repair:
             if not self._current(trace.task):
@@ -1111,6 +1127,34 @@ class _RequestAgent(_ReadAgent):
             self.stop_cause = ReadCause.INVALID_PLAN
             self.model_stop = "조회 목표와 범위를 확인하지 못했습니다."
         return result
+
+    async def _hybrid_plan(
+        self, state: AgentState, trace: RunTrace, request: AlternativeRequest | None = None
+    ) -> dict:
+        try:
+            result = await self.hybrid.decide(self, trace, state, request)
+            if isinstance(result, Initial):
+                if result.ambiguous:
+                    self._reconsider(state, trace, ambiguous=True)
+                else:
+                    self.accept(trace, result.plan)
+                    self.hybrid.remember(self, result)
+            else:
+                self.alternative = result
+        except Exception as exc:
+            # 혼합 계획은 본문을 잘라 쓰거나 교정·다른 모델로 다시 요청하지 않는다.
+            trace.raise_if_stopped()
+            self.stop_cause = (
+                self.stop_cause
+                or self.budget.blocker(trace)
+                or (
+                    ReadCause.INVALID_PLAN
+                    if isinstance(exc, ValueError)
+                    else ReadCause.MODEL_STOPPED
+                )
+            )
+            self.model_stop = model_failure(exc, "조회 계획을 확인하지 못했습니다.")
+        return {"model_calls": trace.model_calls}
 
     def _can_plan(self, trace: RunTrace) -> bool:
         counts = AgentState(messages=[], model_calls=trace.model_calls, tool_calls=trace.tool_calls)
@@ -1198,6 +1242,12 @@ class _RequestAgent(_ReadAgent):
         request = self.alternative_request = AlternativeRequest(basis, tuple(targets))
         if not self._alternative_current(trace):
             return {}
+        if self.hybrid and (self.conflicts or self.hybrid.consumed):
+            if not self.hybrid.eligible(self, request):
+                self.stop_cause = ReadCause.NO_ALTERNATIVE
+                return {}
+            self.budget.replans += 1
+            return await self._hybrid_plan(state, trace, request)
         self.budget.replans += 1
         # 원 그래프의 역할 선택, 송신 가드, 종료 사유 검사와 집계를 유지한다.
         # 이전 모델 응답과 도구 본문은 포함하지 않는다. 반환된 호출은 실행 큐에 넣지 않는다.
@@ -1335,6 +1385,7 @@ class _RequestAgent(_ReadAgent):
                 self.alternatives.pop(target.ref, None)
         self.selected = options
         for ref in changed:
+            self.conflicts.discard(ref)
             self.goals[ref] = options[ref].goal
             self.unavailable.pop(ref, None)
             self.causes.pop(ref, None)
