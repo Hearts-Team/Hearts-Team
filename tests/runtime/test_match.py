@@ -15,7 +15,7 @@ from app.memory.match_store import Match, MatchStore
 from app.memory.store import MemoryStore
 from app.playground import scope_for
 from app.runtime import match
-from app.runtime.match_voice import Interview
+from app.runtime.match_voice import Interview, initial_input
 
 from .api_helpers import shared_client
 from .test_live_voice import offer
@@ -59,6 +59,20 @@ def test_only_exact_non_sensitive_user_evidence():
     assert blocked("인증번호 123456")
     assert not blocked(ANSWER)
     assert "10분" in script("moonhalo", "ko", 600)
+
+
+def test_greeting_uses_selected_language_and_resume_keeps_evidence_unprivileged():
+    state = Match(request_id=uuid4(), agent="moonhalo", language="en", mode="voice", deadline=600)
+    (greeting,) = initial_input(state)
+    assert greeting["role"] == "developer"
+    assert "Moon Halo" in greeting["content"][0]["text"]
+    state.draft = grounded(Draft(), "", ANSWER, composition(candidate()))
+    user, resume = initial_input(state)
+    assert user == {"role": "user", "content": [{"type": "input_text", "text": "수채화"}]}
+    assert resume["role"] == "developer"
+    assert "Resume" in resume["content"][0]["text"]
+    assert "수채화" not in resume["content"][0]["text"]
+    assert "Moon Halo" not in resume["content"][0]["text"]
 
 
 def test_names_alone_and_fragment_boundaries():
@@ -204,6 +218,10 @@ def test_webrtc_wire_to_prepared_review(service, transport, monkeypatch, platfor
     assert stored(client, scope).draft.facts[0].quote == "수채화"
     assert transport.requests[0]["session"]["store"] is False
     assert transport.requests[0]["session"]["model"] == "gpt-live-1.2"
+    (greeting,) = transport.requests[0]["session"]["input"]
+    assert greeting["role"] == "developer"
+    assert "반가워요, 귤이에요" in greeting["content"][0]["text"]
+    assert not any(e["type"] == "session.commentary.append" for e in transport.sent)
     assert any(e["type"] == "session.close" for e in transport.sent)
 
 
