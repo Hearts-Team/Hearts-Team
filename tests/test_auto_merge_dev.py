@@ -166,7 +166,7 @@ def test_wrong_source_or_old_attempt_cannot_merge(change):
 
 @pytest.mark.parametrize(
     "name",
-    ["CI plan", "check", "Docker", "Gitleaks", "Memory DB", "Runtime DB", "Playground UI", "Door"],
+    sorted(merge.CHECKS | {"CI plan", "Door"}),
 )
 def test_every_required_job_must_pass_in_the_same_attempt(name):
     gh = GitHub()
@@ -175,6 +175,22 @@ def test_every_required_job_must_pass_in_the_same_attempt(name):
         job["conclusion"] = outcome
         merge.auto_merge(gh.ci, gh.api)
     job.update(conclusion="success", run_attempt=1)
+    merge.auto_merge(gh.ci, gh.api)
+    assert not gh.writes
+
+
+def test_pre_sharding_pr_missing_new_shards_cannot_auto_merge():
+    new_shards = {
+        "Check core",
+        "Check runtime",
+        "Runtime Queue DB",
+        "Browser Agent UI",
+        "Browser Orders UI",
+    }
+    assert new_shards | {"check"} <= merge.CHECKS
+    gh = GitHub()
+    for name in new_shards:
+        gh.jobs.pop(name)
     merge.auto_merge(gh.ci, gh.api)
     assert not gh.writes
 
