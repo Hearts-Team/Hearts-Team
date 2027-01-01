@@ -589,7 +589,7 @@ Playground의 **전송 방식**은 Runtime, Agent Loop, Gateway 선택과 독립
 
 - 웹 전용 `/runs/ws`에서 [hearts.v1](../app/websocket_v1/README.md)로 연결합니다. `hello` 뒤에 실행 ID와 구독 ID로 `subscribe`하면 새 화면의 현재 상태(`sync`)를 받고, 이후 `event`로 변경을 알립니다. 여러 변경이 알림 하나에 합쳐질 수 있습니다.
 - 일반 구독과 양방향은 알림을 받으면 `GET /runs/{run_id}/timeline?after=0`에서 현재 화면과 공개 추적을 읽습니다. 이후 `after`에는 마지막으로 표시한 AgentEvent의 `sequence`를 넣습니다.
-- **상세 수신**은 `sync`와 `event`의 `timeline.view`에서 진행 상태, 질문·승인 카드와 최종 답변을 읽습니다. `timeline.events`는 첫 화면에 기존 공개 추적을 모두 담고, 이후에는 새 추적만 담습니다. 정상 구독 중에는 명령 접수 뒤에도 실행 화면을 HTTP로 다시 읽지 않습니다. 새로고침 복원, 사용자가 직접 여는 JSON, 브라우저 미리보기와 통화 등 별도 조회는 기존 HTTP를 유지합니다.
+- **상세 수신**은 `sync`와 `event`의 `timeline.view`에서 진행 상태, 질문·승인 카드와 최종 답변을 읽습니다. `timeline.events`는 첫 화면에 기존 공개 추적을 모두 담고, 이후에는 새 추적만 담습니다. 정상 구독 중에는 명령 접수 뒤에도 실행 화면을 HTTP로 다시 읽지 않습니다. 실행 기록 JSON은 이미 받은 추적과 조회 결과를 표시합니다. 새로고침 복원, 브라우저 미리보기와 통화 등 별도 조회는 기존 HTTP를 유지합니다.
 - 화면을 갱신한 뒤 보내는 `applied.seq`는 구독 안의 알림 번호입니다. AgentEvent의 `sequence` 및 SSE의 `Last-Event-ID`와 구별합니다.
 - 같은 탭을 새로고침하면 저장된 실행 ID를 먼저 조회하고 새 구독으로 이어봅니다. 연결이나 동기화가 실패하면 화면에 알리고 동일한 실행의 SSE로 전환합니다. 실행이나 명령을 다시 보내지 않습니다. HTTP로 종료 결과를 이미 받았다면 마지막 추적을 최대 3초 기다린 뒤 결과를 표시합니다. 기존 루프와 7c의 서버 재시작 시 복구 범위는 각각 유지됩니다.
 - 웹·관리자 구독은 각각 `/runs/ws`와 `/admin/runs/ws`에서만 허용합니다. 앱의 API 키를 받지 않습니다. [Nginx 예시](../deploy/playground.nginx.conf.example)의 전용 경로만 Upgrade를 전달합니다. 호스트 설정을 별도로 반영하고 `nginx -t` 성공 후 다시 읽습니다.
