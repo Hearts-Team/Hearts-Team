@@ -9,11 +9,11 @@ import time
 from tools.ci_reuse import CHECKS, SELECTIVE_CHECKS, SHA, successful_step
 from tools.pr_body import door
 
-REPO = "Hearts-Team/Hearts-Team"
+REPO = "Hearts-Team/Iris-Server"
 AUTHOR_ID = 164273330  # kimhyungwang. 워크플로를 실행하거나 재시도한 사람이 아니라 PR 작성자.
 PR_QUERY = """
 query($number: Int!) {
-  repository(owner: "Hearts-Team", name: "Hearts-Team") {
+  repository(owner: "Hearts-Team", name: "Iris-Server") {
     pullRequest(number: $number) {
       state isDraft body baseRefName baseRefOid headRefOid headRefName
       author { ... on User { databaseId } }

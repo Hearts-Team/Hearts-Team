@@ -1,6 +1,9 @@
 """GitHub API 대역으로 PR 검사부터 배포 요청까지의 쓰기 횟수와 대상을 확인한다."""
 
+import json
+import runpy
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -126,6 +129,8 @@ def test_either_check_can_finish_last_and_duplicate_events_do_not_redeploy(first
         {"baseRefOid": MERGED},
         {"headRefOid": MERGED},
         {"headRepository": {"nameWithOwner": "fork/repo"}},
+        {"headRepository": {"nameWithOwner": "Hearts-Team/Hearts-Team"}},
+        {"headRepository": None},
         {"headRefName": "other"},
         {"body": "**Door:** one-way"},
         {"body": ""},
@@ -158,6 +163,8 @@ def test_ineligible_pr_never_writes_even_if_author_of_event_is_allowed(change):
         {"id": 99},
         {"conclusion": "failure"},
         {"head_repository": {"full_name": "fork/repo"}},
+        {"head_repository": {"full_name": "Hearts-Team/Hearts-Team"}},
+        {"head_repository": {"full_name": "kimhyungwang/Iris-Server"}},
     ],
 )
 def test_wrong_source_or_old_attempt_cannot_merge(change):
@@ -391,3 +398,76 @@ def test_automation_uses_default_branch_and_stale_dispatch_stops_before_deploy()
         "${{ github.event.pull_request.base.sha || github.event.before }}"
     )
     assert "needs.plan.result == 'success'" in ci["jobs"]["deploy"]["if"]
+
+
+def test_repo_name_matches_iris_server_across_workflow_query_api_and_main(tmp_path, monkeypatch):
+    assert merge.REPO == "Hearts-Team/Iris-Server"
+    assert 'repository(owner: "Hearts-Team", name: "Iris-Server")' in merge.PR_QUERY
+    assert "Hearts-Team/Hearts-Team" not in merge.PR_QUERY
+    assert 'name: "Hearts-Team"' not in merge.PR_QUERY
+
+    auto = yaml.safe_load((WORKFLOWS / "auto-merge-dev.yml").read_text(encoding="utf-8"))
+    merge_if = " ".join(auto["jobs"]["merge"]["if"].split())
+    assert "github.repository == 'Hearts-Team/Iris-Server'" in merge_if
+    assert "github.event.workflow_run.head_repository.full_name == github.repository" in merge_if
+    assert "Hearts-Team/Hearts-Team" not in merge_if
+
+    # _latest_jobs도 구 저장소명·포크 실행을 차단한다.
+    for bad_repo in ("Hearts-Team/Hearts-Team", "fork/repo"):
+        gh = GitHub()
+        stale_run = {**gh.ci, "head_repository": {"full_name": bad_repo}}
+
+        def bad_api(path, *args, run=stale_run, base=gh):
+            if path.startswith("actions/workflows/ci.yml/runs?"):
+                return {"workflow_runs": [run]}
+            return base.api(path, *args)
+
+        merge.auto_merge(gh.ci, bad_api)
+        assert not gh.writes
+
+    # api()는 REST 호출에 repos/Hearts-Team/Iris-Server/를 붙이고 graphql은 그대로 전달한다.
+    calls = []
+
+    def fake_run(cmd, **_kwargs):
+        calls.append(cmd)
+        return SimpleNamespace(stdout='{"ok": true}')
+
+    monkeypatch.setattr(merge.subprocess, "run", fake_run)
+    assert merge.api("pulls/7/merge", "-X", "PUT") == {"ok": True}
+    assert merge.api("graphql", "-f", f"query={merge.PR_QUERY}", "-F", "number=7") == {"ok": True}
+    assert calls[0] == [
+        "gh",
+        "api",
+        "repos/Hearts-Team/Iris-Server/pulls/7/merge",
+        "-X",
+        "PUT",
+    ]
+    assert calls[1][:4] == ["gh", "api", "graphql", "-f"]
+    assert 'repository(owner: "Hearts-Team", name: "Iris-Server")' in calls[1][4]
+
+    # __main__ 진입점도 GITHUB_EVENT_PATH의 workflow_run을 읽어 Hearts-Team/Iris-Server로 실행한다.
+    gh = GitHub()
+    event_file = tmp_path / "event.json"
+    event_file.write_text(json.dumps({"workflow_run": gh.ci}), encoding="utf-8")
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event_file))
+    rest_prefix = "repos/Hearts-Team/Iris-Server/"
+    main_calls = []
+
+    def main_fake_run(cmd, **_kwargs):
+        main_calls.append(cmd)
+        endpoint = cmd[2]
+        if endpoint == "graphql":
+            data = gh.api("graphql", *cmd[3:])
+        else:
+            assert endpoint.startswith(rest_prefix)
+            data = gh.api(endpoint.removeprefix(rest_prefix), *cmd[3:])
+        return SimpleNamespace(stdout="" if data is None else json.dumps(data))
+
+    monkeypatch.setattr(merge.subprocess, "run", main_fake_run)
+    runpy.run_path(str(Path(merge.__file__)), run_name="__main__")
+    assert any(cmd[2] == "repos/Hearts-Team/Iris-Server/pulls/7/merge" for cmd in main_calls)
+    assert any(
+        cmd[2] == "repos/Hearts-Team/Iris-Server/actions/workflows/ci.yml/dispatches"
+        for cmd in main_calls
+    )
+    assert len(gh.writes) == 2

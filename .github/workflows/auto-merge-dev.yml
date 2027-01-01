@@ -10,7 +10,7 @@ permissions: {}
 jobs:
   merge:
     if: >-
-      github.repository == 'Hearts-Team/Hearts-Team' && github.ref == 'refs/heads/dev' &&
+      github.repository == 'Hearts-Team/Iris-Server' && github.ref == 'refs/heads/dev' &&
       github.event.workflow_run.event == 'pull_request' &&
       github.event.workflow_run.head_repository.full_name == github.repository &&
       github.event.workflow_run.conclusion == 'success' && vars.AWS_DEPLOY_ROLE_ARN != ''
