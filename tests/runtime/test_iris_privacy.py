@@ -13,6 +13,7 @@ from sqlalchemy import create_engine
 
 from app.core.developer_keys import issue
 from app.integration.gmail_mail import GmailMail, RecentMail
+from app.interaction import ai_consent
 from app.playground import scope_for
 
 from .api_helpers import login, shared_client, web
@@ -69,6 +70,13 @@ def test_erasure_and_reports(proxy, monkeypatch):
     message = body()
     with shared_client(proxy) as client:
         login(client, {"api_key": b.api_key})
+        for token in (a, other):
+            response = client.put(
+                "/api/runs/ai-consent",
+                headers=key(token),
+                json={"agreed": True, "version": ai_consent.VERSION, "revision": 0},
+            )
+            assert response.raise_for_status().json()["agreed"]
         first = client.post(REPORT, headers=key(a), json=message)
         assert first.status_code == 200, first.text
         assert client.post(REPORT, headers=key(b), json=message).json() == first.json()
@@ -108,6 +116,10 @@ def test_erasure_and_reports(proxy, monkeypatch):
         client.app.state.gmail_mail = mail
         assert client.delete(DELETE, headers=key(a) | CONFIRM).status_code == 204
         kept = scope_for("api", two)
+        assert conn.execute(
+            "SELECT prefix FROM runtime.store WHERE prefix LIKE 'ai_consent.%'"
+        ).fetchall() == [(ai_consent.prefix(kept),)]
+        assert client.get("/api/runs/ai-consent", headers=key(other)).json()["agreed"]
         assert list(mail._recent) == [(kept.user_id, kept.assistant_id)]
         assert client.get("/api/config", headers=key(a)).status_code == 401
         assert client.get("/api/config", headers=key(b)).status_code == 401

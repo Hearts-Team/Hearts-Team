@@ -10,7 +10,7 @@ import pytest
 from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage
 
 from app.contracts.mobile_use import MobileOffer
-from app.interaction import account, mobile_use
+from app.interaction import account, ai_consent, mobile_use
 from app.runtime import mobile, router, run_records, runs
 from app.runtime.demo import DemoModel
 from app.runtime.run_records import masked, snapshot
@@ -483,10 +483,13 @@ def test_account_erasure_removes_records_and_consent(reopen, monkeypatch):
         async with reopen() as storage:
             owner, run_id = new_scope(), uuid4()
             await storage.records.decide(owner, True)
+            choice = ai_consent.Choice(version=ai_consent.VERSION, revision=0, agreed=True)
+            assert (await ai_consent.state(storage.store, owner, choice)).agreed
             storage.records.bind(owner, run_id)("request", message="합성 요청")
             assert len(await rows(storage, run_id)) == 1
             async with storage.store.conn.connection() as conn, conn.transaction():
                 await account.erase_scope(conn, owner)
+            assert (await ai_consent.state(storage.store, owner)).revision == 0
             # 탈퇴 뒤에 도착한 원문도 남지 않는다.
             storage.records.bind(owner, run_id)("end", status="completed")
             assert await rows(storage, run_id) == []
