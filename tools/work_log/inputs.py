@@ -8,7 +8,7 @@ from collections.abc import Iterable
 from hashlib import sha256
 from uuid import UUID
 
-from tools.ci_reuse import CHECKS, SHA
+from tools.ci_reuse import CHECKS, SELECTIVE_CHECKS, SHA
 from tools.memory_lab.efficiency import _count, _sum
 
 # app.core.logging은 외부 패키지가 필요하다. python -S로 실행하므로 값을 따로 둔다.
@@ -40,6 +40,7 @@ _AGENT_COUNTS = {
     "ledger_requests",
 }
 _REQUIRED_CHECKS = {("Backend CI", name) for name in CHECKS} | {("PR body", "Door")}
+_SELECTIVE_CHECKS = {("Backend CI", name) for name in SELECTIVE_CHECKS.values()}
 _FAILED = {"FAILURE", "TIMED_OUT", "CANCELLED", "STARTUP_FAILURE", "ACTION_REQUIRED"}
 
 
@@ -257,8 +258,17 @@ def _check_state(run: dict) -> str:
     return "fail" if conclusion in _FAILED else "pending"
 
 
+def _selective_state(run: dict) -> str:
+    conclusion = run.get("conclusion")
+    if run.get("status") != "COMPLETED" or not isinstance(conclusion, str):
+        return "pending"
+    if conclusion in ("SUCCESS", "SKIPPED"):
+        return "pass"
+    return "fail" if conclusion in _FAILED else "pending"
+
+
 def pull_request(source: dict) -> dict:
-    """현재 head의 변경량과 필수 검사 결과만 남긴다. 빠진 검사는 통과로 보지 않는다."""
+    """현재 head의 변경량과 필수·선택 검사 결과만 남긴다. 빠진 필수 검사는 통과로 보지 않는다."""
     head = _object(source).get("headRefOid")
     if not isinstance(head, str) or not re.fullmatch(SHA, head):
         raise ValueError("invalid_head")
@@ -277,6 +287,12 @@ def pull_request(source: dict) -> dict:
             # 다시 실행해 통과하거나 대기 중이어도 같은 커밋에서 본 실패는 남긴다.
             state = _check_state(check)
             checks[key] = _worst((checks.get(key, state), state))
+        elif key in _SELECTIVE_CHECKS:
+            state = _selective_state(check)
+            checks[key] = _worst((checks.get(key, state), state))
+    states = [checks.get(key, "pending") for key in _REQUIRED_CHECKS] + [
+        state for key, state in checks.items() if key in _SELECTIVE_CHECKS
+    ]
     return {
         "kind": "pr",
         "pr": _required(source.get("number"), 1),
@@ -284,5 +300,5 @@ def pull_request(source: dict) -> dict:
         "changed_files": _required(source.get("changedFiles")),
         "additions": _required(source.get("additions")),
         "deletions": _required(source.get("deletions")),
-        "ci": _worst(checks.get(key, "pending") for key in _REQUIRED_CHECKS),
+        "ci": _worst(states),
     }

@@ -39,7 +39,9 @@ class GitHub:
     def __init__(self):
         self.ci = run_info("ci.yml", 1)
         self.body = run_info("pr-body.yml", 2)
-        self.jobs = {name: passed(name) for name in merge.CHECKS}
+        self.jobs = {
+            name: passed(name) for name in (*merge.CHECKS, *merge.SELECTIVE_CHECKS.values())
+        }
         self.jobs["CI plan"] = passed("CI plan", f"PR #7 into dev at {TESTED}")
         self.door = passed("Door", f"PR #7 into dev at {HEAD}")
         self.commit = {
@@ -187,7 +189,8 @@ def test_pre_sharding_pr_missing_new_shards_cannot_auto_merge():
         "Browser Agent UI",
         "Browser Orders UI",
     }
-    assert new_shards | {"check"} <= merge.CHECKS
+    assert {"check", "Check core", "Check runtime", "Gitleaks", "Docker"} == merge.CHECKS
+    assert len(merge.SELECTIVE_CHECKS) == 7
     gh = GitHub()
     for name in new_shards:
         gh.jobs.pop(name)
@@ -232,6 +235,19 @@ def test_recheck_the_pr_and_the_ci_after_waiting(monkeypatch):
     merge.auto_merge(gh.ci, gh.api)
     assert not gh.writes
 
+    # 대기 중 선택 잡 하나가 실패나 진행 중으로 바뀌면 재검사에서 자동 머지를 중단한다.
+    for bad in ("failure", None):
+        gh2 = GitHub()
+        gh2.commit["statusCheckRollup"]["state"] = "PENDING"
+
+        def turn_bad(_, outcome=bad, target=gh2):
+            target.commit["statusCheckRollup"]["state"] = "SUCCESS"
+            target.jobs["Memory DB"]["conclusion"] = outcome
+
+        monkeypatch.setattr(merge.time, "sleep", turn_bad)
+        merge.auto_merge(gh2.ci, gh2.api)
+        assert not gh2.writes
+
 
 @pytest.mark.parametrize("new_review", [True, False])
 def test_late_verdict_rechecks_reviews_after_the_last_ci_read(monkeypatch, new_review):
@@ -265,10 +281,11 @@ def test_rejected_merge_never_dispatches():
     assert len(gh.writes) == 1
 
 
-def test_booking_phone_db_skipped_allows_auto_merge_but_failure_blocks_it():
+@pytest.mark.parametrize("name", sorted(merge.SELECTIVE_CHECKS.values()))
+def test_selective_job_skipped_allows_auto_merge_but_bad_stale_or_missing_blocks_it(name):
     gh = GitHub()
-    gh.jobs["Booking Phone DB"] = {
-        "name": "Booking Phone DB",
+    gh.jobs[name] = {
+        "name": name,
         "run_attempt": 2,
         "conclusion": "skipped",
         "steps": [],
@@ -276,17 +293,35 @@ def test_booking_phone_db_skipped_allows_auto_merge_but_failure_blocks_it():
     merge.auto_merge(gh.ci, gh.api)
     assert len(gh.writes) == 2
 
-    failed = GitHub()
-    failed.jobs["Booking Phone DB"] = {
-        "name": "Booking Phone DB",
-        "run_attempt": 2,
-        "conclusion": "failure",
-        "steps": [],
-    }
-    failed.ci["conclusion"] = "failure"
-    failed.commit["statusCheckRollup"]["state"] = "FAILURE"
-    merge.auto_merge(failed.ci, failed.api)
-    assert not failed.writes
+    # 워크플로 conclusion이 success로 보이더라도 개별 선택 잡의 비정상 결론·구 회차·누락은 모두 차단한다.
+    for bad in ("failure", "cancelled", "timed_out", None):
+        blocked = GitHub()
+        blocked.jobs[name]["conclusion"] = bad
+        merge.auto_merge(blocked.ci, blocked.api)
+        assert not blocked.writes
+
+    stale = GitHub()
+    stale.jobs[name].update(conclusion="success", run_attempt=1)
+    merge.auto_merge(stale.ci, stale.api)
+    assert not stale.writes
+
+    missing = GitHub()
+    missing.jobs.pop(name)
+    merge.auto_merge(missing.ci, missing.api)
+    assert not missing.writes
+
+
+def test_all_seven_selective_jobs_skipped_simultaneously_allows_auto_merge():
+    gh = GitHub()
+    for name in merge.SELECTIVE_CHECKS.values():
+        gh.jobs[name] = {
+            "name": name,
+            "run_attempt": 2,
+            "conclusion": "skipped",
+            "steps": [],
+        }
+    merge.auto_merge(gh.ci, gh.api)
+    assert len(gh.writes) == 2
 
 
 @pytest.mark.parametrize("path", ["pulls/7/merge", "actions/workflows/ci.yml/dispatches"])
