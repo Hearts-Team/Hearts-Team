@@ -75,18 +75,18 @@ uv run --locked pytest -q tests/runtime/test_routing.py::test_auto_role_override
 
 Runtime 테스트에 필요한 [공통 픽스처](../tests/runtime/conftest.py)는 테스트 함수의 인자로 받습니다. 여러 파일에서 쓰는 준비 코드는 [가상 도구와 모델](../tests/runtime/run_helpers.py), [HTTP 요청과 응답](../tests/runtime/api_helpers.py), [OpenAI 응답 대역](../tests/runtime/openai_helpers.py), [강제 종료 시험 서버](../tests/runtime/crash_server.py)에서 가져옵니다.
 
-PostgreSQL이 필요한 시험은 `db test`로 실행합니다. `--workers N`을 붙이면 독립된 PostgreSQL을 N개 켜고 시험을 나눠 동시에 실행합니다.
+PostgreSQL이 필요한 시험은 `db test`로 실행합니다. `--workers N`을 붙이면 일회용 PostgreSQL 컨테이너 하나를 켜고 그 안에 작업자별 독립 DB와 역할을 N개 만들어 시험을 나눠 동시에 실행합니다.
 
 ```bash
 uv run --locked python -m tools.memory_lab db test --workers 4 -- -m runtime_db tests/runtime
 uv run --locked python -m tools.memory_lab db test --workers 4 -- -m "memory_db or proactivity_db" tests/memory tests/proactivity tests/integration/test_connections.py
 ```
 
-- `--workers`는 `--` 앞에 적습니다. DB마다 메모리를 쓰므로 기본값은 1입니다. 메모리에 여유가 있을 때만 늘립니다.
+- `--workers`는 `--` 앞에 적습니다. 작업자마다 연결과 메모리를 쓰므로 기본값은 1입니다. 여유가 있을 때만 늘립니다.
 - 결과를 남기려면 `--` 뒤에 `--junitxml=경로`를 붙입니다. 보고서 저장 여부와 관계없이 시험을 하나도 실행하지 않거나 수집·실행 중 건너뛴 시험이 있으면 명령이 실패합니다.
-- 작업자마다 자기 DB만 쓰므로 서로의 기록을 읽거나 지우지 않습니다. 작업자가 도중에 죽으면 새로 띄우지 않고 실패로 끝냅니다.
-- Proactivity는 같은 작업자의 PostgreSQL에 DB를 따로 만듭니다. 이 DB에서만 시험마다 스키마를 만들고 지웁니다. 기억 재시작 시험은 이전 실행을 복구하지 않도록 확인된 일회용 기억 DB를 먼저 비웁니다.
-- 끝나거나 중단되면 켠 DB를 모두 지웁니다. 지우지 못한 DB는 각각 `db down --state` 명령으로 안내합니다.
+- 작업자마다 자기 전용 DB와 역할만 쓰므로 서로의 기록을 읽거나 지우지 않습니다. 작업자가 도중에 죽으면 새로 띄우지 않고 실패로 끝냅니다.
+- Proactivity는 같은 PostgreSQL 컨테이너 안에 작업자별 전용 DB를 따로 만듭니다. 이 DB에서만 시험마다 스키마를 만들고 지웁니다. 기억 재시작 시험은 이전 실행을 복구하지 않도록 확인된 일회용 기억 DB를 먼저 비웁니다.
+- 끝나거나 중단되면 켠 컨테이너와 볼륨을 지웁니다. 지우지 못한 DB는 `db down --state` 명령으로 안내합니다.
 - 시험이 끝나면 지우는 DB라서 디스크 기록을 기다리지 않게 설정합니다. `db up`과 Playground의 DB에는 적용하지 않습니다.
 
 전체 회귀 검사, Ruff 전체 검사, PostgreSQL 통합·백업 복원, 브라우저 검사와 Docker 빌드는 [Backend CI](../.github/workflows/ci.yml)에 맡깁니다. 실패를 재현할 때는 실패한 사례부터 실행합니다.
