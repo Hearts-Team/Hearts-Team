@@ -259,7 +259,7 @@ class Commands(Submissions):
                     if statement.strip():
                         await cur.execute(statement)
 
-    async def _submit(self, scope, producer, key, request: Request, due, *, intake=None):
+    async def _submit(self, scope, producer, key, request: Request, due, *, intake=None, save=None):
         body = request.model_dump(mode="json")
         body["after"] = sorted(set(body["after"]))
         if request.start_before:
@@ -282,6 +282,9 @@ class Commands(Submissions):
                 admission = receipts.Admission(scope, "request", UUID(key), intake)
                 await admission.check(cur, existing, request)
             if existing:
+                if save is not None:
+                    # 기존 접수에는 원 대기를 다시 소비하지 않는다. 원 거래를 조회해야 한다.
+                    raise Rejected(409, "KEY_CONFLICT")
                 receipts.require_current(self, scope, existing)
                 if existing.pop("request") != body:
                     raise Rejected(409, "KEY_CONFLICT")
@@ -303,6 +306,9 @@ class Commands(Submissions):
             if producer != Producer.DIRECT:
                 return await submit()
             result = await admission.apply(cur, submit)
+            if save is not None and isinstance(result, Receipt):
+                # 서버가 검증한 대기 입력만 같은 거래로 확정한다. 이 안에서 외부 호출은 하지 않는다.
+                await save(cur, result.run_id)
         if isinstance(result, Rejected):
             raise result
         return result

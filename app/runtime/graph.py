@@ -554,6 +554,46 @@ class AgentRuntime:
         graph_input: AgentState | Command | None = initial_state
         saved = await self.graph.aget_state(config)
         trace.raise_if_stopped()
+        if trace.restored_turn:
+            # 미배정 7a 후속만 원 중단으로 연결한다. 그래프가 사라졌거나 이미 진행했으면
+            # 대화를 처음부터 시작하거나 다른 대기에 같은 결정을 적용하지 않는다.
+            node, field = ("clarify", "clarification") if answer else ("approve", "approval")
+            if (
+                saved.next != (node,)
+                or len(saved.tasks) != 1
+                or saved.tasks[0].name != node
+                or saved.tasks[0].error is not None
+                or saved.tasks[0].result is not None
+                or len(saved.interrupts) != 1
+                or saved.tasks[0].interrupts != saved.interrupts
+                or not saved.interrupts[0].id
+                or saved.values.get("failure")
+                or saved.config["configurable"]["thread_id"] != str(trace.run_id)
+                or saved.interrupts[0].value != saved.values.get(field)
+            ):
+                raise ActionConflict("원래 대기하던 중단을 확인할 수 없습니다.")
+            if answer:
+                pending = Clarification.model_validate(saved.values[field])
+                if (
+                    pending.question_id != answer.question_id
+                    or pending.status != "pending"
+                    or pending.model_copy(update={"status": "answered"}) != trace.restored_turn
+                ):
+                    raise ActionConflict("원래 대기하던 질문과 다릅니다.")
+            else:
+                draft = Approval.model_validate(saved.values[field])
+                if (
+                    not decision
+                    or draft.status != ApprovalStatus.PENDING
+                    or decision != trace.restored_turn
+                    or draft.model_copy(
+                        update={"action": decision.action, "status": decision.status}
+                    )
+                    != decision
+                    or draft.action.model_copy(update={"arguments": decision.action.arguments})
+                    != decision.action
+                ):
+                    raise ActionConflict("원래 대기하던 승인안과 다릅니다.")
         if not saved.values and self.check_selection is not None and answer is not None:
             raise ActionConflict("저장된 질문 없이 답변으로 확인을 시작할 수 없습니다.")
         if (check_discard is not None or self.check_execution is not None) and not saved.values:

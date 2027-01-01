@@ -13,6 +13,7 @@ JOIN runtime.rt_task t USING(task_id)
 LEFT JOIN runtime.rt_turn p ON p.lane=r.lane AND p.user_id=t.user_id
 LEFT JOIN limits l ON l.tool=r.tool
 WHERE r.state='ready' AND r.lane=%s AND t.handler=ANY(%s::text[])
+  AND NOT (r.run_id=ANY(%s::uuid[]))
   AND r.ready_at<=statement_timestamp() AND (r.start_before IS NULL OR r.start_before>statement_timestamp())
   AND NOT EXISTS (SELECT FROM runtime.rt_ticket h WHERE h.run_id=r.run_id AND NOT h.released)
   AND (r.origin IS NULL OR NOT EXISTS (
