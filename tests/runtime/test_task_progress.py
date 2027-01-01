@@ -202,7 +202,7 @@ def test_no_new_destination_when_result_does_not_permit_it(monkeypatch, outcome)
         pytest.param("postgres", marks=pytest.mark.runtime_db),
     ],
 )
-def test_wait_for_external_evidence(monkeypatch, case, reopen):
+def test_wait_for_external_evidence(monkeypatch, case, reopen, run_logs):
     sent, reads = [], []
     entered, ready = asyncio.Event(), asyncio.Event()
 
@@ -236,6 +236,7 @@ def test_wait_for_external_evidence(monkeypatch, case, reopen):
         assert run.decide(ApprovalStatus.APPROVED)
         await until(entered.is_set)
         assert not run.active and run.view().status == "running"
+        assert not any(e["stage"] == "phone_result_wait" for e in run_logs())
         assert run.trace.tool_calls == 1 and model.ainvoke.await_count == 2
         if case == "cancelled":
             await run.cancel()
@@ -260,8 +261,28 @@ def test_wait_for_external_evidence(monkeypatch, case, reopen):
             entered.clear()
             run = (await runs.restore_runs(storage, None))[run_id]
             await until(entered.is_set)
-            ready.set()
+            capacity = runs.run_capacity()
+            held = (
+                [capacity.reserve() for _ in range(runs.MAX_ACTIVE)] if case == "restored" else []
+            )
+            try:
+                ready.set()
+                if held:
+                    await until(lambda: run._slot is not None and not run.active)
+                    assert not reads and model.ainvoke.await_count == 2
+            finally:
+                for slot in held:
+                    capacity.release(slot)
             await run.worker
+            waits = [e for e in run_logs() if e["stage"] == "slot_reacquire_wait"]
+            if case == "restored":
+                begin, end = waits
+                assert begin["call_id"] == end["call_id"]
+                assert (begin["status"], end["status"]) == ("started", "completed")
+                assert begin["run_id"] == end["run_id"] == str(run_id)
+                assert not capacity.full
+            else:
+                assert not waits
             assert reads == sent
             if case == "wrong_id":
                 assert run.result.status == "failed"
