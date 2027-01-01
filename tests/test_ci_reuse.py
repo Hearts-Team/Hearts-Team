@@ -130,10 +130,12 @@ def test_skipped_stale_or_missing_selective_jobs_cannot_be_reused_as_passed():
     ]
     jobs_main["Booking Phone DB"]["conclusion"] = "skipped"
     jobs_main["Playground UI"]["conclusion"] = "skipped"
+    jobs_main["Browser Orders UI"]["conclusion"] = "skipped"
     main_partial = pr_main_plan(branch="main", event="push")
     assert main_partial["run_id"] == "12"
     assert main_partial["booking_phone_passed"] == "false"
     assert main_partial["playground_ui_passed"] == "false"
+    assert main_partial["browser_orders_ui_passed"] == "false"
     assert main_partial["memory_db_passed"] == "true"
 
 
@@ -248,14 +250,17 @@ def test_auto_merge_dispatch_reuses_all_checks_only_for_exact_dev_merge(monkeypa
     jobs["Booking Phone DB"]["conclusion"] = "skipped"
     jobs["Memory DB"]["conclusion"] = "skipped"
     jobs["Playground UI"]["conclusion"] = "skipped"
+    jobs["Browser Orders UI"]["conclusion"] = "skipped"
     assert plan("", event="workflow_dispatch") == expected | {
         "booking_phone_passed": "false",
         "memory_db_passed": "false",
         "playground_ui_passed": "false",
+        "browser_orders_ui_passed": "false",
     }
     jobs["Booking Phone DB"]["conclusion"] = "success"
     jobs["Memory DB"]["conclusion"] = "success"
     jobs["Playground UI"]["conclusion"] = "success"
+    jobs["Browser Orders UI"]["conclusion"] = "success"
 
     # 스쿼시, 부모 선행, 옥토퍼스 머지, 부모 순서 불일치는 Gitleaks 재사용 불가.
     for bad_parents in (
