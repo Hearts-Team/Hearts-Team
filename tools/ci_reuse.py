@@ -13,7 +13,8 @@ CHECKS = {
     "Gitleaks",
     "Docker",
 }
-# PR에서는 변경 경로에 따라 선택 실행하고, 머지 후(dev/main)에는 PR 통과 증명 없는 잡을 보충 실행한다.
+# PR에서 경로별로 선택 실행(6개)하거나 상시 건너뛰는(Playground UI) 잡.
+# 머지 후(dev/main)에는 PR 동일 회차 통과 증명이 없는 잡을 보충 실행한다.
 SELECTIVE_CHECKS = {
     "memory_db": "Memory DB",
     "runtime_db": "Runtime DB",

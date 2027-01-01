@@ -2,6 +2,7 @@
 
 import ast
 import os
+import re
 import subprocess
 import sys
 from itertools import product
@@ -302,15 +303,20 @@ CORE_ALWAYS_ON_JOBS = (
     "check-core",
     "check-runtime",
 )
-SELECTIVE_JOBS = (
+PR_SELECTIVE_JOBS = (
     ("memory-db", "memory_db"),
     ("runtime-db", "runtime_db"),
     ("runtime-queue-db", "runtime_queue_db"),
     ("booking-phone-db", "booking_phone"),
-    ("playground-ui", "playground_ui"),
     ("browser-agent-ui", "browser_agent_ui"),
     ("browser-orders-ui", "browser_orders_ui"),
 )
+DEV_ONLY_SELECTIVE_JOBS = (("playground-ui", "playground_ui"),)
+SELECTIVE_JOBS = (*PR_SELECTIVE_JOBS, *DEV_ONLY_SELECTIVE_JOBS)
+
+
+def _eval_playground_ui_job(event_name: str, run_id: str, passed: str) -> bool:
+    return event_name != "pull_request" and (run_id == "" or passed != "true")
 
 
 def _eval_deploy_gate(
@@ -385,9 +391,16 @@ def test_workflow_wiring_and_deploy_gate_never_bypass_selective_jobs():
     assert checkout["with"]["fetch-depth"] == 2
     scope_step = next(step for step in plan["steps"] if step.get("id") == "scope")
     assert scope_step["run"] == "python3 -I tools/ci_scope.py"
-    for _, key in SELECTIVE_JOBS:
+    assert "playground_ui" not in plan["outputs"]
+    for _, key in PR_SELECTIVE_JOBS:
         assert plan["outputs"][key] == f"${{{{ steps.scope.outputs.{key} }}}}"
+    for _, key in SELECTIVE_JOBS:
         assert plan["outputs"][f"{key}_passed"] == f"${{{{ steps.reuse.outputs.{key}_passed }}}}"
+
+    # plan.outputs의 모든 키와 워크플로 내 needs.plan.outputs.* 참조가 정확히 일치해야 한다.
+    workflow_text = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    referenced_plan_outputs = set(re.findall(r"needs\.plan\.outputs\.([a-z0-9_]+)", workflow_text))
+    assert referenced_plan_outputs == set(plan["outputs"])
 
     assert JOBS["plan"]["name"] == "CI plan"
     assert JOBS["booking-phone-db"]["name"] == BOOKING_PHONE
@@ -398,7 +411,7 @@ def test_workflow_wiring_and_deploy_gate_never_bypass_selective_jobs():
         key: JOBS[job_id].get("name", job_id) for job_id, key in SELECTIVE_JOBS
     } == SELECTIVE_CHECKS
 
-    for job_id, key in SELECTIVE_JOBS:
+    for job_id, key in PR_SELECTIVE_JOBS:
         job = JOBS[job_id]
         assert job["needs"] == "plan"
         assert " ".join(job["if"].split()) == (
@@ -406,6 +419,13 @@ def test_workflow_wiring_and_deploy_gate_never_bypass_selective_jobs():
             "(github.event_name != 'pull_request' && "
             f"(needs.plan.outputs.run_id == '' || needs.plan.outputs.{key}_passed != 'true'))"
         )
+
+    playground_job = JOBS["playground-ui"]
+    assert playground_job["needs"] == "plan"
+    assert " ".join(playground_job["if"].split()) == (
+        "github.event_name != 'pull_request' && "
+        "(needs.plan.outputs.run_id == '' || needs.plan.outputs.playground_ui_passed != 'true')"
+    )
 
     memory_job = JOBS["memory-db"]
     assert memory_job["name"] == "Memory DB"
@@ -513,6 +533,14 @@ def test_workflow_wiring_and_deploy_gate_never_bypass_selective_jobs():
         assert job["env"]["CHROMIUM_REPORT_GROUPS"].split() == report_groups
     assert JOBS["playground-ui"]["steps"] == JOBS["browser-agent-ui"]["steps"]
     assert JOBS["playground-ui"]["steps"] == JOBS["browser-orders-ui"]["steps"]
+    chromium_step_text = "\n".join(str(step) for step in JOBS["playground-ui"]["steps"])
+    for token in (
+        "apparmor_parser",
+        "hearts-ci-chromium",
+        "HEARTS_CHROMIUM_TESTS",
+        "python tools/ci_test_report.py",
+    ):
+        assert token in chromium_step_text
 
     build_step = next(
         step
@@ -548,6 +576,10 @@ def test_workflow_wiring_and_deploy_gate_never_bypass_selective_jobs():
     ):
         assert required_job in deploy["needs"]
     deploy_if = " ".join(deploy["if"].split())
+    assert (
+        "!cancelled() && !failure() && github.event_name != 'pull_request' && "
+        "github.ref == 'refs/heads/dev'"
+    ) in deploy_if
     all_core_success = " && ".join(
         f"needs.{job_id}.result == 'success'" for job_id in CORE_ALWAYS_ON_JOBS
     )
@@ -617,7 +649,74 @@ def test_workflow_wiring_and_deploy_gate_never_bypass_selective_jobs():
             == "failure"
         )
 
-    # PR: 무관한 PR은 건너뛰고, 관련 PR·누락(빈 값)은 실행한다.
+    # Playground UI 진리표: 모든 PR에서 항상 건너뛰고, push·workflow_dispatch는 미증명 시 반드시 실행한다.
+    for run_id, passed in product(("", "12"), ("", "false", "true")):
+        assert _eval_playground_ui_job("pull_request", run_id, passed) is False
+    for event_name in ("push", "workflow_dispatch"):
+        assert _eval_playground_ui_job(event_name, "", "") is True
+        assert _eval_playground_ui_job(event_name, "", "true") is True
+        assert _eval_playground_ui_job(event_name, "12", "") is True
+        assert _eval_playground_ui_job(event_name, "12", "false") is True
+        assert _eval_playground_ui_job(event_name, "12", "true") is False
+        # 실행 조건과 Deploy dev 게이트 간 데드락 없음·무우회: skipped이면 재사용 증명 필수, 미증명이면 실행·성공 필수.
+        for run_id, passed in product(("", "12"), ("", "false", "true")):
+            ran = _eval_playground_ui_job(event_name, run_id, passed)
+            pg_result = "success" if ran else "skipped"
+            results = {
+                "plan": "success",
+                **{k: "skipped" if run_id else "success" for k in CORE_ALWAYS_ON_JOBS},
+                "gitleaks": "skipped" if run_id else "success",
+                "docker": "skipped" if run_id else "success",
+                **{jid: "skipped" if run_id else "success" for jid, _ in PR_SELECTIVE_JOBS},
+                "playground-ui": pg_result,
+            }
+            assert (
+                _eval_deploy_gate(
+                    event_name=event_name,
+                    ref="refs/heads/dev",
+                    run_id=run_id,
+                    same_range="true",
+                    selective_passed={
+                        **{k: "true" for _, k in PR_SELECTIVE_JOBS},
+                        "playground_ui": passed,
+                    },
+                    image_ok=True,
+                    results=results,
+                )
+                is True
+            )
+            assert (
+                _eval_deploy_gate(
+                    event_name=event_name,
+                    ref="refs/heads/main",
+                    run_id=run_id,
+                    same_range="true",
+                    selective_passed={
+                        **{k: "true" for _, k in PR_SELECTIVE_JOBS},
+                        "playground_ui": passed,
+                    },
+                    image_ok=True,
+                    results=results,
+                )
+                is False
+            )
+            assert (
+                _eval_deploy_gate(
+                    event_name="pull_request",
+                    ref="refs/heads/dev",
+                    run_id=run_id,
+                    same_range="true",
+                    selective_passed={
+                        **{k: "true" for _, k in PR_SELECTIVE_JOBS},
+                        "playground_ui": passed,
+                    },
+                    image_ok=True,
+                    results=results,
+                )
+                is False
+            )
+
+    # PR: 6개 경로별 선택 잡은 무관한 PR은 건너뛰고, 관련 PR·누락(빈 값)은 실행한다.
     assert _eval_selective_job("pull_request", "false", "", "") is False
     assert _eval_selective_job("pull_request", "true", "", "") is True
     assert _eval_selective_job("pull_request", "", "", "") is True

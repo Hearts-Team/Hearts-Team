@@ -331,6 +331,26 @@ def test_all_seven_selective_jobs_skipped_simultaneously_allows_auto_merge():
     assert len(gh.writes) == 2
 
 
+@pytest.mark.parametrize("bad", ["failure", None])
+def test_playground_ui_degrading_while_waiting_blocks_auto_merge(monkeypatch, bad):
+    gh = GitHub()
+    gh.jobs["Playground UI"]["conclusion"] = "skipped"
+    gh.commit["statusCheckRollup"] = {"state": "PENDING"}
+    waited = 0
+
+    def wait(seconds):
+        nonlocal waited
+        waited += seconds
+        if waited >= 15:
+            gh.commit["statusCheckRollup"] = {"state": "SUCCESS"}
+            gh.jobs["Playground UI"]["conclusion"] = bad
+
+    monkeypatch.setattr(merge.time, "sleep", wait)
+    merge.auto_merge(gh.ci, gh.api)
+    assert waited >= 15
+    assert not gh.writes
+
+
 @pytest.mark.parametrize("path", ["pulls/7/merge", "actions/workflows/ci.yml/dispatches"])
 def test_ambiguous_write_is_not_repeated_after_restart(path):
     gh = GitHub()
