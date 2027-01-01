@@ -720,7 +720,10 @@ def test_websocket_reconnects_once_and_unlocks_the_same_draft_after_sync(websock
                 "approval_id": "a1",
                 "expires_at": expires,
                 "status": "pending",
-                "action": {"tool_name": "move_room", "arguments": {"room": "회의실 1"}},
+                "action": {
+                    "tool_name": "move_room",
+                    "arguments": {"room": "회의실 1", "day": "월요일"},
+                },
                 "preview": {
                     "title": "회의실 변경",
                     "approve_label": "변경 승인",
@@ -765,6 +768,8 @@ def test_websocket_reconnects_once_and_unlocks_the_same_draft_after_sync(websock
     # 이전 연결의 늦은 알림은 새 구독과 무관하다. 서버가 더 이른 지점으로 복구됐을 수 있다.
     page.evaluate("sockets[0].receive({type:'hello'}); sockets[0].onclose()")
     events[:] = [{"event_type": "task_started", "sequence": 1}]
+    if commands:
+        view["approval"]["action"]["arguments"] = {"day": "월요일", "room": "회의실 1"}
     apply_frame(page, second, view)
     expect(page.locator("#transportNotice")).to_be_empty()
     expect(page.locator("#steps li.running")).to_have_count(0)
@@ -800,7 +805,9 @@ def test_websocket_reconnects_once_and_unlocks_the_same_draft_after_sync(websock
         assert answers == [{"question_id": "q1", "text": draft}]
 
 
-@pytest.mark.parametrize("change", ["question", "completed", "pagehide", "denied"])
+@pytest.mark.parametrize(
+    "change", ["question", "expiry", "completed", "pagehide", "denied", "sse_running"]
+)
 def test_websocket_reconnect_uses_only_the_current_admin_view(websocket, change):
     from playwright.sync_api import expect
 
@@ -835,16 +842,30 @@ def test_websocket_reconnect_uses_only_the_current_admin_view(websocket, change)
             [] if change == "pagehide" else ["/admin/runs/r1/events"]
         )
         return
+    if change == "sse_running":
+        page.evaluate("socket.onclose()")
+        assert page.evaluate("subscriptions") == ["/admin/runs/r1/events"]
+        # 이전 대기 알림을 SSE로 다시 받았지만 다른 탭에서 이미 답했다.
+        view.update(status="running", clarification=None)
+        emit(page, "clarification", {"run_id": "r1"})
+        expect(card).to_have_count(0)
+        expect(page.locator("#status")).to_have_text("실행 중")
+        assert requests[-1] == ("GET", "/admin/runs/r1")
+        assert [path for method, path in requests if method == "POST"] == ["/admin/runs"]
+        return
     second = socket_hello(page, "/admin", commands=True)
     if change == "question":
         view["clarification"].update(question_id="q2")
+    elif change == "expiry":
+        view["clarification"].update(expires_at="2030-04-08T12:05:00Z")
     else:
         view.update(status="completed", message="완료된 결과", clarification=None)
     apply_frame(page, second, view)
-    if change == "question":
+    if change in {"question", "expiry"}:
         expect(card).to_have_count(1)
         expect(card.locator("textarea")).to_have_value("")
-        expect(card.locator(".preview-notice")).to_have_id("answer-notice-q2")
+        question_id = "q2" if change == "question" else "q1"
+        expect(card.locator(".preview-notice")).to_have_id("answer-notice-" + question_id)
     else:
         expect(card).to_have_count(0)
         expect(page.locator(".answer.completed")).to_have_text("완료된 결과")
@@ -853,8 +874,51 @@ def test_websocket_reconnect_uses_only_the_current_admin_view(websocket, change)
     assert page.evaluate("subscriptions") == []
     assert requests == [
         ("POST", "/admin/runs"),
-        *(2 * [("GET", "/admin/runs/r1/timeline?after=0")]),
+        ("GET", "/admin/runs/r1/timeline?after=0"),
+        ("GET", "/admin/runs/r1/timeline?after=0"),
     ]
+
+
+def test_websocket_reconnect_ignores_late_timeline_and_stops_after_second_disconnect(websocket):
+    from playwright.sync_api import expect
+
+    page, view, _, events, requests = websocket
+    page.clock.install()
+    start_socket(page)
+    first = socket_hello(page)
+    events.append({"event_type": "task_started", "sequence": 1})
+    apply_frame(page, first, view)
+    # 취소 신호가 도착해도 이전 조회 결과를 돌려주는 경우를 모의한다.
+    page.evaluate(
+        """sub => {
+        const fetch = window.fetch;
+        window.fetch = (url, options) => {
+            window.fetch = fetch;
+            window.oldSignal = options.signal;
+            return new Promise(resolve => {
+                window.finishOld = () => resolve(Response.json({
+                    view: {run_id:'r1',status:'completed',message:'이전 조회'}, events:[],
+                }));
+            });
+        };
+        socket.receive({...sub, type:'event', seq:1, revision:2, kind:'agent', data:{status:'running'}});
+        socket.onclose();
+    }""",
+        first,
+    )
+    assert page.evaluate("oldSignal.aborted")
+    page.clock.fast_forward(1000)
+    second = socket_hello(page)
+    apply_frame(page, second, view)
+    page.evaluate("finishOld()")
+    page.clock.fast_forward(11000)
+    expect(page.locator("#status")).to_have_text("실행 중")
+    assert page.evaluate("!socket.closed && !subscriptions.length")
+    page.evaluate("socket.onclose()")
+    page.clock.fast_forward(1000)
+    assert page.evaluate("sockets.length") == 2
+    assert page.evaluate("subscriptions") == ["/runs/r1/events"]
+    assert [path for method, path in requests if method == "POST"] == ["/runs"]
 
 
 def test_websocket_disconnect_while_cancel_is_unconfirmed_never_repeats_command(websocket):

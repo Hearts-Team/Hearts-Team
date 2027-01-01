@@ -468,13 +468,24 @@ function previewCard(kind, preview) {
   return card;
 }
 
+// 객체 키가 달리 정렬돼도 같은 값이다. 선택지와 입력란 배열의 순서는 유지한다.
+function sameCardData(left, right) {
+  if (left === right) return true;
+  if (!left || !right || typeof left !== "object" || typeof right !== "object" ||
+      Array.isArray(left) !== Array.isArray(right)) return false;
+  const keys = Object.keys(left);
+  return keys.length === Object.keys(right).length &&
+    keys.every(key => Object.hasOwn(right, key) && sameCardData(left[key], right[key]));
+}
+
 // 재접속 중에는 이전 카드를 잠근다. 대기 내용과 기한까지 같을 때만 입력을 이어 쓴다.
 function restoreWaitingCards(run, view) {
   run.reconnecting = false;
   if (run.webSocket && !run.confirmed) transportNotice.textContent = "";
+  // SSE로 전환하는 사이 다른 탭에서 응답했다면 대기 알림보다 현재 조회가 최신이다.
+  if (activeStatuses.includes(view.status)) setStatus(view.status);
   if (run.question) {
-    if (view.status === "waiting_clarification" &&
-        JSON.stringify(run.question.data) === JSON.stringify(view.clarification)) {
+    if (view.status === "waiting_clarification" && sameCardData(run.question.data, view.clarification)) {
       run.question.card.inert = false;
     } else {
       run.question.card.remove();
@@ -483,12 +494,13 @@ function restoreWaitingCards(run, view) {
   }
   if (run.pendingCard) {
     const previous = run.pendingApproval.data;
-    if (view.status === "waiting_approval" && JSON.stringify(previous) === JSON.stringify(view.approval)) {
+    if (view.status === "waiting_approval" && sameCardData(previous, view.approval)) {
       run.pendingCard.inert = false;
     } else {
       run.pendingCard.remove();
       run.pendingCard = run.pendingApproval = null;
       run.approvals.delete(previous.approval_id);
+      run.answer.textContent = "실행 중…";
     }
   }
 }
