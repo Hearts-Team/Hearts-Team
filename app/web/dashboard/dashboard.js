@@ -15,7 +15,14 @@ import {
   stageOf,
 } from "./shared.js";
 import { overview, heatmap, serverSummary } from "./analysis.js";
-import { traceBody, initialEvent, diagnosticDetail, diagnosticRuns } from "./trace.js";
+import {
+  traceBody,
+  initialEvent,
+  diagnosticDetail,
+  diagnosticRuns,
+  diagnosticLabel,
+  inspectRecords,
+} from "./trace.js";
 import { cloud, diagnosticList, mergeLogs, logWarning } from "./cloud.js";
 import { operations, modelCatalog, workMatrix } from "./operations.js";
 const $ = (s) => document.querySelector(s);
@@ -285,8 +292,113 @@ async function loadLogs(target, more = false) {
     if (!target.abort.signal.aborted) render();
   }
 }
+let inspectEnabled = false;
+let configGeneration = 0;
+let changingInspector = false;
+function hideBodies(restoreFocus = false) {
+  const host = $("#inspect-body");
+  if (!host) return;
+  trace?.read?.abort();
+  host.hidden = true;
+  host.replaceChildren();
+  if (restoreFocus) {
+    const origin = trace?.opener;
+    if (origin?.isConnected) origin.focus();
+    else $("#inspect-open")?.focus();
+  }
+}
+
+async function inspectorSettings(change) {
+  if (!adminHome || changingInspector) return;
+  const generation = ++configGeneration;
+  const button = $("#inspect-settings"),
+    options = $("#inspect-options");
+  changingInspector = change !== undefined;
+  if (changingInspector) {
+    button.disabled = true;
+    options.querySelector("button").disabled = true;
+  }
+  try {
+    const value = await api("runs/dashboard/inspect", null, changingInspector ? { enabled: change } : null);
+    if (generation !== configGeneration) return;
+    inspectEnabled = value.enabled === true;
+    button.hidden = value.can_manage !== true;
+    button.textContent = "테스트 설정";
+    options.innerHTML = button.hidden
+      ? ""
+      : `<div><h2>메시지·명령어 보기 · ${inspectEnabled ? "켜짐" : "꺼짐"}</h2>
+      <p>팀 전체의 실행별 진단 화면에 원문 보기 버튼을 표시합니다. 기록 동의와 보관 기간, 기존 동의 기록 열람 권한은 그대로 유지됩니다.</p></div>
+      <button data-inspect-toggle>${inspectEnabled ? "팀 전체 끄기" : "팀 전체 켜기"}</button>`;
+    if (changingInspector) options.querySelector("button")?.focus();
+  } catch {
+    if (generation !== configGeneration) return;
+    inspectEnabled = false;
+    button.hidden = false;
+    button.textContent = "테스트 설정 확인";
+    options.innerHTML = `<p role="alert">설정 상태를 확인할 수 없습니다. 원문 보기를 일시적으로 숨겼습니다.</p><button data-inspect-retry>다시 확인</button>`;
+  } finally {
+    if (generation === configGeneration) {
+      changingInspector = false;
+      button.disabled = false;
+      if (button.hidden) {
+        options.hidden = true;
+        button.setAttribute("aria-expanded", "false");
+      }
+      document.body.classList.toggle("inspect-enabled", inspectEnabled);
+      if (!inspectEnabled) hideBodies();
+    }
+  }
+}
+
+async function inspectRun(opener) {
+  const t = trace;
+  const host = $("#inspect-body");
+  if (!inspectEnabled || !t?.settings || !host || !modal.open) return;
+  const position = opener.dataset.inspect;
+  const event = position === "run" ? null : t.run?.events[Number(position)];
+  if (position !== "run" && !event) return;
+  hideBodies();
+  const read = (t.read = new AbortController());
+  t.opener = opener;
+  const title = event ? `진단 #${Number(position) + 1} · ${esc(diagnosticLabel(event))}` : "실행 전체";
+  host.hidden = false;
+  host.innerHTML = `<div class="row inspect-top"><h3>메시지·명령어 <small>${title}</small></h3>
+    <button type="button" data-hide-bodies>원문 숨기기</button></div><div class="inspect-content" role="region" aria-label="동의한 메시지와 명령어">${loading}</div>`;
+  host.querySelector("button").focus({ preventScroll: true });
+  modal.scrollTop = 0;
+  const output = host.querySelector(".inspect-content");
+  const currentRead = () =>
+    trace === t && !read.signal.aborted && !t.abort.signal.aborted && modal.open && inspectEnabled;
+  try {
+    const rows = await api("runs/records/" + t.id, { inspect: true }, null, read.signal);
+    if (!currentRead()) return;
+    if (!Array.isArray(rows)) throw new Error();
+    if (!rows.length) throw Object.assign(new Error(), { status: 404 });
+    output.innerHTML =
+      `<p class="muted">동의 기록 · 한국 시간 · 열람 이력이 남습니다. 개인 정보가 포함될 수 있습니다.</p>` +
+      inspectRecords(rows, event);
+    const focus = output.querySelector("[data-inspect-focus]");
+    if (focus) {
+      const offset = focus.getBoundingClientRect().top - output.getBoundingClientRect().top;
+      if (offset > output.clientHeight / 2) output.scrollTop = offset - 6;
+    }
+  } catch (error) {
+    if (!currentRead()) return;
+    if (error.status === 404) {
+      output.innerHTML = `<p class="server-note">이 실행에 저장된 원문이 없습니다. 별도 동의 이후 시작한 실행만 최대 30일간 보관합니다. CloudWatch에는 본문이 없어 이전 메시지를 복원할 수 없습니다.</p>
+        <p class="muted">테스트 전에 Android의 개인정보 → 사용 기록 제공 또는 웹 Playground의 실행 설정 → 개선용 사용 기록을 확인하세요. 앱과 웹은 따로 동의합니다.</p>`;
+    } else if (error.status === 403) {
+      output.innerHTML = '<p role="alert">테스트용 원문 보기가 꺼졌거나 열람 권한이 없습니다.</p>';
+      inspectorSettings();
+    } else {
+      output.innerHTML = `<p role="alert">원문을 불러오지 못했습니다. ${esc(errMessage(error))}</p><button data-inspect-again>다시 조회</button>`;
+    }
+  }
+}
+
 function paintDiagnostic(t) {
   const result = diagnosticRuns(t.logs?.events).find((r) => r.id === t.id);
+  t.run = result;
   const more = t.logs?.truncated;
   const error = t.error
     ? `<p role="alert">${esc(t.error)} <button data-log-retry>다시 조회</button></p>`
@@ -306,12 +418,15 @@ function paintDiagnostic(t) {
 }
 function openDiagnostic(id) {
   if (!uuid.test(id)) return;
+  hideBodies();
   trace?.abort.abort();
   const t = (trace = { id: id.toLowerCase(), settings: newQuery(), days: 30, abort: new AbortController() });
-  detail.innerHTML = `<div class="row trace-title"><div><h2 id="trace-title">실행별 진단 흐름</h2><small class="mono">${esc(t.id)}</small></div><div class="controls"><small>CloudWatch · 최근 30일</small><button data-close>닫기 ×</button></div></div>
+  detail.innerHTML = `<div class="row trace-title"><div><h2 id="trace-title">실행별 진단 흐름</h2><small class="mono">${esc(t.id)}</small></div><div class="controls"><button type="button" id="inspect-open" data-inspect="run" aria-controls="inspect-body">메시지·명령어 보기</button><button data-close>닫기 ×</button></div></div>
+  <section id="inspect-body" hidden aria-label="메시지와 명령어"></section>
   <div id="diagnosis"></div><div class="row record-heading"><small>요청·답변 원문은 별도로 동의한 실행에만 저장됩니다.</small><button class="text" data-trace="${esc(t.id)}">동의 기록 확인 →</button></div>`;
   if (!modal.open) modal.showModal();
   modal.scrollTop = 0;
+  inspectorSettings();
   loadLogs(t);
 }
 function consentView() {
@@ -473,6 +588,7 @@ function setTrace(index, scope = "", query = "") {
 }
 async function openTrace(id) {
   if (!uuid.test(id)) return;
+  hideBodies();
   trace?.abort.abort();
   const t = (trace = { id, rows: [], abort: new AbortController() });
   detail.innerHTML = `<div class="row trace-title"><div><h2 id="trace-title">실행 상세</h2><small class="mono">${esc(id)}</small></div><button data-close>닫기 ×</button></div>
@@ -596,6 +712,18 @@ function click(e) {
   if (!btn || btn.disabled) return;
   const a = btn.dataset;
   if ("close" in a) return modal.close();
+  if (btn.id === "inspect-settings") {
+    const options = $("#inspect-options");
+    options.hidden = !options.hidden;
+    btn.setAttribute("aria-expanded", String(!options.hidden));
+    if (!options.hidden) inspectorSettings();
+    return;
+  }
+  if ("inspectToggle" in a) return inspectorSettings(!inspectEnabled);
+  if ("inspectRetry" in a) return inspectorSettings();
+  if ("inspect" in a) return inspectRun(btn);
+  if ("hideBodies" in a) return hideBodies(true);
+  if ("inspectAgain" in a && trace?.opener) return inspectRun(trace.opener);
   if (a.jump != null) {
     const item = $(".diag-timeline")?.children[Number(a.jump)]?.querySelector("details");
     if (item) {
@@ -732,7 +860,13 @@ document.addEventListener("submit", (e) => {
     load();
   }
 });
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) hideBodies();
+  else inspectorSettings();
+});
+window.addEventListener("pagehide", () => hideBodies());
 modal.addEventListener("close", () => {
+  hideBodies();
   trace?.abort.abort();
   trace = undefined;
   detail.replaceChildren();
@@ -748,5 +882,9 @@ $("nav").innerHTML = Object.entries(pages)
   .join("");
 if (adminHome) $("footer").innerHTML = '<a href="/cdn-cgi/access/logout">로그아웃</a>';
 $("#refresh").innerHTML = icon("M20 11a8 8 0 1 0-1 5M20 4v7h-7");
-$("#refresh").onclick = load;
+$("#refresh").onclick = () => {
+  inspectorSettings();
+  load();
+};
+inspectorSettings();
 navigate();

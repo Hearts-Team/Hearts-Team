@@ -451,6 +451,7 @@ def install_playground(
                     headers={"Cache-Control": "no-store"},
                 )
             request.state.can_view_dashboard = True
+            request.state.inspector_configured = dashboard.inspect_owner is not None
             request.state.can_manage_keys = False
             request.state.can_view_metrics = True
             request.state.scope = scope_for("dashboard", actor)
