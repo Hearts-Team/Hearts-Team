@@ -354,9 +354,17 @@ class Registry:
 class Submissions:
     """서버 전용 어댑터. 외부 요청으로 인증 범위나 제출자를 받지 않는다."""
 
-    async def direct(self, scope: Scope, request: Request, request_id: UUID | None = None):
+    async def direct(
+        self, scope: Scope, request: Request, request_id: UUID | None = None, *, save=None
+    ):
         if request_id is not None and not isinstance(request_id, UUID):
             raise Rejected(422, "INVALID_KEY")
+        if save is not None:
+            if request_id is None:
+                raise Rejected(422, "INVALID_KEY")
+            return await self._submit(
+                scope, Producer.DIRECT, str(request_id), request, None, save=save
+            )
         return await self._submit(scope, Producer.DIRECT, str(request_id or uuid4()), request, None)
 
     async def scheduled(self, scope: Scope, request: Request, schedule_id: UUID, due: datetime):

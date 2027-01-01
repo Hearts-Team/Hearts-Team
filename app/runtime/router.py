@@ -1451,6 +1451,8 @@ async def decide_run(
         body = DecideRun.model_validate(raw)
     except ValidationError:
         raise HTTPException(422, "일반 도구 승인 형식을 확인하세요.") from None
+    if run.answer_unconfirmed:
+        raise HTTPException(503, "결정 저장을 확인하지 못했습니다. 실행 상태를 확인하세요.")
     if run.queued and run.waiting and not run.pending_question:
         await _prepare_queue(run.storage.turns, run.task.scope)
     approval = run.approval
@@ -1469,7 +1471,7 @@ async def decide_run(
         run.decide(ApprovalStatus.APPROVED if body.approve else ApprovalStatus.REJECTED, body.edits)
     except ValueError:
         raise HTTPException(422, "수정할 수 있는 항목과 입력 내용을 확인하세요.") from None
-    view = run.view()  # 대기 중 다음 승인안까지 진행돼도 이번 결정의 내용을 반환한다.
+    view = run.decision_view()  # 대기 중 다음 승인안까지 진행돼도 이번 결정의 내용을 반환한다.
     if not await run.wait_saved():
         raise HTTPException(503, "결정 저장을 확인하지 못했습니다. 실행 상태를 확인하세요.")
     return view
