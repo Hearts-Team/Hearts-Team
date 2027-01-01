@@ -155,3 +155,79 @@ def test_websocket_mock_question_to_result(browser, playground_url, start_path, 
         assert all("timeline" not in f for f in updates)
         assert requests.count(("GET", run + "/timeline")) >= 2
     assert not any(path.endswith("/events") for _, path in requests)
+
+
+def test_websocket_reconnects_to_same_question_and_answers_once(browser, playground_url):
+    from playwright.sync_api import expect
+
+    connections, requests, errors = [], [], []
+
+    def observe(ws):
+        sent, received = [], []
+        connections.append((sent, received))
+        ws.on("framesent", lambda frame: sent.append(json.loads(frame)))
+        ws.on("framereceived", lambda frame: received.append(json.loads(frame)))
+        ws.on("socketerror", errors.append)
+
+    with browser.new_context() as context:
+        page = context.new_page()
+        # 실제 연결을 사용하고 첫 소켓만 시험 도중 닫을 수 있게 보관한다.
+        page.add_init_script("""
+            window.WebSocket = class extends WebSocket {
+                constructor(...args) {
+                    super(...args);
+                    window.firstSocket ??= this;
+                }
+            };
+        """)
+        page.on("websocket", observe)
+        page.on("pageerror", errors.append)
+        page.on("request", lambda req: requests.append((req.method, urlsplit(req.url).path)))
+        page.goto(playground_url)
+        page.locator("#connection.ready").wait_for()
+        page.locator("#mode").select_option("mock")
+        page.locator("#commandTransport").check()
+        page.locator("#question").fill("일정 알려줘")
+        page.locator("#send").click()
+        card = page.locator(".clarification-preview")
+        expect(page.locator("#status")).to_have_text("답변 대기")
+        expect(page.locator("#send")).to_be_enabled()
+        notice = card.locator(".preview-notice").get_attribute("id")
+        ((first, _),) = connections
+        assert first[2]["type"] == "applied"
+        run_id = first[1]["run_id"]
+        with page.expect_response(
+            lambda res: res.url == f"{playground_url}/runs/{run_id}/timeline?after=0", timeout=15000
+        ) as refreshed:
+            page.evaluate("window.firstSocket.close(1000)")
+        view = refreshed.value.json()["view"]
+        question_id = view["clarification"]["question_id"]
+        assert view["run_id"] == run_id and notice == "answer-notice-" + question_id
+        expect(page.locator("#send")).to_be_enabled()
+        expect(card).to_have_count(1)
+        expect(card.locator(".preview-notice")).to_have_id(notice)
+        card.get_by_role("radio", name="화요일").check()
+        card.get_by_role("button", name="답변").click()
+        expect(page.locator("#status")).to_have_text("완료", timeout=15000)
+        expect(page.locator(".answer")).to_contain_text("오전 10시 팀 회의")
+        expect(page.locator("#commandTransport")).to_be_checked()
+
+    assert not errors
+    assert len(connections) == 2
+    for sent, received in connections:
+        assert [f["type"] for f in received[:3]] == ["hello", "features.accepted", "sync"]
+        assert [f["type"] for f in sent[:3]] == ["client.features", "subscribe", "applied"]
+        assert sent[1]["features_id"] == received[1]["features_id"]
+        assert sent[1]["run_id"] == received[2]["run_id"] == run_id
+        assert sent[1]["sub_id"] == received[2]["sub_id"] == sent[2]["sub_id"]
+        assert "after" not in sent[1] and sent[2]["seq"] == received[2]["through"] == 0
+    second, replies = connections[1]
+    assert first[1]["sub_id"] != second[1]["sub_id"]
+    assert first[1]["features_id"] != second[1]["features_id"]
+    (answer,) = [f for f in first + second if f["type"] == "command"]
+    assert answer["action"] == "answer" and answer["data"]["question_id"] == question_id
+    assert answer["run_id"] == run_id and answer["sub_id"] == second[1]["sub_id"]
+    (ack,) = [f for f in replies if f["type"] == "ack"]
+    assert ack["command_id"] == answer["command_id"] and ack["status"] == "accepted"
+    assert [path for method, path in requests if method == "POST"] == ["/runs"]
+    assert not any(path.endswith("/events") for _, path in requests)

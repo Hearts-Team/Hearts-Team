@@ -472,8 +472,46 @@ function previewCard(kind, preview) {
   return card;
 }
 
+// 객체 키가 달리 정렬돼도 같은 값이다. 선택지와 입력란 배열의 순서는 유지한다.
+function sameCardData(left, right) {
+  if (left === right) return true;
+  if (!left || !right || typeof left !== "object" || typeof right !== "object" ||
+      Array.isArray(left) !== Array.isArray(right)) return false;
+  const keys = Object.keys(left);
+  return keys.length === Object.keys(right).length &&
+    keys.every(key => Object.hasOwn(right, key) && sameCardData(left[key], right[key]));
+}
+
+// 재접속 중에는 이전 카드를 잠근다. 대기 내용과 기한까지 같을 때만 입력을 이어 쓴다.
+function restoreWaitingCards(run, view) {
+  run.reconnecting = false;
+  if (run.webSocket && !run.confirmed) transportNotice.textContent = "";
+  // SSE로 전환하는 사이 다른 탭에서 응답했다면 대기 알림보다 현재 조회가 최신이다.
+  if (activeStatuses.includes(view.status)) setStatus(view.status);
+  if (run.question) {
+    if (view.status === "waiting_clarification" && sameCardData(run.question.data, view.clarification)) {
+      run.question.card.inert = false;
+    } else {
+      run.question.card.remove();
+      run.question = null;
+    }
+  }
+  if (run.pendingCard) {
+    const previous = run.pendingApproval.data;
+    if (view.status === "waiting_approval" && sameCardData(previous, view.approval)) {
+      run.pendingCard.inert = false;
+    } else {
+      run.pendingCard.remove();
+      run.pendingCard = run.pendingApproval = null;
+      run.approvals.delete(previous.approval_id);
+      run.answer.textContent = "실행 중…";
+    }
+  }
+}
+
 // 진행 상태를 제자리에서 교체한다. 별도 승인 카드에서 입력 중인 초안은 건드리지 않는다.
 function showPreviews(run, view) {
+  if (run.reconnecting) restoreWaitingCards(run, view);
   if (view.clarification && run.answered.has(view.clarification.question_id)) return;
   run.viewVersion++;
   if (run.question && run.question.id !== view.clarification?.question_id) {
@@ -676,13 +714,13 @@ function showQuestion(run, view) {
   const card = previewCard("clarification", {...preview, notice:questionNotice(view)});
   const notice = card.querySelector(".preview-notice");
   notice.id = "answer-notice-" + question_id;
-  run.question = {id:question_id, card};
   run.answer.before(card);
   setStatus("waiting_clarification");
   const box = append(card, "form", "", "clarification-form");
   box.setAttribute("aria-label", preview.title);
   box.autocomplete = "off";
   const fields = append(box, "fieldset", "");
+  run.question = {id:question_id, card, fields, data:view.clarification};
   fields.setAttribute("aria-label", preview.title);
   fields.setAttribute("aria-describedby", notice.id);
   const choice = preview.kind === "single_choice";
@@ -744,7 +782,8 @@ function showQuestion(run, view) {
   };
   box.onsubmit = async event => {
     event.preventDefault();
-    if (fields.disabled || !value() || current !== run || !busy) return;
+    if (run.reconnecting || run.question?.card !== card || fields.disabled ||
+        !value() || current !== run || !busy) return;
     const body = {question_id, [choice ? "option_id" : "text"]:value()};
     fields.disabled = true;
     sync();
@@ -817,9 +856,10 @@ function showApproval(run, approval) {
   const buttons = append(card, "div", "", "phone-actions");
   const approveLabel = run.commands && editor ? "수정 내용 승인 · " + preview.approve_label : preview.approve_label;
   const approve = append(buttons, "button", approveLabel, "outline dial");
+  run.pendingApproval = {data:approval, approve};
   const decline = append(buttons, "button", preview.reject_label, "outline");
   const settle = (text, approved) => {
-    run.pendingCard = null;
+    run.pendingCard = run.pendingApproval = null;
     buttons.remove();
     card.querySelector('[role="alert"]')?.remove();
     state.textContent = preview.title + " · " + text;
@@ -861,7 +901,7 @@ function showApproval(run, approval) {
     }
   };
   const decide = async approved => {
-    if (!active()) return;
+    if (!active() || run.reconnecting) return;
     const body = {approval_id:approval.approval_id, approve:approved};
     if (editor && approved) {
       body.edits = editor.read();
@@ -1409,21 +1449,58 @@ function subscribeWebSocket(run) {
     }
   }
 
-  try {
-    socket = new WebSocket(scheme + location.host + base + "/runs/ws", protocol);
-    socket.onmessage = receive;
-    socket.onerror = socket.onclose = fallback;
-    timer = setTimeout(fallback, 10000);
-  } catch {
-    fallback();
+  function disconnected(event) {
+    if (!active()) return;
+    // 전송한 명령이나 HTTP 응답을 확인 중이면 기존 복구 경로에서만 결과를 확인한다.
+    const waiting = pending.size || send.disabled ||
+      run.question?.fields.disabled || run.pendingApproval?.approve.disabled;
+    const transient = !event?.code || [1000, 1001, 1005, 1006, 1011, 1012, 1013, 1014].includes(event.code);
+    if (!appliedRevision || ended || run.confirmed || waiting || !transient || run.retriedSocket) {
+      return fallback();
+    }
+    // 기존 요청과 타이머를 폐기한 뒤 같은 실행에 새 구독을 하나만 연다.
+    stream.close();
+    run.retriedSocket = run.reconnecting = true;
+    run.commandsReady = false;
+    if (run.question) run.question.card.inert = true;
+    if (run.pendingCard) run.pendingCard.inert = true;
+    run.closePreview?.();
+    run.closePreview = null;
+    run.search?.remove();
+    run.search = null;
+    resetTrace(run);
+    transportNotice.textContent = "WebSocket 연결이 끊겨 같은 실행에 다시 연결하고 있습니다.";
+    updateControls();
+    subscribeWebSocket(run);
   }
+
+  function connect() {
+    if (!active()) return;
+    if (run.confirmed) return finish(run, run.confirmed);
+    try {
+      socket = new WebSocket(scheme + location.host + base + "/runs/ws", protocol);
+      socket.onmessage = receive;
+      socket.onerror = socket.onclose = disconnected;
+      timer = setTimeout(fallback, 10000);
+    } catch {
+      fallback();
+    }
+  }
+
+  if (run.reconnecting) timer = setTimeout(connect, 250 + Math.random() * 250);
+  else connect();
 }
 
 // 서버가 이전 체크포인트로 복구됐을 수 있으므로 처음부터 보내는 추적은 새로 그린다.
-function replaySse(run) {
+function resetTrace(run) {
   run.events = [];
   run.rows.clear();
   $("#steps").replaceChildren();
+  $("#json").disabled = true;
+}
+
+function replaySse(run) {
+  resetTrace(run);
   subscribe(run);
 }
 
