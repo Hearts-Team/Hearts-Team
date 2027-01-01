@@ -93,11 +93,12 @@ async def _request(selected: Provider, query: str) -> list[Result] | None:
     try:
         with ApiAttempt(selected, "search") as attempt:
             async with (
-                asyncio.timeout(6),
+                asyncio.timeout(6) as deadline,
                 httpx.AsyncClient(transport=direct_transport(), trust_env=False) as client,
             ):
-                response = await client.post(url, headers=headers, json=payload)
-                attempt.http_status = response.status_code
+                with attempt.response_wait(deadline):
+                    response = await client.post(url, headers=headers, json=payload)
+                    attempt.http_status = response.status_code
                 response.raise_for_status()
                 schema = _TavilyResponse if selected == "tavily" else _ExaResponse
                 try:

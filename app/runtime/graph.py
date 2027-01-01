@@ -8,6 +8,7 @@ import json
 import logging
 from asyncio import CancelledError
 from collections.abc import Awaitable, Callable, Sequence
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol
 from uuid import UUID, uuid4, uuid5
@@ -1870,13 +1871,21 @@ class AgentRuntime:
             if not spec.recover or remaining <= 0 or waiting["reads"] >= MAX_RESULT_READS:
                 return False
             try:
-                async with asyncio.timeout(remaining):
-                    if not spec.wait_result or waiting["reads"]:
-                        await asyncio.sleep(max(0, waiting["due"] - now))
-                        return True
-                    return await spec.wait_result(
-                        action.model_copy(deep=True), result.model_copy(deep=True)
-                    )
+                # 지연 보고는 통화 서비스가 실제 대기 진입을 확인한다. 여기서는 재조회 간격만 잰다.
+                phase = (
+                    trace.log.phase("phone_result_wait")
+                    if action.tool_name == "make_phone_call"
+                    and (not spec.wait_result or waiting["reads"])
+                    else nullcontext()
+                )
+                with phase:
+                    async with asyncio.timeout(remaining):
+                        if not spec.wait_result or waiting["reads"]:
+                            await asyncio.sleep(max(0, waiting["due"] - now))
+                            return True
+                        return await spec.wait_result(
+                            action.model_copy(deep=True), result.model_copy(deep=True)
+                        )
             except ActionConflict:
                 raise
             except Exception:

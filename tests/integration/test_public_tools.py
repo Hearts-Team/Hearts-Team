@@ -227,6 +227,12 @@ def test_two_approved_tools_run_in_parallel_through_agent(monkeypatch, configure
     calls = [r for r in logs if r["stage"] == "tool"]
     assert len({r["call_id"] for r in calls}) == 2
     assert {r["tool_name"] for r in calls} == {"public_data"}
+    waits = [r for r in logs if r["stage"] == "public_api_wait"]
+    assert len(waits) == 4 and len({r["call_id"] for r in waits}) == 2
+    for parent in {r["call_id"] for r in calls}:
+        begin, end = [r for r in waits if r["parent_call_id"] == parent]
+        assert (begin["status"], end["status"]) == ("started", "completed")
+        assert begin["call_id"] == end["call_id"]
     assert len({r["run_id"] for r in logs}) == 1
     assert all(word not in str(logs) for word in [*names, "fixture-only", "가상 공항", "인천공항"])
     assert set(names) <= set(model.calls[0][0])

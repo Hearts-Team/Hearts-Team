@@ -162,7 +162,7 @@ def test_gate_and_scope(api_client, fixture):
 
 
 @pytest.mark.parametrize("platform", ["ios", "android"])
-def test_new_goal_and_screen(api_client, fixture, platform, api, monkeypatch):
+def test_new_goal_and_screen(api_client, fixture, platform, api, monkeypatch, run_logs):
     client, key, headers = api_client
     sent, replies = api
     monkeypatch.setenv("OPENAI_API_KEY", "offline-test")
@@ -218,6 +218,9 @@ def test_new_goal_and_screen(api_client, fixture, platform, api, monkeypatch):
     assert selected["command_id"] != old["command_id"]
     post("mobile", fresh, 409)
     post("mobile", fixture["after"], 409)
+    # 잘못된 명령 ID와 중복 요청은 현재 대기를 닫지 않는다.
+    ongoing = [e for e in run_logs() if e["stage"] == "device_response_wait"]
+    assert ongoing[-1]["status"] == "started"
     fixture["after"]["previous"]["command_id"] = selected["command_id"]
     assert post("mobile", fixture["after"])["kind"] == "done"
     result = client.get(path, headers=headers).json()
@@ -233,6 +236,23 @@ def test_new_goal_and_screen(api_client, fixture, platform, api, monkeypatch):
     assert "7500원" not in str(result) and old["command_id"] not in str(result)
     assert client.get(path, headers=key).status_code == 404
     post("mobile", fixture["after"], 409)
+
+    waits = [e for e in run_logs() if e["stage"] == "device_response_wait"]
+    # 첫 화면, 첫 명령(일시 정지), 재개 화면, 다음 명령에 대한 응답.
+    assert [e["status"] for e in waits] == [
+        "started",
+        "completed",
+        "started",
+        "stopped",
+        "started",
+        "completed",
+        "started",
+        "completed",
+    ]
+    assert len({e["call_id"] for e in waits}) == 4
+    for begin, end in zip(waits[::2], waits[1::2], strict=True):
+        assert begin["call_id"] == end["call_id"] and end["duration_ms"] >= 0
+    assert old["command_id"] not in str(waits) and selected["command_id"] not in str(waits)
 
 
 def test_invalid_screen_and_private_data(api_client, fixture, caplog):
@@ -258,7 +278,7 @@ def test_invalid_screen_and_private_data(api_client, fixture, caplog):
     assert marker not in caplog.text and headers["X-Mobile-Token"] not in caplog.text
 
 
-def test_pause_during_model_and_poll(api_client, fixture, monkeypatch):
+def test_pause_during_model_and_poll(api_client, fixture, monkeypatch, run_logs):
     client, _, headers = api_client
     fixture["start"]["mode"] = "openai"
     calls = []
@@ -297,6 +317,15 @@ def test_pause_during_model_and_poll(api_client, fixture, monkeypatch):
     assert "7천 원 이하만" in calls[1]["messages"][1].content
     assert headers["X-Mobile-Token"] not in str(calls)
     assert post("cancel", {})["status"] == "cancelled"
+    # 추론 중 일시 정지와 poll은 기기 대기를 만들지 않는다.
+    assert [e["status"] for e in run_logs() if e["stage"] == "device_response_wait"] == [
+        "started",
+        "completed",
+        "started",
+        "completed",
+        "started",
+        "cancelled",
+    ]
 
 
 @pytest.mark.parametrize(
@@ -563,12 +592,16 @@ def test_vision_scope_and_payload(api_client, fixture, api, caplog):
     client.post(path + "/cancel", headers=headers, json={}).raise_for_status()
 
 
-def test_timeout(api_client, fixture, monkeypatch):
+def test_timeout(api_client, fixture, monkeypatch, run_logs):
     client, _, headers = api_client
     monkeypatch.setattr(mobile, "TIMEOUT", 0.04)
     path = start(client, headers, fixture)
     time.sleep(0.08)
     assert client.get(path, headers=headers).json()["status"] == "failed"
+    assert [e["status"] for e in run_logs() if e["stage"] == "device_response_wait"] == [
+        "started",
+        "expired",
+    ]
 
 
 def test_search_scroll_and_lost_receipt(api_client, fixture, api, monkeypatch):

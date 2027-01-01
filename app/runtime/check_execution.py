@@ -20,6 +20,7 @@ from app.contracts.booking import ApprovedCall, CallEvidence
 from app.contracts.interfaces import ActionConflict, DispatchGate, OperationStore, ToolSpec
 from app.contracts.operations import ResourceReadError, same_action
 from app.contracts.proactivity import StaleProblem
+from app.core.logging import PhaseResult
 
 from .check_approval import SavedCandidate
 from .check_calendar import CalendarRead, invoke_calendar, verify_calendar
@@ -1016,11 +1017,33 @@ class CheckExecution:
             if run._slot is None:
                 return
             run._release(run._slot)
-            if remaining > 0:
-                await sleep(remaining)
-            if self.stopped() or run.now() >= until:
-                return
-            if await self._wait_report(action, resume_until) and not self.stopped():
+            timeout = None
+            result = PhaseResult()
+            try:
+                # 최소 조회 간격부터 보고 수신까지 한 구간으로 잰다. 재개 자리는 그 뒤에 얻는다.
+                with run.trace.log.phase("phone_result_wait", result=result):
+                    if remaining > 0:
+                        await sleep(remaining)
+                    if self.stopped():
+                        result.status = "cancelled"
+                        return
+                    if run.now() >= until:
+                        result.status, result.error_code = "failed", "TIMEOUT"
+                        return
+                    seconds = (resume_until - run.now()).total_seconds()
+                    if seconds <= 0:
+                        result.status, result.error_code = "failed", "TIMEOUT"
+                    elif self.providers.wait_report is not None:
+                        timeout = asyncio.timeout(seconds)
+                        async with timeout:
+                            await self.providers.wait_report(action.model_copy(deep=True))
+            except Exception as exc:
+                if timeout is None:
+                    raise
+                # 보고 대기 오류도 계측한 뒤, 원래처럼 기한이 남으면 조회로 결과를 확인한다.
+                logger.warning("통화 보고 대기 중단 (%s)", type(exc).__name__)
+            ready = seconds > 0 and (timeout is None or not timeout.expired())
+            if ready and not self.stopped():
                 await run.resume_after_report(resume_until)
         if not due <= run.now() < until or self.stopped():
             return
@@ -1079,21 +1102,6 @@ class CheckExecution:
             )
         except _PendingReadSkipped:
             return
-
-    async def _wait_report(self, action: Action, until: datetime) -> bool:
-        """재개할 시간이 남았는지만 반환한다. 결과는 원래 발신의 조회로만 판단한다."""
-        seconds = (until - self.run.now()).total_seconds()
-        if seconds <= 0:
-            return False
-        if self.providers.wait_report is None:
-            return True
-        timeout = asyncio.timeout(seconds)
-        try:
-            async with timeout:
-                await self.providers.wait_report(action.model_copy(deep=True))
-        except Exception as exc:
-            logger.warning("통화 보고 대기 중단 (%s)", type(exc).__name__)
-        return not timeout.expired()
 
     async def _record_phone(
         self,

@@ -125,10 +125,11 @@ async def list_primary_events(
         )
         with ApiAttempt("google_calendar", "list") as attempt:
             try:
-                response = await http.send(request, auth=None, follow_redirects=False)
+                with attempt.response_wait():
+                    response = await http.send(request, auth=None, follow_redirects=False)
+                    attempt.http_status = response.status_code
             except httpx.HTTPError:
                 raise ResourceReadError("unavailable") from None
-            attempt.http_status = response.status_code
             if response.status_code == 401 or (
                 response.status_code == 403 and not _throttled(response)
             ):
@@ -197,8 +198,9 @@ class GoogleCalendar:
     ) -> dict | None:
         try:
             with ApiAttempt("google_calendar", op) as attempt:
-                response = await self._http.get(url, headers=headers)
-                attempt.http_status = response.status_code
+                with attempt.response_wait():
+                    response = await self._http.get(url, headers=headers)
+                    attempt.http_status = response.status_code
                 if response.status_code != 200:
                     return None
                 try:
@@ -242,10 +244,11 @@ class GoogleCalendar:
         # 2) 쓰기 요청 자체에도 같은 버전 조건을 건다. 사이에 바뀌면 Google이 412로 거절한다.
         try:
             with ApiAttempt("google_calendar", "update") as attempt:
-                response = await self._http.put(
-                    url, json=body, headers=headers | {"If-Match": action.expected_revision}
-                )
-                attempt.http_status = response.status_code
+                with attempt.response_wait():
+                    response = await self._http.put(
+                        url, json=body, headers=headers | {"If-Match": action.expected_revision}
+                    )
+                    attempt.http_status = response.status_code
                 if response.status_code == 200:
                     try:
                         evidence = self._evidence(action, response.json())

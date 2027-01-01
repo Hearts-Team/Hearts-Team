@@ -9,6 +9,7 @@ import pytest
 
 from app.contracts.mobile_use import Element, MobileOffer, Observe, Screen
 from app.core.budget import BudgetExceeded
+from app.core.logging import RunLog
 from app.interaction import mobile_native, mobile_native_buttons, mobile_use
 from app.runtime import mobile
 
@@ -74,6 +75,7 @@ class Phone:
 
         self.run.publish = publish
         self.run.trace = SimpleNamespace(
+            log=RunLog(uuid4(), uuid4(), mock=True),
             usage=SimpleNamespace(routes=object()),
             invoke_model=lambda call: call,
             keep=lambda kind, **data: self.records.append((kind, data)),

@@ -242,8 +242,9 @@ async def lookup(item: dict, args: dict) -> tuple[str, ToolOutcome]:
         provider = "odcloud" if source["id"] in _OD_PATHS else "public_data"
         # 바깥 기한이 먼저 끝나면 작업 스레드가 뒤늦게 성공해도 다시 기록하지 않는다.
         with ApiAttempt(provider, "lookup") as attempt:
-            async with asyncio.timeout(timeout + 2):
-                data = await asyncio.to_thread(request, attempt=attempt)
+            with attempt.response_wait():
+                async with asyncio.timeout(timeout + 2):
+                    data = await asyncio.to_thread(request, attempt=attempt)
             rows = _rows(data, item["output_fields"], key)
             attempt.empty = not rows
             if isinstance(data, dict) and "error" in data:

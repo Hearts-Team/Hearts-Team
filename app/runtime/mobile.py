@@ -29,6 +29,7 @@ from app.contracts.mobile_use import (
     SteerReply,
     Update,
 )
+from app.core.logging import Status
 from app.core.throttling import failure_code
 from app.interaction import mobile_native, mobile_use
 from app.interaction.mobile_navigation import Navigation, controls_key, page_key
@@ -123,6 +124,7 @@ class MobileSession:
         self.controls: dict[UUID, tuple[bytes, SteerReply]] = {}
         self.issued: dict[UUID, int] = {}
         self.awaiting: UUID | None = None
+        self._device_wait: tuple[UUID, float] | None = None
         self.previous: dict | None = None
         # 일시 정지 때 직전 화면은 버리지만 결과를 모르는 담기는 재발행하지 않는다.
         self.cart_command: UUID | None = None
@@ -147,6 +149,24 @@ class MobileSession:
     def _envelope(self) -> dict:
         return {"session_id": self.offer.session_id, "intent_rev": self.grant.intent_rev}
 
+    def _start_device_wait(self) -> None:
+        # 화면 요청과 응답은 다른 HTTP 요청에서 처리되므로 ContextVar를 넘기지 않는다.
+        call_id = uuid4()
+        self._device_wait = (call_id, monotonic())
+        self.trace.log.event("device_response_wait", "started", call_id=call_id)
+
+    def _finish_device_wait(self, status: Status) -> None:
+        if self._device_wait is None:
+            return
+        call_id, started = self._device_wait
+        self._device_wait = None
+        self.trace.log.event(
+            "device_response_wait",
+            status,
+            call_id=call_id,
+            duration_ms=round((monotonic() - started) * 1000, 3),
+        )
+
     def _discard(self) -> None:
         if self.pending is not None:
             self.pending.cancel()
@@ -161,6 +181,7 @@ class MobileSession:
     def end(self, status: TaskStatus, message: str) -> None:
         if self.closed.is_set():
             return
+        self._finish_device_wait("cancelled" if status == TaskStatus.CANCELLED else "expired")
         self._discard()
         self.controls.clear()
         self.issued.clear()
@@ -173,6 +194,8 @@ class MobileSession:
         self.publish(status, message)
 
     async def serve(self) -> None:
+        if not self.closed.is_set():
+            self._start_device_wait()
         try:
             async with asyncio.timeout(max(0, self.deadline - monotonic())):
                 await self.closed.wait()
@@ -197,6 +220,7 @@ class MobileSession:
         if event.intent_rev != self.grant.intent_rev or len(self.controls) >= 60:
             raise conflict()
         if event.kind == "pause" and not self.paused:
+            self._finish_device_wait("stopped")
             self.paused = True
             self.grant.intent_rev += 1
             if self.native:
@@ -209,6 +233,7 @@ class MobileSession:
                 self.instructions.append(event.text)
                 self.cart_quantity = event.cart_quantity
             self.paused = False
+            self._start_device_wait()
         else:
             raise conflict()
         reply = SteerReply(**self._envelope(), phase="paused" if self.paused else "awaiting_screen")
@@ -267,6 +292,7 @@ class MobileSession:
             # 재개 첫 화면에 늦게 도착한 이전 버전의 결과가 붙을 수 있다.
             if self.issued.get(receipt.command_id, self.grant.intent_rev) >= self.grant.intent_rev:
                 raise conflict()
+        self._finish_device_wait("completed")
         if receipt:
             # 기기가 돌려준 결과와 다음 관찰을 잇는다. 후속 판단이 없어도 결과는 사라지지 않는다.
             self.trace.keep(
@@ -525,6 +551,7 @@ class MobileSession:
             target_index=target_index,
             args=prior_args,
         )
+        self._start_device_wait()
         return command
 
     def _unconfirmed(self) -> str:
