@@ -94,6 +94,7 @@ class DetailTrial:
                         "call_id",
                         "parent_call_id",
                         "attempt",
+                        "role",
                         "status",
                         "model_id",
                         "error_code",
@@ -159,20 +160,22 @@ class DetailTrial:
         return DetailSession(self, offer, digest, goal)
 
     def build(self, role, routes):
-        if role != ModelRole.TOOL_SELECT or not routes.uses_openai(role):
+        schema = {ModelRole.TOOL_SELECT: RouteChoice, ModelRole.MOBILE_PLAN: Choice}.get(role)
+        if schema is None or not routes.uses_openai(role):
             raise ValueError("시험에 없는 모델 역할입니다.")
-        return DetailModel(self, self.build_model(role, routes))
+        return DetailModel(self, self.build_model(role, routes), schema)
 
 
 class DetailModel:
     """Gateway의 전송 재시도 안에서 같은 요청을 관찰한다. SDK와 예산 검사는 그대로 쓴다."""
 
-    def __init__(self, trial, model):
+    def __init__(self, trial, model, schema):
         self.trial = trial
         self.model = model
+        self.schema = schema
 
     def with_structured_output(self, schema):
-        if schema not in (Choice, RouteChoice):
+        if schema is not self.schema:
             raise ValueError("시험에 없는 판단입니다.")
         chain = self.model.with_structured_output(schema)
         trial = self.trial
@@ -186,7 +189,9 @@ class DetailModel:
                 if data != {"message": GOAL} or trial.route_id not in (None, tracker.run_id):
                     raise ValueError("첫 시험 문장만 허용합니다.")
                 trial.route_id = tracker.run_id
-                trial.emit("route_input", role="tool_select", direct=True, goal_matches=True)
+                trial.emit(
+                    "route_input", role=ModelRole.TOOL_SELECT, direct=True, goal_matches=True
+                )
                 choice = await chain.ainvoke(messages, **options)
                 trial.emit("route_choice", basis=choice.device_basis, kind=choice.kind)
                 route = choice.route(RouteRequest(**data))
@@ -228,7 +233,7 @@ class DetailModel:
             call = tracker.log.parent_call_id
             trial.emit(
                 "input",
-                role="tool_select",
+                role=ModelRole.MOBILE_PLAN,
                 call_id=call,
                 goal_form=goal_form,
                 capabilities=data["capabilities"],

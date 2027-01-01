@@ -4,8 +4,9 @@ import asyncio
 import os
 import re
 import secrets
+from collections import Counter
 from collections.abc import Callable
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
 from functools import cache
 from ipaddress import IPv4Address
 from pathlib import Path
@@ -13,7 +14,7 @@ from typing import Annotated
 from uuid import UUID, uuid5
 
 import httpx
-from fastapi import APIRouter, Body, FastAPI, HTTPException, Request
+from fastapi import APIRouter, Body, FastAPI, HTTPException, Request, WebSocket
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
@@ -22,11 +23,13 @@ from pydantic import Field, SecretStr
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
+from starlette.requests import HTTPConnection
 
 from app.contracts import Scope
 from app.contracts.files import FileSupport
 from app.contracts.interfaces import WidgetProvider
 from app.contracts.mobile_use import MobileConfig
+from app.core import dashboard_access, dashboard_aws
 from app.core.config import (
     BROWSER_TIMEOUT,
     MAX_BROWSER_MODEL_CALLS,
@@ -81,13 +84,29 @@ from app.memory.router import router as memory_router
 from app.proactivity.mail_run import MailRuns
 from app.proactivity.memory_proposals import MemoryProposals
 from app.proactivity.router import router as proposal_router
-from app.runtime import file_api, mobile
+from app.runtime import file_api, mobile, planner
+from app.runtime import match as first_match
 from app.runtime.check_requests import CheckProviders
 from app.runtime.checkpoint import RuntimeStore
 from app.runtime.clarification import QUESTION_RULES, ask_user
 from app.runtime.demo import get_schedule
 from app.runtime.graph import ACTION_PROMPTS, READ_PROMPTS
-from app.runtime.router import check_router, lifespan, mobile_router, router, start_read
+from app.runtime.router import (
+    check_router,
+    dashboard_router,
+    lifespan,
+    mobile_router,
+    prepare_read,
+    router,
+    start_gateway,
+    start_queue,
+    start_read,
+    start_tools,
+    submit_read,
+)
+from app.websocket_v1 import PROTOCOL
+from app.websocket_v1.control import CommandBook
+from app.websocket_v1.playground import android_timeline, follow_run, timeline
 
 WEB = Path(__file__).with_name("web")
 SCOPES = UUID("7d0f5c1e-5a0b-4f0e-9b57-3c1d6d1f2a84")
@@ -98,6 +117,10 @@ SIGNUP_PREFIXES = (google_login.PUBLIC_PREFIX, *social_login.PUBLIC_PREFIXES)
 
 
 class Config(ServerConfig):
+    match: dict[str, int | bool] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    android_7b: bool | None = Field(default=None, exclude_if=lambda value: value is None)
     attachments: FileSupport | None = Field(
         default=None, description="채팅에 파일을 첨부할 수 있는 한도. null이면 보낼 수 없습니다."
     )
@@ -105,9 +128,12 @@ class Config(ServerConfig):
 
 class WebConfig(Config):
     team_usage: bool
+    read_tools: dict[str, bool]
+    runtime_7a: bool
+    runtime_read_receipts: bool
 
 
-def shared_access() -> Callable[[Request, bool], bool]:
+def shared_access() -> Callable[[HTTPConnection, bool], bool]:
     """시작할 때 설정을 검증하고, 인증 프록시가 덮어쓴 헤더만 사용한다."""
     try:
         host = str(IPv4Address(os.getenv("PLAYGROUND_HOST", "")))
@@ -117,7 +143,7 @@ def shared_access() -> Callable[[Request, bool], bool]:
     if not re.fullmatch(r"[0-9a-f]{64}", key):
         raise RuntimeError("PLAYGROUND_PROXY_KEY에는 32바이트 난수의 소문자 hex 값이 필요합니다.")
 
-    def trusted(request: Request, api: bool) -> bool:
+    def trusted(request: HTTPConnection, api: bool) -> bool:
         headers = request.headers
         if headers.get("host") != host or headers.get("x-forwarded-proto") != "https":
             return False
@@ -125,7 +151,7 @@ def shared_access() -> Callable[[Request, bool], bool]:
             return False
         # Basic 인증과 세션 쿠키는 브라우저가 자동으로 보내므로 상태 변경 요청에는 Origin도 필요하다.
         origins = headers.getlist("origin")
-        if origins or (not api and request.method not in {"GET", "HEAD"}):
+        if origins or (not api and request.scope.get("method") not in {"GET", "HEAD"}):
             return origins == [f"https://{host}"]
         return True
 
@@ -177,15 +203,35 @@ def install_playground(
     if settings and settings.result_url:
         app.post(RESULT_PATH, include_in_schema=False)(app.state.phone.receive)
     trusted = shared_access() if shared else None
+    dashboard = dashboard_access.DashboardAccess() if shared else None
     engine = key_database() if shared else None
     app.state.person_of = KeyPeople(engine) if engine is not None else None
     admin = os.getenv("DEVELOPER_KEYS_ADMIN", "").strip() if engine is not None else ""
     team_usage_key_id = os.getenv("HEARTS_TEAM_USAGE_KEY_ID", "").strip().lower()
+    android_all = os.getenv("HEARTS_ANDROID_7A_ALL") == "1"
+    android_queue_user = os.getenv("HEARTS_ANDROID_7A_USER_ID", "").strip().lower()
+    android_socket_user = os.getenv("HEARTS_ANDROID_7B_USER_ID", "").strip().lower()
+    android_decision_all = android_all and os.getenv("HEARTS_ANDROID_7C_ALL") == "1"
+    android_decision_user = os.getenv("HEARTS_ANDROID_7C_USER_ID", "").strip().lower()
+    android_gateway_user = os.getenv("HEARTS_ANDROID_GATEWAY_USER_ID", "").strip().lower()
+    android_gateway = os.getenv("HEARTS_ANDROID_GATEWAY_POLICY", "").strip().lower()
+    # 전체 적용 시 한 계정에만 지정한 고정 모델을 다른 사용자에게 전파하지 않는다.
+    if android_all:
+        android_gateway = "auto"
+    elif android_gateway_user != android_queue_user or android_gateway not in (
+        "auto",
+        "luna",
+        "terra",
+    ):
+        android_gateway = None
     if engine is not None:
         install_team_usage(app, engine)
         if admin:
             install_key_management(app, engine)
+        if admin or (dashboard and dashboard.keys is not None):
             app.include_router(answer_reports.admin)
+        app.include_router(dashboard_aws.router)
+        app.include_router(dashboard_router)
 
         @app.exception_handler(SQLAlchemyError)
         async def database_error(request: Request, exc: SQLAlchemyError):
@@ -221,8 +267,15 @@ def install_playground(
     async def private_input(request: Request, exc: RequestValidationError):
         if request.url.path in (
             "/api/answer-reports",
+            "/runs/records/search",
+            "/api/runs/records/search",
             "/api/account",
             "/runs/read",
+            "/runs/tools",
+            "/runs/gateway",
+            "/runs/queue",
+            "/runs/queue/prepare",
+            "/runs/queue/submit",
             "/runs/status",
             "/api/runs/status",
         ):
@@ -241,7 +294,11 @@ def install_playground(
                 {"detail": "일정·알림·제안 또는 기기 입력을 확인하세요."}, status_code=422
             )
         if request.url.path.startswith(file_api.UPLOAD_PATHS):
+            if request.method == "POST" and request.url.path in file_api.UPLOAD_PATHS:
+                file_api.record_upload_refusal(request, 422)
             return JSONResponse({"detail": "첨부 파일의 번호를 확인하세요."}, status_code=422)
+        if request.url.path.startswith("/api/runs/match"):
+            return JSONResponse({"detail": "첫 대화 입력을 확인하세요."}, status_code=422)
         if request.url.path.startswith(("/runs/memory", "/api/runs/memory")):
             # 기본 응답에는 사용자가 쓴 글이 들어간다.
             return JSONResponse(
@@ -251,6 +308,21 @@ def install_playground(
         return await request_validation_exception_handler(request, exc)
 
     sessions = PlaygroundSessions()
+    sockets: Counter[Scope] = Counter()
+
+    def android_subscription(connection: HTTPConnection, scope: Scope) -> bool:
+        return (
+            str(scope.user_id) == android_socket_user
+            and (android_all or android_socket_user == android_queue_user)
+            and connection.headers.getlist("x-hearts-platform") == ["android"]
+            and "x-mobile-token" not in connection.headers
+        )
+
+    async def session_user(request: HTTPConnection, key_id: UUID | None) -> str | None:
+        if engine is None or key_id is None or sessions.key_id(request) != key_id:
+            return None
+        owner = await run_in_threadpool(session_owner, engine, key_id)
+        return owner if sessions.key_id(request) == key_id else None
 
     async def shared_request(request: Request, call_next):
         path = request.url.path
@@ -260,6 +332,11 @@ def install_playground(
         if (path in PUBLIC_ASSETS or path == SCHEMA_PATH) and request.method in {"GET", "HEAD"}:
             return await call_next(request)
 
+        # A first installation can choose a face before signing in. Never expose user state here.
+        if path == "/api/runs/match/capabilities" and request.method == "GET":
+            if first_match.enabled() and os.getenv("HEARTS_MATCH_USER_ID") == "all":
+                return JSONResponse(first_match.SUPPORT)
+            return JSONResponse({"detail": "사용할 수 없어요."}, status_code=404)
         if path == "/logout" and request.method == "POST":
             return sessions.logout(request)
         if request.method == "POST" and path in social_paths:
@@ -295,7 +372,7 @@ def install_playground(
             if path.startswith("/developer/keys") or engine is None:
                 return JSONResponse({"detail": "팀원 인증이 필요합니다."}, status_code=403)
             key_id = sessions.key_id(request)
-            owner = await run_in_threadpool(session_owner, engine, key_id) if key_id else None
+            owner = await session_user(request, key_id)
             if owner is None:
                 if path in {"/", "/index.html"} and request.method in {"GET", "HEAD"}:
                     return FileResponse(WEB / "login.html")
@@ -337,6 +414,18 @@ def install_playground(
             and str(session_key_id) == team_usage_key_id
         )
         request.state.scope = scope_for(*identity)
+        # 인증된 API 사용자만 대상이다. 플랫폼과 일반 채팅 형식은 실행 접수 시 확인한다.
+        request.state.android_queue = identity[0] == "api" and (
+            android_all or str(request.state.scope.user_id) == android_queue_user
+        )
+        request.state.android_7b = identity[0] == "api" and android_subscription(
+            request, request.state.scope
+        )
+        request.state.android_gateway = android_gateway if request.state.android_queue else None
+        # 7a와 7c를 모두 전체 적용한 경우에만 단일 계정 밖으로 확대한다.
+        request.state.android_decision = request.state.android_queue and (
+            android_decision_all or str(request.state.scope.user_id) == android_decision_user
+        )
         # 앱에서 연결한 Gmail은 API 소유 범위에 있다. 같은 키로 로그인한 웹 화면은 조회에만 쓴다.
         request.state.app_scope = (
             scope_for("api", identity[1]) if request.state.web_session else None
@@ -346,6 +435,7 @@ def install_playground(
         if request.method == "POST" and path in file_api.UPLOAD_PATHS:
             if refusal := file_api.refused_size(request):
                 status, detail = refusal
+                file_api.record_upload_refusal(request, status)
                 return JSONResponse({"detail": detail}, status_code=status)
             return await call_next(request)
         mobile_body = request.method == "POST" and (
@@ -370,7 +460,44 @@ def install_playground(
 
     @app.middleware("http")
     async def check_access(request: Request, call_next):
-        if (
+        is_dashboard = request.headers.get("host") == dashboard_access.HOST
+        if is_dashboard:
+            if not dashboard or not dashboard_access.permitted(request):
+                return JSONResponse(
+                    {"detail": "대시보드 경로가 아닙니다."},
+                    404,
+                    headers={"Cache-Control": "no-store"},
+                )
+            actor = await run_in_threadpool(dashboard.authenticate, request)
+            if not actor:
+                return JSONResponse(
+                    {"detail": "Cloudflare Access 인증이 필요합니다."},
+                    403,
+                    headers={"Cache-Control": "no-store"},
+                )
+            request.state.can_view_dashboard = True
+            request.state.inspector_configured = dashboard.inspect_owner is not None
+            request.state.can_manage_keys = False
+            request.state.can_view_metrics = True
+            request.state.scope = scope_for("dashboard", actor)
+            try:
+                response = await call_next(request)
+            except SQLAlchemyError:
+                response = unavailable()
+            response.headers["Content-Security-Policy"] = (
+                "default-src 'none'; script-src 'self'; style-src 'self'; "
+                "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; "
+                "base-uri 'none'; form-action 'self'"
+            )
+            response.headers["Referrer-Policy"] = "no-referrer"
+            response.headers["X-Content-Type-Options"] = "nosniff"
+        elif os.path.normpath("/" + request.scope["path"].lstrip("/")).startswith("/dashboard"):
+            return JSONResponse(
+                {"detail": "전용 관리자 주소를 사용하세요."},
+                403,
+                headers={"Cache-Control": "no-store"},
+            )
+        elif (
             settings
             and settings.result_url
             and request.scope["path"] == RESULT_PATH
@@ -378,16 +505,16 @@ def install_playground(
         ):
             # 이 단일 경로만 KAT 전용 인증을 거치며 일반 세션을 생성하지 않는다.
             return await call_next(request)
-        if (
+        elif (
             app.state.gmail_mail
             and request.scope["path"] == gmail_mail.PUSH_PATH
             and request.method == "POST"
         ):
             # Google이 서명한 토큰을 경로 안에서 확인한다.
             return await call_next(request)
-        if shared and request.scope["path"] == "/health" and request.method == "GET":
+        elif shared and request.scope["path"] == "/health" and request.method == "GET":
             return await call_next(request)
-        if trusted is not None:
+        elif trusted is not None:
             try:
                 response = await shared_request(request, call_next)
             except SQLAlchemyError:
@@ -425,10 +552,13 @@ def install_playground(
             tools.append({"name": "show_on_map", "description": nearby.MAP_DESCRIPTION})
         if transport.enabled():
             tools.append({"name": "browser_use", "description": WEB_DESCRIPTION})
-        tools.append({"name": ask_user.name, "description": ask_user.description})
+        for tool in (ask_user, planner.plan_task):
+            tools.append({"name": tool.name, "description": tool.description})
         service = (
             getattr(request.state, "booking", None) if request.url.path == "/api/config" else None
         )
+        turns = request.state.storage.turns
+        queue_available = bool(turns and turns.available)
         return {
             "inbox": inbox.config(request) if service else None,
             "booking": {
@@ -440,8 +570,12 @@ def install_playground(
                 "push_platforms": sorted(service.outbox.senders) if service else [],
             },
             "phone_enabled": settings is not None,
+            "android_7b": request.state.android_7b or None,
+            "match": first_match.SUPPORT if first_match.available(request) else None,
             "memory_enabled": conversation.enabled(),
             "memory": {"answers": conversation.enabled(), "proposals": conversation.enabled()},
+            "runtime_7a": queue_available,
+            "runtime_read_receipts": queue_available,
             "continues_runs": True,
             "location_requests": kakao_local.enabled(),
             "user_id": request.state.scope.user_id,
@@ -449,17 +583,23 @@ def install_playground(
             "web_session": request.state.web_session,
             "developer_keys": request.state.can_manage_keys,
             "team_usage": request.state.can_view_team_usage,
+            "read_tools": {
+                "browser": transport.enabled() and request.state.scope.account_id is None,
+                "calendar": isinstance(request.state.storage.store, RuntimeStore),
+            },
             "default_mode": default_mode(),
             "openai_auto": automatic_routing(),
             "openai_model": openai_model_id() if os.getenv("OPENAI_API_KEY", "").strip() else None,
             "bedrock_model": model_id,
-            "system_prompt": (ACTION_PROMPTS if settings else READ_PROMPTS).system + QUESTION_RULES,
+            "system_prompt": (ACTION_PROMPTS if settings else READ_PROMPTS).system
+            + QUESTION_RULES
+            + planner.RULES,
             "tools": tools,
             "mobile_use": MobileConfig(
                 **mobile.SUPPORT.model_dump(),
                 routing=True,
                 vision=mobile.iphone_enabled()
-                and ModelRoutes.load(default_mode()).uses_openai(ModelRole.TOOL_SELECT),
+                and ModelRoutes.load(default_mode()).uses_openai(ModelRole.MOBILE_PLAN),
             )
             if mobile.enabled(request)
             else None,
@@ -517,7 +657,7 @@ def install_playground(
                     stack.callback(watching.cancel)
                 # 저장소와 사용량 원장을 닫기 전에 진행 중인 확인을 멈춘다.
                 stack.push_async_callback(proposals.close)
-                state = {**state, "memory_proposals": proposals}
+                state = {**state, "memory_proposals": proposals, "ws_commands": CommandBook()}
                 state["operations"] = state["booking"].operations if state["booking"] else None
                 if state["booking"] and not getattr(app.state, "journey_lab", None):
                     if binding := Partner.configured():
@@ -555,6 +695,83 @@ def install_playground(
     routes = APIRouter(lifespan=playground_lifespan)
     routes.get("/config", response_model=WebConfig, tags=["설정"], summary="서버 설정 조회")(config)
     routes.post("/runs/read", status_code=202, include_in_schema=False)(start_read)
+    routes.post("/runs/tools", status_code=202, include_in_schema=False)(start_tools)
+    routes.post("/runs/gateway", status_code=202, include_in_schema=False)(start_gateway)
+    routes.post("/runs/queue", status_code=202, include_in_schema=False)(start_queue)
+    routes.post("/runs/queue/prepare", include_in_schema=False)(prepare_read)
+    routes.post("/runs/queue/submit", status_code=202, include_in_schema=False)(submit_read)
+    routes.get("/runs/{run_id}/timeline", include_in_schema=False)(timeline)
+
+    @routes.websocket("/runs/ws")
+    async def watch(socket: WebSocket):
+        # HTTP 미들웨어는 소켓에 적용되지 않는다. 수락 전에 웹과 같은 신원을 확인한다.
+        headers = socket.headers
+        if (
+            socket.scope.get("query_string")
+            or socket.scope.get("subprotocols") != [PROTOCOL]
+            or len(headers.getlist("origin")) != 1
+            or len(headers.getlist("host")) != 1
+            or any(key in headers for key in ("x-api-key", "authorization", "x-mobile-token"))
+        ):
+            return await socket.close(code=1008)
+
+        key_id = None
+        if trusted is None:
+            scheme = "https" if socket.url.scheme == "wss" else "http"
+            if (
+                not socket.client
+                or socket.client.host not in {"127.0.0.1", "::1"}
+                or headers["origin"] != f"{scheme}://{headers['host']}"
+            ):
+                return await socket.close(code=1008)
+            identity = ("local", "local")
+        elif (
+            len(headers.getlist("x-forwarded-proto")) != 1
+            or len(headers.getlist("x-hearts-proxy-key")) != 1
+            or not trusted(socket, False)
+        ):
+            return await socket.close(code=1008)
+        elif user := headers.get("x-hearts-user"):
+            if (
+                headers.getlist("x-hearts-user") != [user]
+                or not re.fullmatch(r"[a-zA-Z0-9._@+-]{1,128}", user)
+                or "cookie" in headers
+            ):
+                return await socket.close(code=1008)
+            identity = ("basic", user)
+        else:
+            key_id = sessions.key_id(socket)
+            try:
+                owner = await session_user(socket, key_id)
+            except SQLAlchemyError:
+                owner = None
+            if not owner:
+                return await socket.close(code=1008)
+            identity = ("session", owner)
+
+        scope = scope_for(*identity)
+        if sockets[scope] >= 8 or sockets.total() >= 128:
+            return await socket.close(code=1013)
+
+        async def allowed():
+            if key_id is None:
+                return True
+            with accounts.enter(identity[1], False):
+                return await session_user(socket, key_id) == identity[1]
+
+        def command_access():
+            # HTTP와 같이 명령 처리와 계정 삭제가 겹치지 않게 한다. 구독 중에는 점유하지 않는다.
+            return accounts.enter(identity[1], False) if key_id is not None else nullcontext()
+
+        sockets[scope] += 1
+        try:
+            socket.state.scope = scope
+            await follow_run(socket, allowed, socket.state.ws_commands, command_access)
+        finally:
+            sockets[scope] -= 1
+            if not sockets[scope]:
+                del sockets[scope]
+
     routes.include_router(endpoints)
     if not shared:
         install_openai_key(routes)
@@ -570,6 +787,60 @@ def install_playground(
         api.include_router(account.router)
         api.include_router(answer_reports.router)
         api.include_router(mobile_router)
+        api.get("/runs/{run_id}/timeline", include_in_schema=False)(android_timeline)
+
+        @api.websocket("/runs/ws")
+        async def watch_android(socket: WebSocket):
+            # WebSocket은 HTTP 미들웨어를 거치지 않는다. 웹 세션·Basic과 섞지 않는다.
+            headers = socket.headers
+            if (
+                not android_socket_user
+                or trusted is None
+                or socket.scope.get("query_string")
+                or socket.scope.get("subprotocols") != [PROTOCOL]
+                or any(
+                    name in headers
+                    for name in (
+                        "origin",
+                        "cookie",
+                        "authorization",
+                        "x-hearts-user",
+                        "x-mobile-token",
+                    )
+                )
+                or any(
+                    len(headers.getlist(name)) != 1
+                    for name in ("host", "x-forwarded-proto", "x-hearts-proxy-key")
+                )
+                or not trusted(socket, True)
+            ):
+                return await socket.close(code=1008)
+            try:
+                key = await run_in_threadpool(authenticate, engine, headers.getlist("x-api-key"))
+            except SQLAlchemyError:
+                key = None
+            if key is None:
+                return await socket.close(code=1008)
+            scope = scope_for("api", key.owner)
+            if not android_subscription(socket, scope):
+                return await socket.close(code=1008)
+            if sockets[scope] >= 8 or sockets.total() >= 128:
+                return await socket.close(code=1013)
+
+            async def allowed():
+                with accounts.enter(key.owner, False):
+                    return await run_in_threadpool(session_owner, engine, key.id) == key.owner
+
+            sockets[scope] += 1
+            try:
+                socket.state.scope = scope
+                socket.state.usage_key_id = usage_id(key.id)
+                await follow_run(socket, allowed, None, nullcontext)
+            finally:
+                sockets[scope] -= 1
+                if not sockets[scope]:
+                    del sockets[scope]
+
         api.get("/config", response_model=Config, tags=["설정"], summary="서버 설정 조회")(config)
         api.include_router(agenda.router)
         api.include_router(gmail_connection.router)
@@ -577,6 +848,7 @@ def install_playground(
         api.include_router(widget_router)
         api.include_router(inbox.router)
         api.include_router(gmail_mail.router)
+        api.include_router(first_match.router)
         api.include_router(endpoints)
         if check_providers is not None:
             app.state.check_providers = check_providers
@@ -591,6 +863,11 @@ def install_playground(
         @routes.api_route(SCHEMA_PATH, methods=["GET", "HEAD"], include_in_schema=False)
         async def openapi_document():
             return schema
+
+    @routes.websocket("/{path:path}")
+    async def unsupported_socket(socket: WebSocket):
+        # 정적 파일 처리기는 HTTP만 받는다. 등록하지 않은 소켓 경로를 거절한다.
+        await socket.close(code=1008)
 
     app.include_router(routes)
     app.mount("/", StaticFiles(directory=WEB, html=True), name="web")

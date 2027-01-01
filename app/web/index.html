@@ -72,13 +72,46 @@
         <div id="history" role="log" aria-live="polite"></div>
       </div>
       <footer>
-        <div class="loop-bar">
-          <span id="loopLabel">Agent Loop</span>
-          <div class="loop-options" role="radiogroup" aria-labelledby="loopLabel">
-            <label><input type="radio" name="loop" value="default" id="defaultLoop" autocomplete="off" checked><span>기존</span></label>
-            <label><input type="radio" name="loop" value="7c" id="readLoop" autocomplete="off"><span>7c · 읽기 전용</span></label>
+        <div class="run-options">
+          <div class="loop-bar">
+            <span id="runtimeLabel">Runtime</span>
+            <div class="loop-options" role="radiogroup" aria-labelledby="runtimeLabel">
+              <label><input type="radio" name="runtime" value="default" id="defaultRuntime" autocomplete="off" checked><span>기존</span></label>
+              <label><input type="radio" name="runtime" value="7a" id="queueRuntime" autocomplete="off" disabled><span>7a · 큐 + Worker</span></label>
+            </div>
+          </div>
+          <div class="loop-bar">
+            <span id="loopLabel">Agent Loop</span>
+            <div class="loop-options" role="radiogroup" aria-labelledby="loopLabel">
+              <label><input type="radio" name="loop" value="default" id="defaultLoop" autocomplete="off" checked><span>기존</span></label>
+              <label><input type="radio" name="loop" value="7c" id="readLoop" autocomplete="off"><span>7c · 읽기 전용</span></label>
+              <label><input type="radio" name="loop" value="7c-tools" id="toolsLoop" autocomplete="off" disabled><span>7c · 실제 조회</span></label>
+            </div>
+          </div>
+          <div class="loop-bar">
+            <span id="transportLabel">전송 방식</span>
+            <div class="loop-options" role="radiogroup" aria-labelledby="transportLabel">
+              <label><input type="radio" name="transport" value="sse" id="sseTransport" autocomplete="off" checked><span>SSE</span></label>
+              <label><input type="radio" name="transport" value="7b" id="wsTransport" autocomplete="off"><span>7b · WebSocket</span></label>
+              <label title="답변·승인·거절·취소도 WebSocket으로 전송"><input type="radio" name="transport" value="7b-commands" id="commandTransport" autocomplete="off"><span>7b · 양방향</span></label>
+              <label title="명령을 보내는 WebSocket으로 상태·실행 추적·결과도 수신"><input type="radio" name="transport" value="7b-details" id="detailTransport" autocomplete="off"><span>7b · 상세 수신</span></label>
+            </div>
+          </div>
+          <div class="loop-bar">
+            <label for="llmGateway">LLM Gateway</label>
+            <div class="picker gateway-picker">
+              <select id="llmGateway" autocomplete="off" disabled>
+                <option value="" selected>서버 기본</option>
+                <option value="auto">자동 · Luna / Terra</option>
+                <option value="luna">Luna 고정</option>
+                <option value="terra">Terra 고정</option>
+                <option value="hybrid" disabled>혼합 · 7c</option>
+              </select>
+              <svg aria-hidden="true"><use href="#down"/></svg>
+            </div>
           </div>
         </div>
+        <p id="transportNotice" role="status"></p>
         <form>
           <textarea id="question" aria-label="메시지" rows="1" maxlength="4000" placeholder="Hearts에게 메시지를 보내세요"></textarea>
           <button type="button" class="outline" id="phone" hidden title="입력한 내용으로 전화 초안 만들기">전화 준비</button>
@@ -139,5 +172,17 @@
     <div class="toolbar"><h2 id="dialogTitle"></h2><button id="close" aria-label="닫기"><svg><use href="#icon-close"/></svg></button></div>
     <div id="detail"></div>
   </dialog>
+  <template id="recordConsent">
+    <div class="record-consent">
+      <p>동의한 뒤 이 계정으로 <strong>웹 Playground에서 새로 시작한 실행</strong>만 기록합니다. Mock 실행은 제외하며 앱·API와 민감정보 기억 동의에는 영향을 주지 않습니다.</p>
+      <div class="consent-fact"><strong>목적과 열람자</strong><span>권한이 있는 운영자만 실행을 확인해 오류를 찾고 동작을 개선합니다. 모델 학습에는 쓰지 않습니다.</span></div>
+      <div class="consent-fact"><strong>기록할 내용</strong><span>요청과 앞 대화, 기억·일정·메일·화면의 글 등 모델 입력과 답변, 도구 입력과 결과, 승인과 최종 답변, 실행·파일 ID와 처리 결과를 저장합니다.</span></div>
+      <div class="consent-fact"><strong>민감정보 주의</strong><span>이미지·파일 원본은 저장하지 않습니다. 비밀값을 가려도 건강 정보, 다른 사람의 정보나 인식하지 못한 비밀값이 원문에 남을 수 있습니다.</span></div>
+      <div class="consent-fact"><strong>보관과 철회</strong><span>기록한 날부터 30일간 보관합니다. 언제든 여기서 철회할 수 있으며, 철회하거나 탈퇴하면 기존 개선용 기록도 즉시 삭제합니다.</span></div>
+      <div class="consent-fact"><strong>선택 사항</strong><span>동의하지 않아도 불이익 없이 Playground를 이용할 수 있습니다.</span></div>
+      <p role="status" tabindex="-1"></p>
+      <div class="consent-actions"></div>
+    </div>
+  </template>
 </body>
 </html>

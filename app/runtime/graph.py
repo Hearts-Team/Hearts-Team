@@ -3,10 +3,12 @@
 승인이 필요한 도구는 interrupt로 멈추고, 사용자가 결정하면 저장된 상태에서 이어 간다.
 """
 
+import asyncio
 import json
 import logging
 from asyncio import CancelledError
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol
 from uuid import UUID, uuid4, uuid5
@@ -54,14 +56,17 @@ from app.core.config import (
     MAX_MODEL_CALLS,
     MAX_THROTTLE_WAIT,
     MAX_TOOL_CALLS,
+    RUNTIME_RETENTION_MINUTES,
     VOICE_ANSWER_MAX_TOKENS,
     ModelRole,
     ModelRoutes,
 )
 from app.core.throttling import failure_code
 from app.core.usage import active_usage
+from app.core.worker import active_turn
 from app.memory.evidence import MemoryChanged, MemoryInput
 
+from . import chat_decision, planner
 from .check_approval import SavedCandidate
 from .check_execution import CheckExecution
 from .check_interrupt import (
@@ -225,6 +230,17 @@ class AnswerStream(Protocol):
     async def finish(self) -> None: ...
 
 
+RESULT_WAIT_SECONDS = 300
+MAX_RESULT_READS = 6
+
+
+def _read_at(now: float, until: float, reads: int) -> float:
+    # 콜백이 없는 도구의 읽기 간격을 늘린다. 마감 직전 한 번은 원본을 읽을 시간을 남긴다.
+    remaining = until - now
+    # 남은 시도를 1, 2, 4, … 간격으로 나누고 마지막 구간의 10%는 응답을 위해 남긴다.
+    return now + min(remaining / (2 ** (MAX_RESULT_READS - reads) - 1), remaining * 0.9)
+
+
 class AgentRuntime:
     """그래프는 한 번 만들고, 대화 기록과 호출 횟수는 업무마다 새로 시작한다.
 
@@ -232,6 +248,7 @@ class AgentRuntime:
     """
 
     _reserve_answer_call = True
+    _supports_task_plans = True
 
     def __init__(
         self,
@@ -245,6 +262,7 @@ class AgentRuntime:
         files: FileInput | None = None,
         checkpointer: BaseCheckpointSaver | None = None,
         allow_clarification: bool = False,
+        decision_7c: bool = False,
         check_selection: CheckSelection | None = None,
         check_execution: "CheckExecution | None" = None,
         check_review: Callable[[], ReviewState] | None = None,
@@ -253,6 +271,7 @@ class AgentRuntime:
         check_ready: Callable[[], bool] | None = None,
         check_now: Callable[[], datetime] | None = None,
         check_view_version: int = 2,
+        wait_for_result: Callable[[Awaitable[bool]], Awaitable[bool]] | None = None,
         max_model_calls: int = MAX_MODEL_CALLS,
         max_tool_calls: int = MAX_TOOL_CALLS,
         throttle_delays: tuple[float, ...] = (),
@@ -260,6 +279,7 @@ class AgentRuntime:
         if max_model_calls < 1 or max_tool_calls < 0:
             raise ValueError("모델 호출은 최소 1회, 도구 호출은 0회 이상이어야 합니다.")
 
+        self.wait_for_result = wait_for_result
         self.max_model_calls = max_model_calls
         self.max_tool_calls = max_tool_calls
         self.throttle_delays = throttle_delays
@@ -312,6 +332,20 @@ class AgentRuntime:
         bindings = [spec.tool for spec in tools]
         if allow_clarification:
             bindings.append(ask_check_user if check_selection is not None else ask_user)
+        # 계획을 등록한 뒤 도구를 실행하고 그 결과를 읽을 여유가 있어야 한다.
+        self.planning = (
+            self._supports_task_plans
+            and bool(tools)
+            and check_selection is None
+            and check_review is None
+            and max_tool_calls >= 2
+            and max_model_calls >= 3
+        )
+        self.decision_7c = decision_7c and self.planning
+        if self.planning:
+            if planner.plan_task.name in self.specs:
+                raise ValueError("계획 도구 이름이 중복됩니다.")
+            bindings.append(planner.plan_for(self.specs))
         self.bindings = gateway.ToolBindings(bindings)
         self.checkpointer = checkpointer
         self.dispatcher = self._build_dispatcher()
@@ -332,10 +366,20 @@ class AgentRuntime:
         add_leaf(builder, "reason", self._reason)
         add_leaf(builder, "clarify", self._clarify if checking else clarify)
         builder.add_edge("clarify", "reason")
-        self.dispatcher.register(builder, "reason")
+        if self.planning:
+            # 조회 결과 하나는 한 단계에만 쓴다. 재판단·복원 때 같은 응답을 재사용하지 않는다.
+            add_leaf(builder, "observe_read", self._observe_read)
+            builder.add_edge("observe_read", "reason")
+        self.dispatcher.register(builder, "observe_read" if self.planning else "reason")
         add_leaf(builder, "propose", self._propose)
         add_leaf(builder, "approve", self._check_approve if checking else self._approve)
         add_leaf(builder, "execute", self._execute)
+        add_leaf(builder, "verify_action", self._verify_action)
+        builder.add_conditional_edges(
+            "verify_action",
+            lambda state: "wait" if state.get("pending_result") else "done",
+            {"wait": "verify_action", "done": "reason"},
+        )
         # 복원 전용 reader도 같은 노드 이름을 알아야 저장된 다음 위치를 읽을 수 있다.
         add_leaf(builder, "review_completion", self._review_completion)
         builder.add_conditional_edges(
@@ -381,8 +425,12 @@ class AgentRuntime:
         # 결과 확인이 끝날 때까지 같은 호출을 유지하고 모델에는 돌려주지 않는다.
         builder.add_conditional_edges(
             "execute",
-            lambda state: "approve" if state.get("approval") else "reason",
-            {"approve": "approve", "reason": "reason"},
+            lambda state: (
+                "verify_action"
+                if state.get("pending_result")
+                else ("approve" if state.get("approval") else "reason")
+            ),
+            {"approve": "approve", "reason": "reason", "verify_action": "verify_action"},
         )
         return builder.compile(checkpointer=self.checkpointer)
 
@@ -481,7 +529,7 @@ class AgentRuntime:
     def _recursion_limit(self) -> int:
         # 모델·승인 경로에 더해 단계형 조회의 계획과 실행 노드도 별도 단계로 센다.
         return (
-            4 * self.max_model_calls
+            (5 + MAX_RESULT_READS) * self.max_model_calls
             + self.max_tool_calls * self.dispatcher.extra_steps
             + (
                 2
@@ -508,6 +556,46 @@ class AgentRuntime:
         graph_input: AgentState | Command | None = initial_state
         saved = await self.graph.aget_state(config)
         trace.raise_if_stopped()
+        if trace.restored_turn:
+            # 미배정 7a 후속만 원 중단으로 연결한다. 그래프가 사라졌거나 이미 진행했으면
+            # 대화를 처음부터 시작하거나 다른 대기에 같은 결정을 적용하지 않는다.
+            node, field = ("clarify", "clarification") if answer else ("approve", "approval")
+            if (
+                saved.next != (node,)
+                or len(saved.tasks) != 1
+                or saved.tasks[0].name != node
+                or saved.tasks[0].error is not None
+                or saved.tasks[0].result is not None
+                or len(saved.interrupts) != 1
+                or saved.tasks[0].interrupts != saved.interrupts
+                or not saved.interrupts[0].id
+                or saved.values.get("failure")
+                or saved.config["configurable"]["thread_id"] != str(trace.run_id)
+                or saved.interrupts[0].value != saved.values.get(field)
+            ):
+                raise ActionConflict("원래 대기하던 중단을 확인할 수 없습니다.")
+            if answer:
+                pending = Clarification.model_validate(saved.values[field])
+                if (
+                    pending.question_id != answer.question_id
+                    or pending.status != "pending"
+                    or pending.model_copy(update={"status": "answered"}) != trace.restored_turn
+                ):
+                    raise ActionConflict("원래 대기하던 질문과 다릅니다.")
+            else:
+                draft = Approval.model_validate(saved.values[field])
+                if (
+                    not decision
+                    or draft.status != ApprovalStatus.PENDING
+                    or decision != trace.restored_turn
+                    or draft.model_copy(
+                        update={"action": decision.action, "status": decision.status}
+                    )
+                    != decision
+                    or draft.action.model_copy(update={"arguments": decision.action.arguments})
+                    != decision.action
+                ):
+                    raise ActionConflict("원래 대기하던 승인안과 다릅니다.")
         if not saved.values and self.check_selection is not None and answer is not None:
             raise ActionConflict("저장된 질문 없이 답변으로 확인을 시작할 수 없습니다.")
         if (check_discard is not None or self.check_execution is not None) and not saved.values:
@@ -593,6 +681,10 @@ class AgentRuntime:
                 # 수정 기능이 없는 도구는 체크포인트에 저장한 승인 원본을 그대로 쓴다.
                 original = saved.values["approval"]["action"]
                 spec = self.specs[original["tool_name"]]
+                if spec.revise and spec.target_key and decision.status == ApprovalStatus.APPROVED:
+                    draft = Action.model_validate(original)
+                    if planner.target(spec, draft) != planner.target(spec, decision.action):
+                        raise ActionConflict("결정한 대상이 승인안과 다릅니다.")
                 if (
                     trace.restoring_decision
                     and decision.status == ApprovalStatus.APPROVED
@@ -764,13 +856,33 @@ class AgentRuntime:
                         message="사용자의 승인을 기다리고 있습니다.",
                     )
             failure = final_state.get("failure")
+            unfinished = (
+                planner.incomplete(final_state, self.specs)
+                if self._supports_task_plans
+                and self.check_selection is None
+                and self.check_review is None
+                and not failure
+                else None
+            )
+            if (
+                self.decision_7c
+                and not failure
+                and not unfinished
+                and chat_decision.unconfirmed(final_state)
+            ):
+                unfinished = "조회 결과를 확인하지 못했어요. 같은 요청은 반복하지 않았어요."
             # 확인 실행의 사용자용 결과는 Run에서 저장된 근거로만 만든다.
             answer = (
                 "확인 절차를 마쳤습니다."
                 if self.check_selection is not None
                 else final_state.get("direct_answer") or final_state["messages"][-1].text
             )
-            if answer_stream is not None and not failure and self.check_selection is None:
+            if unfinished:
+                answer = unfinished
+                if answer_stream is not None:
+                    answer_stream.feed(answer)
+                    await answer_stream.finish()
+            elif answer_stream is not None and not failure and self.check_selection is None:
                 # 도구 호출이 뒤늦게 붙을 수 있는 판단 턴의 텍스트는 발화하지 않는다.
                 if final_state["model_calls"] >= self.max_model_calls:
                     failure = "호출 한도에 도달해 최종 답변을 생성할 수 없습니다."
@@ -805,7 +917,9 @@ class AgentRuntime:
                         await answer_stream.finish()
             result = TaskResult(
                 task_id=task.task_id,
-                status=TaskStatus.FAILED if failure else TaskStatus.COMPLETED,
+                status=TaskStatus.FAILED
+                if failure
+                else (TaskStatus.PARTIAL_FAILED if unfinished else TaskStatus.COMPLETED),
                 message=failure or answer,
             )
         except CancelledError:
@@ -836,7 +950,7 @@ class AgentRuntime:
                 calls = {call["id"]: call for call in message.tool_calls}
             elif isinstance(message, ToolMessage):
                 call = calls[message.tool_call_id]
-                if call["name"] in READS:
+                if call["name"] in READS or call["name"] == planner.plan_task.name:
                     # 상태에는 file_id만 있다. 목록과 내용은 보내기 직전에 붙인다.
                     continue
                 observations.append(
@@ -923,6 +1037,21 @@ class AgentRuntime:
             request = messages[1]
             content = f"{request.text}\n\n답변 지침\n{rules}"
             messages = [messages[0], request.model_copy(update={"content": content}), *messages[2:]]
+        if self.planning and emit is None:
+            prompt = messages[0].text + planner.RULES
+            if progress := planner.guidance(state):
+                prompt += "\n" + progress
+            if self.decision_7c and (
+                review := chat_decision.review(
+                    state,
+                    self.specs,
+                    trace,
+                    budget=self._followup_budget(state, trace, choosing=True),
+                    prompting=True,
+                )
+            ):
+                prompt += "\n" + review.guidance
+            messages = [SystemMessage(prompt), *messages[1:]]
         if correction := state.get("choice_retry"):
             messages = [SystemMessage(f"{messages[0].text}\n{correction}"), *messages[1:]]
         recent = [
@@ -1026,11 +1155,14 @@ class AgentRuntime:
         finally:
             trace.throttle_wait += budget.waited
 
-    def _followup_budget(self, state: AgentState, trace: RunTrace, *, tools: int = 1) -> bool:
-        # 후속 도구를 선택하고 그 결과를 읽을 마지막 판단까지 남긴다. 과금 예약은 Gateway가 맡는다.
+    def _followup_budget(
+        self, state: AgentState, trace: RunTrace, *, tools: int = 1, choosing: bool = False
+    ) -> bool:
+        # 도구 선택과 마지막 판단을 남긴다. 프롬프트 조립 중이면 이번 선택을 이미 집계했다.
+        remaining = tools + 1 - int(choosing)
         usage = trace.usage or active_usage.get()
         return (
-            max(state["model_calls"], trace.model_calls) + tools + 1 <= self.max_model_calls
+            max(state["model_calls"], trace.model_calls) + remaining <= self.max_model_calls
             and state["tool_calls"] + tools <= self.max_tool_calls
             and trace.throttle_wait < MAX_THROTTLE_WAIT
             and not (usage and any(a.status != "warning" for a in usage.budget_alerts))
@@ -1204,6 +1336,12 @@ class AgentRuntime:
             return None
         return {"messages": [AIMessage(content="", tool_calls=[call])], "tool_calls": count}
 
+    @staticmethod
+    def _observe_read(state: AgentState, runtime: Runtime[RunTrace]) -> dict:
+        if observed := planner.observe_read(state):
+            return runtime.context.with_progress({"plan": observed})
+        return {}
+
     async def _reason(self, state: AgentState, runtime: Runtime[RunTrace]) -> dict:
         """첫 호출에는 질문을, 이후에는 도구 결과까지 포함한 대화를 모델에 보낸다."""
         runtime.context.raise_if_stopped()
@@ -1219,8 +1357,10 @@ class AgentRuntime:
         # 중단된 실행의 원래 도구 결과만 복원한 뒤에는 새 후속 작업을 제안하지 않는다.
         if (stopped := getattr(execution, "stopped", None)) and stopped():
             return {"failure": "추가 판단을 중지하고 확인한 근거로 마칩니다."}
-        for message in messages:
-            if isinstance(message, ToolMessage) and message.status == "error":
+        if not state.get("plan") and (errors := planner.read_errors(state)):
+            if not self.planning or not any(
+                not spec.needs_approval and name not in errors for name, spec in self.specs.items()
+            ):
                 return {"failure": "도구 실행에 실패해 작업을 중단했습니다."}
 
         pending = state.get("completion_review")
@@ -1332,8 +1472,44 @@ class AgentRuntime:
         }
         if terra_from is not None:
             update["terra_from"] = terra_from
+        if self.memory and len(state["messages"]) == 2:
+            # 첫 판단 전에 뺀 기억을 재개할 때 다시 근거로 삼지 않는다.
+            update["memory_evidence"] = self.memory.original.model_dump(mode="json")
+            if update["memory_evidence"] != state.get("memory_evidence"):
+                update["recent_messages"] = []
         if state.get("choice_retry"):
             update["choice_retry"] = None
+        if state.get("retry_plan"):
+            update["retry_plan"] = False
+        if self.planning and reply.tool_calls:
+            control = planner.intercept(state, reply.tool_calls, self.specs)
+            if self.decision_7c and not control:
+                control = chat_decision.intercept(
+                    state, reply.tool_calls, self.specs, runtime.context
+                )
+            if control:
+                update["messages"].extend(control.pop("messages"))
+                update.update(control)
+                return runtime.context.with_progress(update)
+        if (
+            self.planning
+            and not reply.tool_calls
+            and planner.needs_repair(state)
+            and not (self.memory and self.memory.changed)
+            and self._followup_budget({**state, "model_calls": model_calls}, runtime.context)
+            and (
+                not self.decision_7c
+                or not (
+                    review := chat_decision.review(state, self.specs, runtime.context, budget=True)
+                )
+                or review.repair
+            )
+        ):
+            # 잘못된 완료 문장을 이력에 넣지 않는다. 시도 횟수는 복원 후에도 유지한다.
+            update["messages"] = []
+            update["plan_repairs"] = state.get("plan_repairs", 0) + 1
+            update["retry_plan"] = True
+            return runtime.context.with_progress(update)
         if self.choice_review and not (self.memory and self.memory.changed):
             correction = self.choice_review(state, reply)
             if correction:
@@ -1349,11 +1525,6 @@ class AgentRuntime:
                 else:
                     update["failure"] = "선택지를 확인하지 못해 예약을 진행하지 않았습니다."
                 return runtime.context.with_progress(update)
-        if self.memory and len(state["messages"]) == 2:
-            # 첫 판단 전에 뺀 기억을 재개할 때 다시 근거로 삼지 않는다.
-            update["memory_evidence"] = self.memory.original.model_dump(mode="json")
-            if update["memory_evidence"] != state.get("memory_evidence"):
-                update["recent_messages"] = []
         if blocked:
             # 함께 요청한 도구도 실행하지 않고 완료 검토로 넘긴다.
             update["messages"].extend(
@@ -1402,7 +1573,11 @@ class AgentRuntime:
         )
         if state.get("failure"):
             return finish
-        if state.get("choice_retry"):
+        if (
+            state.get("choice_retry")
+            or state.get("retry_plan")
+            or (self.planning and isinstance(state["messages"][-1], ToolMessage))
+        ):
             return "retry_choice"
         if self.check_execution and isinstance(state["messages"][-1], ToolMessage):
             # 승인 후 차단된 요청에는 이미 거절 응답을 붙였다.
@@ -1483,7 +1658,11 @@ class AgentRuntime:
         if self.check_selection is not None and name != "propose_booking":
             return refuse("처음 확인할 때는 후속 작업을 요청할 수 없습니다.")
         requested = state.get("requested", [])
-        if name in requested:
+        if self.decision_7c and chat_decision.unconfirmed(state):
+            return refuse("미확인 조회 결과가 남아 있어 먼저 확인해야 합니다.")
+        if self.planning and planner.read_errors(state):
+            return refuse("조회에 실패했습니다. 다른 조회 수단으로 먼저 확인하세요.")
+        if self.check_selection is not None and name in requested:
             return refuse("이미 처리한 요청입니다. 이전 결과를 사용하세요. 다시 실행하지 않습니다.")
         task = runtime.context.task
         revision = None
@@ -1518,6 +1697,10 @@ class AgentRuntime:
             expected_revision=revision,
         )
         try:
+            if self.check_selection is None and not planner.can_propose(state, spec, action):
+                return refuse(
+                    "이미 처리한 요청이거나 이전 결과가 불분명합니다. 다시 실행하지 않습니다."
+                )
             preview = spec.build_preview(action)
         except Exception:
             # 검증 오류에 원본 값이 들어갈 수 있다. 표시 실패 시 인자 전체로 대체하지 않는다.
@@ -1652,12 +1835,136 @@ class AgentRuntime:
                 data={"approval": approval.status.value},
                 error=reason + " 실행하지 않았습니다.",
             )
+        if (
+            approval.status == ApprovalStatus.APPROVED
+            and result.outcome == ToolOutcome.UNKNOWN
+            and result.execution_confirmed
+            and spec.recover
+        ):
+            now = self.check_now().timestamp()
+            until = now + min(
+                spec.result_wait_seconds or RESULT_WAIT_SECONDS, RUNTIME_RETENTION_MINUTES * 60
+            )
+            # 대기 전에 승인한 작업과 원래 마감을 체크포인트로 확정한다.
+            return trace.with_progress(
+                {
+                    "pending_result": {
+                        "until": until,
+                        "due": _read_at(now, until, 0),
+                        "reads": 0,
+                        "result": result.model_dump(mode="json"),
+                    }
+                }
+            )
+        return self._record_action(state, trace, approval, result, call_id)
+
+    def _record_action(
+        self,
+        state: AgentState,
+        trace: RunTrace,
+        approval: Approval,
+        result: ToolResult,
+        call_id: str,
+    ) -> dict:
+        name = approval.action.tool_name
         message = ToolMessage(
             result.model_dump_json(exclude={"operation_id", "execution_confirmed"}),
             tool_call_id=call_id,
-            name=action.tool_name,
+            name=name,
         )
-        return trace.with_progress({"messages": [message], "approval": None})
+        update = planner.record(state, self.specs[name], approval, result)
+        return trace.with_progress(
+            {
+                **update,
+                "messages": [message],
+                "approval": None,
+                "pending_result": None,
+            }
+        )
+
+    async def _verify_action(self, state: AgentState, runtime: Runtime[RunTrace]) -> dict:
+        """재시작해도 읽기만 허용한다. 깨우는 신호만으로 완료 판정을 내리지 않는다."""
+        trace = runtime.context
+        waiting = state["pending_result"]
+        approval = Approval.model_validate(state["approval"])
+        action = approval.action
+        result = ToolResult.model_validate(waiting["result"])
+        calls = pending_calls(state)
+        spec = self.specs.get(action.tool_name)
+        if (
+            self.check_selection is not None
+            or not spec
+            or not spec.needs_approval
+            or approval.status != ApprovalStatus.APPROVED
+            or action.scope != trace.task.scope
+            or action.task_id != trace.task.task_id
+            or action.operation_id != result.operation_id
+            or not result.execution_confirmed
+            or result.outcome != ToolOutcome.UNKNOWN
+            or len(calls) != 1
+            or calls[0]["name"] != action.tool_name
+        ):
+            raise ActionConflict("결과 대기 대상이 승인한 작업과 다릅니다.")
+
+        async def wait() -> bool:
+            now = self.check_now().timestamp()
+            remaining = waiting["until"] - now
+            if not spec.recover or remaining <= 0 or waiting["reads"] >= MAX_RESULT_READS:
+                return False
+            try:
+                # 지연 보고는 통화 서비스가 실제 대기 진입을 확인한다. 여기서는 재조회 간격만 잰다.
+                phase = (
+                    trace.log.phase("phone_result_wait")
+                    if action.tool_name == "make_phone_call"
+                    and (not spec.wait_result or waiting["reads"])
+                    else nullcontext()
+                )
+                with phase:
+                    async with asyncio.timeout(remaining):
+                        if not spec.wait_result or waiting["reads"]:
+                            await asyncio.sleep(max(0, waiting["due"] - now))
+                            return True
+                        return await spec.wait_result(
+                            action.model_copy(deep=True), result.model_copy(deep=True)
+                        )
+            except ActionConflict:
+                raise
+            except Exception:
+                # 알림 유실·기한 만료 때도 재전송은 하지 않는다.
+                return False
+
+        trace.raise_if_stopped()
+        if self.memory:
+            await self.memory.require_original()
+        ready = await self.wait_for_result(wait()) if self.wait_for_result else await wait()
+        trace.raise_if_stopped()
+        remaining = waiting["until"] - self.check_now().timestamp()
+        if ready and remaining > 0:
+            try:
+                with trace.log.parent(approval.approval_id):
+                    async with asyncio.timeout(remaining):
+                        result = await self._attempt(trace, spec, action, check=True)
+            except TimeoutError:
+                result = self._unknown_result(action)
+            reads = waiting["reads"] + 1
+            now = self.check_now().timestamp()
+            if (
+                result.outcome == ToolOutcome.UNKNOWN
+                and (not spec.wait_result or not result.execution_confirmed)
+                and reads < MAX_RESULT_READS
+                and now < waiting["until"]
+            ):
+                # 원래 접수 사실은 뒤늦은 조회 장애로 지우지 않는다.
+                return trace.with_progress(
+                    {
+                        "pending_result": {
+                            **waiting,
+                            "reads": reads,
+                            "due": _read_at(now, waiting["until"], reads),
+                        }
+                    }
+                )
+        return self._record_action(state, trace, approval, result, calls[0]["id"])
 
     @staticmethod
     def _reconfirm(
@@ -1682,9 +1989,14 @@ class AgentRuntime:
         trace.raise_if_stopped()
         if self.memory:
             await self.memory.require_original()
+        lease = active_turn.get()
+        if lease and not check:
+            await lease.change(action)
         try:
-            return await trace.invoke_tool(
-                action.tool_name, self._run_approved(spec, action.model_copy(deep=True), check)
+            result = await trace.invoke_tool(
+                action.tool_name,
+                self._run_approved(spec, action.model_copy(deep=True), check),
+                action.arguments,
             )
         except ActionConflict:
             # 확인한 대상이 다른 작업이면 새 승인으로도 우회할 수 없다.
@@ -1692,6 +2004,9 @@ class AgentRuntime:
         except Exception:
             # 실행 오류는 추적에 남기되 원본 예외나 잘못된 작업의 결과는 전달하지 않는다.
             return self._unknown_result(action)
+        if lease and result.outcome != ToolOutcome.UNKNOWN:
+            await lease.change(action, result.outcome)
+        return result
 
     @staticmethod
     async def _run_approved(spec: ToolSpec, action: Action, recovering: bool) -> ToolResult:
@@ -1820,6 +2135,8 @@ class AgentRuntime:
 
         for call in calls:
             if (self.allow_clarification or self.check_execution) and call["name"] == ask_user.name:
+                continue
+            if self.planning and call["name"] == planner.plan_task.name:
                 continue
             if call["name"] not in self.specs:
                 return "등록되지 않은 도구가 요청되었습니다."

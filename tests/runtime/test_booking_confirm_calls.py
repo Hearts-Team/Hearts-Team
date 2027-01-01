@@ -36,10 +36,11 @@ from .test_booking_inquiries import (
     _notice,
     _outcome,
     _plan,
+    _polled,
 )
 from .test_booking_inquiries import live as live
 
-pytestmark = pytest.mark.runtime_db
+pytestmark = [pytest.mark.runtime_db, pytest.mark.booking_phone_db]
 BOTH = ["inquire_only", "confirm_within_limits"]
 KST = ZoneInfo("Asia/Seoul")
 
@@ -107,7 +108,7 @@ class Visit:
             if result["message"].endswith(ending):
                 return result
             assert time.monotonic() < deadline, result["message"]
-            time.sleep(0.05)
+            time.sleep(0.01)
 
     def post(self, path, body):
         reply = self.client.post(path, headers=self.owner, json=body)
@@ -133,7 +134,7 @@ class Visit:
             ):
                 return reply.json()
             assert time.monotonic() < deadline, reply.text
-            time.sleep(0.05)
+            time.sleep(0.01)
 
     def entry(self):
         return self.client.get(self.uri, headers=self.owner).raise_for_status().json()
@@ -167,7 +168,7 @@ class Visit:
         # 다른 실행의 종료를 저장하거나 재시작 직후 복원하는 동안에는 503을 준다.
         while (reply := self.client.get(path, headers=self.owner)).status_code == 503:
             assert time.monotonic() < deadline, reply.text
-            time.sleep(0.05)
+            time.sleep(0.01)
         return reply.raise_for_status()
 
     def dialled(self, kat):
@@ -232,8 +233,8 @@ def test_listed_number_is_confirmed_once_and_reported_back(
         assert visit.approve().status_code == 200
         visit.dialled(kat)
         # 통화하는 동안에는 끝났다고 하지 않고, 실행 자리와 일정도 그대로 둔다. 발신부의 최소
-        # 조회 간격(2초)보다 오래 기다려, 한 번 읽고 끝내는 것과 구별한다.
-        time.sleep(3)
+        # 조회 간격을 지나 상태 조회가 이어진 뒤에도 한 번 읽고 끝내지 않는지 확인한다.
+        _polled(client, kat, 2)
         _calling(client, visit.path, visit.owner)
         assert ("result", visit.path[10:]) not in sink.messages
         (run,) = client.app_state["checks"].runs.values()
@@ -718,7 +719,8 @@ def test_report_after_restart_finishes_the_same_call(proxy, kat, api, listed):
         visit = Visit(client)
         visit.approve().raise_for_status()
         visit.dialled(kat)
-        time.sleep(0.5)
+        _calling(client, visit.path, visit.owner)
+        _polled(client, kat, 1)
         # 통화 중에 서버가 내려가기 직전 보고만 저장된다. 결과로 옮기는 일은 다음 서버가 한다.
         slot = datetime.fromisoformat(visit.view["approval"]["allowed_windows"][1]["start"])
         start = slot.astimezone(KST).isoformat()

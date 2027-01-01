@@ -130,7 +130,10 @@ def test_calendar_approval(monkeypatch, change, case, outcome, updates):
         result = tool_result(model)
         assert result["outcome"] == outcome
         summary = run.view().result_preview
-        assert summary.status == "completed" and run.view().progress_preview is None
+        assert summary.status == (
+            "partial_failed" if outcome == "failed" and case != "reject" else "completed"
+        )
+        assert run.view().progress_preview is None
         if case == "reject":
             assert not summary.fields and summary.notice
             assert await store.lookup(approved) is None

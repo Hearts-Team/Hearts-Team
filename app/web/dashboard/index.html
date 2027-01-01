@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Iris · 실행 분석</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="./dashboard.css" />
+  </head>
+  <body>
+    <aside>
+      <a class="brand" href="#overview" aria-label="Iris 전체 흐름"></a>
+      <nav aria-label="분석 메뉴"></nav>
+      <footer></footer>
+    </aside>
+    <main>
+      <header>
+        <div class="heading">
+          <h1></h1>
+        </div>
+        <div class="controls">
+          <button id="inspect-settings" aria-expanded="false" aria-controls="inspect-options" hidden>테스트 설정</button>
+          <select id="days" aria-label="조회 기간">
+            <option value="1">최근 1일</option>
+            <option value="7" selected>최근 7일</option>
+            <option value="14">최근 14일</option>
+            <option value="30">최근 30일</option>
+          </select>
+          <button id="refresh" aria-label="새로고침" title="새로고침"></button>
+        </div>
+      </header>
+      <section id="inspect-options" aria-label="테스트 설정" hidden></section>
+      <div id="content"></div>
+    </main>
+    <dialog aria-labelledby="trace-title"><div id="detail"></div></dialog>
+    <noscript>실행 분석에는 자바스크립트가 필요합니다.</noscript>
+    <script type="module" src="./dashboard.js"></script>
+  </body>
+</html>

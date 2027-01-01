@@ -15,6 +15,8 @@ from app.contracts.agenda import AgendaEntry
 from app.contracts.operations import ResourceReadError
 from app.integration.agenda import Agenda
 
+from ._api import ApiAttempt
+
 SEOUL = ZoneInfo("Asia/Seoul")
 _WEEKDAYS = "월화수목금토일"
 _DAY = (
@@ -74,6 +76,11 @@ def requested_day(goal: str) -> str | None:
     return match[1] if match else None
 
 
+def personal_days(goal: str) -> tuple[str, ...]:
+    """복합 조회의 후보만 추린다. 요청 전체의 허용 여부는 등록부가 별도로 대조한다."""
+    return tuple(dict.fromkeys(re.findall(rf"{_DAY} (?:내|제) 일정", goal)))
+
+
 def is_bare_day_query(goal: str) -> bool:
     """소유자를 생략한 하루 조회는 직접 조회하지 않는다."""
     return _BARE_DAY.fullmatch(goal.strip()) is not None
@@ -122,7 +129,9 @@ def schedule_tool(
         except (ValueError, OverflowError):
             return "조회할 날짜를 YYYY-MM-DD로 확인하세요.", ToolOutcome.FAILED
         try:
-            entries = await Agenda(store, owner).entries(period)
+            with ApiAttempt("hearts_agenda", "list") as attempt:
+                entries = await Agenda(store, owner).entries(period)
+                attempt.empty = not entries
         except ResourceReadError:
             if for_user:
                 return "본인 일정을 읽지 못했습니다. 다시 시도해 주세요.", ToolOutcome.FAILED

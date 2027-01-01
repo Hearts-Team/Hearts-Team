@@ -100,6 +100,46 @@ def test_attempts_count_one_workflow_rerun_and_keep_an_earlier_failure(conclusio
     assert event["signals"]["counters"] == {"first_pass": 0, "observed_prs": 1, "reruns": 1}
 
 
+def test_selective_check_skipped_counts_as_first_pass_but_failure_and_rerun_are_recorded():
+    base_checks = [_check(name, runAttempt=1) for name in CHECKS] + [
+        _check("Door", "PR body", runAttempt=1)
+    ]
+    skipped_run = _pr(
+        statusCheckRollup=[*base_checks, _check("Memory DB", conclusion="SKIPPED", runAttempt=1)]
+    )
+    event = sources.pr(skipped_run, _HEAD)
+    assert event["ci"] == "pass"
+    assert event["signals"]["counters"] == {"first_pass": 1, "observed_prs": 1, "reruns": 0}
+
+    rerun_after_fail = _pr(
+        statusCheckRollup=[
+            *base_checks,
+            _check("Memory DB", conclusion="FAILURE", runAttempt=1),
+            _check("Memory DB", conclusion="SUCCESS", runAttempt=2),
+        ]
+    )
+    failed = sources.pr(rerun_after_fail, _HEAD)
+    assert failed["ci"] == "fail"
+    assert failed["signals"]["counters"] == {"first_pass": 0, "observed_prs": 1, "reruns": 1}
+
+    fail_no_rerun = _pr(
+        statusCheckRollup=[
+            *base_checks,
+            _check("Memory DB", conclusion="FAILURE", runAttempt=1),
+        ]
+    )
+    failed_once = sources.pr(fail_no_rerun, _HEAD)
+    assert failed_once["ci"] == "fail"
+    assert failed_once["signals"]["counters"] == {"first_pass": 0, "observed_prs": 1, "reruns": 0}
+
+    missing_attempt = _pr(
+        statusCheckRollup=[*base_checks, _check("Memory DB", conclusion="SKIPPED")]
+    )
+    incomplete = sources.pr(missing_attempt, _HEAD)
+    assert incomplete["ci"] == "pass"
+    assert incomplete["signals"]["counters"] == {}
+
+
 @pytest.mark.parametrize(
     "fields",
     [

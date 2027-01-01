@@ -123,6 +123,7 @@ def setting_change_spec(
         display_name="설정 변경",
         needs_approval=True,
         prepare=prepare,
+        target_key=lambda args: args["target_ref"],
         preview=preview,
         recover=provider.recover,
         retry_on_unknown=False,

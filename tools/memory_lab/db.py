@@ -10,10 +10,8 @@ import signal
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from collections.abc import Iterator, Sequence
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import NamedTuple
@@ -37,11 +35,14 @@ CLOSE_SECONDS = 5
 STOP_SECONDS = 30
 STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 LOCK = 0x48454152  # 한 DB에서 재생을 하나만 실행하게 하는 잠금 번호
+PROACTIVITY_LOCK = LOCK + 1  # 단일 컨테이너에서 CREATE DATABASE의 template1 경합을 직렬화한다.
 MARKER = "SELECT shobj_description(oid, 'pg_database') FROM pg_database WHERE datname = "
-# 여러 DB를 함께 켜다 멈출 때 다른 스레드가 실행 중인 docker 명령까지 끝낸다.
-_gate = threading.Lock()
-_calls: set[subprocess.Popen] = set()
-_cancelled = threading.Event()
+_SLOT = r"(?:_(?:0|[1-9][0-9]*))?"
+_ROLE_RE = re.compile(rf"{ROLE}(?P<slot>{_SLOT})")
+_DATABASE_RE = re.compile(rf"{DATABASE}(?P<slot>{_SLOT})")
+_URL_RE = re.compile(
+    rf"postgresql://{ROLE}(?P<slot>{_SLOT}):[0-9a-f]{{48}}@127\.0\.0\.1:[0-9]+/{DATABASE}(?P=slot)"
+)
 
 
 class LabError(RuntimeError):
@@ -55,11 +56,13 @@ class Lab(NamedTuple):
     marker: str
     # 마지막으로 켠 컨테이너. 처음 켜기 전에는 비어 있다.
     container: str = ""
+    database: str = DATABASE
+    role: str = ROLE
 
 
 def check_url(url: str, name: str = "RUNTIME_DATABASE_URL") -> None:
     """접속하기 전에 부른다. 쿼리나 여러 호스트로 접속 대상을 바꾼 주소도 거부한다."""
-    if not re.fullmatch(rf"postgresql://{ROLE}:[0-9a-f]{{48}}@127\.0\.0\.1:[0-9]+/{DATABASE}", url):
+    if not _URL_RE.fullmatch(url):
         raise LabError(
             f"{name}이 시험 전용 DB의 주소가 아니어서 접속하지 않았습니다. "
             "이 값을 비우고 다시 실행하세요."
@@ -79,13 +82,8 @@ def start(state: Path) -> str:
     _compose(lab, "up", "-d", "db")
     lab = lab._replace(container=_inspect(lab)["Id"])
     _save(state, lab)
-    # 처음 초기화하는 동안 잠시 뜨는 서버는 TCP를 받지 않으므로 TCP로 확인한다.
-    deadline = time.monotonic() + READY_SECONDS
-    while _compose(lab, "exec", "-T", "db", "pg_isready", "-qh", "127.0.0.1", check=False) is None:
-        if time.monotonic() > deadline:
-            raise LabError("시험 DB가 제한 시간 안에 준비되지 않았습니다.")
-        time.sleep(0.3)
-    marker = _admin(lab, f"{MARKER}'{DATABASE}';").strip()
+    _wait_ready(lab)
+    marker = _admin(lab, f"{MARKER}'{lab.database}';").strip()
     if not marker:
         _provision(lab)
     elif marker != lab.marker:
@@ -122,6 +120,13 @@ def disposable_state() -> Path | None:
     return None
 
 
+def _proactivity_database(database: str) -> str:
+    match = _DATABASE_RE.fullmatch(database)
+    if not match:
+        raise LabError("이 도구가 만든 DB가 아니어서 중단했습니다.")
+    return f"{PROACTIVITY_DATABASE}{match['slot']}"
+
+
 def proactivity_url(url: str) -> str:
     """db test에서는 작업자의 서버에 스키마 생성이 가능한 별도 DB를 만든다."""
     if not (state := disposable_state()):
@@ -129,14 +134,20 @@ def proactivity_url(url: str) -> str:
     with connect(state, url):
         if not (lab := _load(state)):
             raise LabError("일회용 DB의 기록이 없습니다.")
+        proactivity_db = _proactivity_database(lab.database)
+        # PostgreSQL은 CREATE DATABASE 시 template1을 잠그므로 워커별 생성을 직렬화한다.
+        # 같은 워커가 중복 호출해도 이미 만든 자기 DB를 안전하게 재사용한다.
         _admin(
             lab,
             f"""
-            CREATE DATABASE {PROACTIVITY_DATABASE};
-            GRANT CREATE ON DATABASE {PROACTIVITY_DATABASE} TO {ROLE};
+            SELECT pg_advisory_lock({PROACTIVITY_LOCK});
+            SELECT format('CREATE DATABASE %I', '{proactivity_db}')
+            WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = '{proactivity_db}')\\gexec
+            REVOKE ALL ON DATABASE {proactivity_db} FROM PUBLIC;
+            GRANT CONNECT, TEMP, CREATE ON DATABASE {proactivity_db} TO {lab.role};
             """,
         )
-    return url.removesuffix(DATABASE) + PROACTIVITY_DATABASE
+    return url.removesuffix(f"/{lab.database}") + f"/{proactivity_db}"
 
 
 def clear(url: str) -> None:
@@ -165,11 +176,12 @@ def up(state: Path) -> str:
 
 
 def run_tests(args: Sequence[str], workers: int = 1) -> int:
-    """새 DB를 켜고 pytest를 실행한 뒤 지운다. 건너뛴 시험이 있으면 실패로 끝낸다.
+    """단일 일회용 PostgreSQL 컨테이너를 켜고 pytest를 실행한 뒤 지운다.
 
-    workers가 2 이상이면 그 수만큼 DB를 켜고 xdist 작업자마다 하나씩 맡긴다.
+    workers가 2 이상이면 같은 컨테이너 안에 작업자별 독립 DB와 역할을 N개 만들어 나눠 실행한다.
+    건너뛴 시험이 있으면 실패로 끝낸다.
     """
-    states = [Path(tempfile.mkdtemp(prefix="hearts-lab-")) for _ in range(workers)]
+    root = Path(tempfile.mkdtemp(prefix="hearts-lab-"))
     previous = {number: signal.getsignal(number) for number in STOP_SIGNALS}
 
     def stop_once(number: int, frame: object) -> None:
@@ -185,16 +197,15 @@ def run_tests(args: Sequence[str], workers: int = 1) -> int:
     try:
         parallel = []
         if workers == 1:
-            url = _start_disposable(states[0])
-            env = child_env() | {TEST_URL: url, TEST_STATE: str(states[0])}
+            url = _start_disposable(root)
+            (root / "db-test").touch(mode=0o600)
+            env = child_env() | {TEST_URL: url, TEST_STATE: str(root)}
         else:
-            labs = [[url, str(state)] for url, state in zip(_start_all(states), states)]
+            labs = _start_workers(root, workers)
             env = child_env() | {TEST_WORKERS: json.dumps(labs)}
             # 죽은 작업자를 대신할 새 작업자에게는 맡길 DB가 없으므로 다시 띄우지 않는다.
             parallel = ["-n", str(workers), "--dist", "worksteal", "--max-worker-restart=0"]
-        for state in states:
-            (state / "db-test").touch(mode=0o600)
-        passed = states[0] / "passed"
+        passed = root / "passed"
         # pyproject.toml은 DB가 필요한 시험을 제외한다. 여기서는 그 조건을 푼다.
         runner = "tools.memory_lab.pytest_runner"
         command = [sys.executable, "-m", runner, str(passed), "-q", "-m", "", *parallel, *args]
@@ -206,52 +217,90 @@ def run_tests(args: Sequence[str], workers: int = 1) -> int:
         return code
     finally:
         try:
-            _remove_all(states)
+            _remove_all([root])
         finally:
             for number, handler in previous.items():
                 signal.signal(number, handler)
 
 
-def _start_disposable(state: Path) -> str:
+def _start_disposable(state: Path, *, max_connections: int | None = None) -> str:
     """시험이 끝나면 지울 DB를 켠다. 디스크 기록을 기다리지 않아 빠르다.
 
     db up과 Playground의 DB는 껐다 켜며 계속 쓰므로 설정을 바꾸지 않는다.
     """
     url = start(state)
     if lab := _load(state):
-        _admin(
-            lab,
-            """
-            ALTER SYSTEM SET fsync = off;
-            ALTER SYSTEM SET synchronous_commit = off;
-            ALTER SYSTEM SET full_page_writes = off;
-            SELECT pg_reload_conf();
-            """,
-        )
+        settings = [
+            "ALTER SYSTEM SET fsync = off;",
+            "ALTER SYSTEM SET synchronous_commit = off;",
+            "ALTER SYSTEM SET full_page_writes = off;",
+        ]
+        if max_connections is not None:
+            # max_connections는 postmaster 설정이라 재기동해야 반영되며, 임시 호스트 포트도 다시 읽는다.
+            settings.append(f"ALTER SYSTEM SET max_connections = {int(max_connections)};")
+            _admin(lab, "\n".join(settings))
+            _compose(lab, "restart", "db")
+            _wait_ready(lab)
+            if not (container := _inspect(lab)):
+                raise LabError("시험 DB를 다시 시작하지 못했습니다.")
+            url = _url(lab, container)
+            check_url(url)
+            with _open(url) as connection:
+                _verify(connection, lab)
+        else:
+            settings.append("SELECT pg_reload_conf();")
+            _admin(lab, "\n".join(settings))
     return url
 
 
-def _start_all(states: Sequence[Path]) -> list[str]:
-    """DB를 동시에 켠다. 하나라도 실패하거나 중단되면 나머지도 멈춘 뒤 돌아간다."""
-    pool = ThreadPoolExecutor(len(states))
-    try:
-        with pool:
-            try:
-                jobs = [pool.submit(_start_disposable, state) for state in states]
-                for job in as_completed(jobs):
-                    job.result()
-                return [job.result() for job in jobs]
-            except BaseException:
-                with _gate:
-                    _cancelled.set()
-                    # SIGKILL은 docker만 끝내고 compose를 남길 수 있어 SIGTERM을 보낸다.
-                    for process in _calls:
-                        process.terminate()
-                raise
-    finally:
-        # 기다리는 도중 신호를 받아도 스레드가 모두 끝나야 지운 DB를 다시 켜지 않는다.
-        pool.shutdown()
-        _cancelled.clear()
+def _start_workers(root: Path, workers: int) -> list[list[str]]:
+    """단일 일회용 컨테이너 안에 작업자별 독립 DB와 역할을 N개 준비한다."""
+    _start_disposable(root, max_connections=max(200, workers * 50))
+    if not (lab := _load(root)) or not (container := _inspect(lab)):
+        raise LabError("켜진 시험 DB의 기록이 없습니다.")
+    worker_entries: list[tuple[Path, Lab]] = []
+    statements: list[str] = []
+    for index in range(workers):
+        role = f"{ROLE}_{index}"
+        database = f"{DATABASE}_{index}"
+        password = secrets.token_hex(24)
+        marker = secrets.token_hex(24)
+        wlab = Lab(
+            lab.project,
+            lab.admin_password,
+            password,
+            marker,
+            lab.container,
+            database,
+            role,
+        )
+        wstate = root / f"w{index}"
+        wstate.mkdir(mode=0o700)
+        _save(wstate, wlab)
+        (wstate / "db-test").touch(mode=0o600)
+        worker_entries.append((wstate, wlab))
+        statements.append(
+            f"""
+            DROP DATABASE IF EXISTS {database};
+            DROP ROLE IF EXISTS {role};
+            CREATE ROLE {role} LOGIN PASSWORD '{password}';
+            CREATE DATABASE {database};
+            REVOKE ALL ON DATABASE {database} FROM PUBLIC;
+            GRANT CONNECT, TEMP ON DATABASE {database} TO {role};
+            \\connect {database}
+            CREATE SCHEMA runtime AUTHORIZATION {role};
+            COMMENT ON DATABASE {database} IS '{marker}';
+            """
+        )
+    _admin(lab, "\n".join(statements))
+    labs: list[list[str]] = []
+    for wstate, wlab in worker_entries:
+        wurl = _url(wlab, container)
+        check_url(wurl)
+        with _open(wurl) as connection:
+            _verify(connection, wlab)
+        labs.append([wurl, str(wstate)])
+    return labs
 
 
 def _remove_all(states: Sequence[Path]) -> None:
@@ -314,7 +363,15 @@ def remove(state: Path) -> bool:
     _compose(lab, "down", "--volumes")
     (state / "db-test").unlink(missing_ok=True)
     (state / "lab.env").unlink(missing_ok=True)
+    (state / "passed").unlink(missing_ok=True)
     _path(state).unlink()
+    for child in state.iterdir():
+        if (
+            child.is_dir()
+            and re.fullmatch(r"w(?:0|[1-9][0-9]*)", child.name)
+            and (child / "db-test").is_file()
+        ):
+            shutil.rmtree(child)
     return True
 
 
@@ -350,7 +407,7 @@ def _url(lab: Lab, container: dict) -> str:
     ports = container["NetworkSettings"]["Ports"].get("5432/tcp")
     if not ports:
         raise LabError("시험 DB가 꺼져 있습니다.")
-    return f"postgresql://{ROLE}:{lab.password}@127.0.0.1:{ports[0]['HostPort']}/{DATABASE}"
+    return f"postgresql://{lab.role}:{lab.password}@127.0.0.1:{ports[0]['HostPort']}/{lab.database}"
 
 
 @contextmanager
@@ -379,13 +436,22 @@ def _verify(connection: psycopg.Connection, lab: Lab) -> None:
         FROM pg_roles WHERE rolname = current_user
         """
     ).fetchone()
-    if row != (DATABASE, ROLE, lab.marker, False, True):
+    if row != (lab.database, lab.role, lab.marker, False, True):
         raise LabError("접속한 DB의 표식이나 권한이 기록과 달라 중단했습니다.")
 
 
+def _wait_ready(lab: Lab) -> None:
+    # 처음 초기화하는 동안 잠시 뜨는 서버는 TCP를 받지 않으므로 TCP로 확인한다.
+    deadline = time.monotonic() + READY_SECONDS
+    while _compose(lab, "exec", "-T", "db", "pg_isready", "-qh", "127.0.0.1", check=False) is None:
+        if time.monotonic() > deadline:
+            raise LabError("시험 DB가 제한 시간 안에 준비되지 않았습니다.")
+        time.sleep(0.3)
+
+
 def _wait_unused(lab: Lab) -> None:
-    # 방금 끝난 프로세스의 연결은 잠시 남는다. 응답하지 않는 DB는 쓰는 곳이 없다.
-    count = f"SELECT count(*) FROM pg_stat_activity WHERE usename = '{ROLE}';"
+    # 방금 끝난 프로세스의 연결은 잠시 남는다. 단일 컨테이너의 모든 작업자 역할을 함께 확인한다.
+    count = f"SELECT count(*) FROM pg_stat_activity WHERE usename ~ '^{ROLE}(_(0|[1-9][0-9]*))?$';"
     deadline = time.monotonic() + CLOSE_SECONDS
     while (_admin(lab, count, check=False) or "0").strip() != "0":
         if time.monotonic() > deadline:
@@ -400,7 +466,14 @@ def _load(state: Path) -> Lab | None:
         return None
     except (ValueError, TypeError) as error:
         raise LabError(f"시험 DB 기록을 읽을 수 없습니다: {_path(state)}") from error
-    if not re.fullmatch(r"hearts-lab-[0-9a-f]{12}", str(lab.project)):
+    db_match = _DATABASE_RE.fullmatch(str(lab.database))
+    role_match = _ROLE_RE.fullmatch(str(lab.role))
+    if (
+        not re.fullmatch(r"hearts-lab-[0-9a-f]{12}", str(lab.project))
+        or not db_match
+        or not role_match
+        or db_match["slot"] != role_match["slot"]
+    ):
         raise LabError("이 도구가 만든 DB가 아니어서 중단했습니다.")
     return lab
 
@@ -432,13 +505,15 @@ def _provision(lab: Lab) -> None:
     _admin(
         lab,
         f"""
-        DROP DATABASE IF EXISTS {DATABASE};
-        DROP ROLE IF EXISTS {ROLE};
-        CREATE ROLE {ROLE} LOGIN PASSWORD '{lab.password}';
-        CREATE DATABASE {DATABASE};
-        \\connect {DATABASE}
-        CREATE SCHEMA runtime AUTHORIZATION {ROLE};
-        COMMENT ON DATABASE {DATABASE} IS '{lab.marker}';
+        DROP DATABASE IF EXISTS {lab.database};
+        DROP ROLE IF EXISTS {lab.role};
+        CREATE ROLE {lab.role} LOGIN PASSWORD '{lab.password}';
+        CREATE DATABASE {lab.database};
+        REVOKE ALL ON DATABASE {lab.database} FROM PUBLIC;
+        GRANT CONNECT, TEMP ON DATABASE {lab.database} TO {lab.role};
+        \\connect {lab.database}
+        CREATE SCHEMA runtime AUTHORIZATION {lab.role};
+        COMMENT ON DATABASE {lab.database} IS '{lab.marker}';
         """,
     )
 
@@ -472,23 +547,20 @@ def _docker(*args: str, check: bool = True, input: str = "", **options) -> str |
 
 
 def _call(command: Sequence[str], input: str, **options) -> subprocess.CompletedProcess[str]:
-    """subprocess.run과 같지만 _start_all이 다른 스레드에서 끝낼 수 있다."""
+    """subprocess.run과 같지만 중단 시 실행 중인 Docker 명령을 종료한다."""
     pipe = subprocess.PIPE
-    with _gate:
-        if _cancelled.is_set():
-            raise LabError("시험 DB 준비를 중단했습니다.")
-        process = subprocess.Popen(
-            command, stdin=pipe, stdout=pipe, stderr=pipe, text=True, **options
-        )
-        _calls.add(process)
-    try:
-        with process:
-            try:
-                stdout, stderr = process.communicate(input, timeout=DOCKER_SECONDS)
-            except BaseException:
+    with subprocess.Popen(
+        command, stdin=pipe, stdout=pipe, stderr=pipe, text=True, **options
+    ) as process:
+        try:
+            stdout, stderr = process.communicate(input, timeout=DOCKER_SECONDS)
+        except BaseException:
+            # SIGKILL은 docker만 끝내고 compose를 남길 수 있어 SIGTERM을 먼저 보낸다.
+            process.terminate()
+            with suppress(subprocess.TimeoutExpired):
+                process.wait(5)
+            if process.poll() is None:
                 process.kill()
-                raise
-    finally:
-        with _gate:
-            _calls.discard(process)
+            process.wait()
+            raise
     return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)

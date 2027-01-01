@@ -257,6 +257,62 @@ server {
         proxy_set_header Cookie "";
     }
 
+    # Android 7a 일반 채팅의 읽기 전용 7b 구독. API 키는 요청 헤더로만 전달한다.
+    location = /api/runs/ws {
+        auth_basic off;
+        limit_req zone=hearts_dev burst=30 nodelay;
+        if ($is_args) { return 404; }
+        if ($http_upgrade !~* "^websocket$") { return 404; }
+        proxy_pass http://127.0.0.1:8000;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Hearts-User "";
+        include /etc/nginx/hearts-proxy-key.conf;
+        proxy_set_header Authorization "";
+        proxy_set_header Cookie "";
+    }
+
+    # Playground hearts.v1 전용. 일반 요청과 SSE는 기존 연결 헤더를 유지한다.
+    location = /runs/ws {
+        auth_basic off;
+        limit_req zone=hearts_dev burst=30 nodelay;
+        if ($is_args) { return 404; }
+        if ($http_upgrade !~* "^websocket$") { return 404; }
+        proxy_pass http://127.0.0.1:8000;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Hearts-User "";
+        include /etc/nginx/hearts-proxy-key.conf;
+        proxy_set_header X-API-Key "";
+        proxy_set_header Authorization "";
+    }
+
+    location = /admin/runs/ws {
+        auth_basic "Hearts dev";
+        auth_basic_user_file /etc/nginx/hearts.htpasswd;
+        limit_req zone=hearts_dev burst=30 nodelay;
+        if ($is_args) { return 404; }
+        if ($http_upgrade !~* "^websocket$") { return 404; }
+        rewrite ^/admin(/.*)$ $1 break;
+        proxy_pass http://127.0.0.1:8000;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Hearts-User $remote_user;
+        include /etc/nginx/hearts-proxy-key.conf;
+        proxy_set_header X-API-Key "";
+        proxy_set_header Authorization "";
+        proxy_set_header Cookie "";
+    }
+
     # FastAPI가 로그인 화면을 제공하고 세션 쿠키를 검사한다.
     location ~ "^/(?:index[.]html|style[.]css|login[.]js|playground[.]js|heart[.]svg|mascot[.]svg|config|logout|phone-calls(?:/[0-9a-fA-F-]{36}(?:/(?:decision|end))?)?|runs(?:/[A-Za-z0-9_-]+)*)?$" {
         auth_basic off;

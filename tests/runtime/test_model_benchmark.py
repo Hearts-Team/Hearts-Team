@@ -82,7 +82,7 @@ class MeteredModel:
         self.region_name = region
 
     def bind_tools(self, tools):
-        assert {t.name for t in tools} == {"agenda", "room", "route"}
+        assert {t.name for t in tools} == {"agenda", "room", "route", "plan_task"}
         # 각 업무에 전용 대화를 제공한다.
         return MeteredModel(self.model_id, self.region_name)
 

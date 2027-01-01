@@ -63,6 +63,10 @@ def _input(model, messages, kwargs) -> None:
     )
 
 
+def _output(model, reply) -> None:
+    emit("model_output", model=model.model_id, **_message(reply), usage=reply.usage_metadata)
+
+
 def observe() -> None:
     """모델 전송 직전의 입력과 원래 응답, 워커 명령과 새 화면을 순서대로 남긴다."""
     observers.append(on_log)
@@ -77,8 +81,7 @@ def observe() -> None:
         except Exception as exc:
             emit("model_error", model=self.model_id, error=type(exc).__name__)
             raise
-        reply = result.generations[0].message
-        emit("model_output", model=self.model_id, **_message(reply), usage=reply.usage_metadata)
+        _output(self, result.generations[0].message)
         return result
 
     async def traced_stream(self, messages, stop, run_manager, kwargs):
@@ -90,12 +93,7 @@ def observe() -> None:
                 yield chunk
         finally:
             if whole is not None:
-                emit(
-                    "model_output",
-                    model=self.model_id,
-                    **_message(whole),
-                    usage=whole.usage_metadata,
-                )
+                _output(self, whole)
 
     async def traced_act(self):
         emit("worker_command", action=dict(self.action))

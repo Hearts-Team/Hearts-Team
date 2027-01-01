@@ -59,6 +59,30 @@ class ReviewState(TypedDict):
     check_issue: NotRequired[CheckIssue]
 
 
+class GoalStep(TypedDict):
+    goal: str
+    tool: str
+    after: list[int]
+    outcome: str
+    # 별도 원문을 저장하지 않고 이 실행의 조회 요청과 결과만 대조한다.
+    observed_at: NotRequired[int]
+    after_changes: NotRequired[int]
+
+
+class Attempt(TypedDict):
+    tool: str
+    target: str
+    outcome: str
+    step: int | None
+
+
+class PendingResult(TypedDict):
+    until: float
+    due: float
+    reads: int
+    result: dict[str, JsonValue]
+
+
 class AgentState(MessagesState):
     # messages는 LangGraph가 각 노드의 새 메시지를 기존 대화 뒤에 이어 붙인다.
     model_calls: int
@@ -93,6 +117,12 @@ class AgentState(MessagesState):
     question_count: NotRequired[int]
     # 선택 질문 보완 지침. 한 번 사용한 실행은 None으로 남겨 재개 시 반복하지 않는다.
     choice_retry: NotRequired[str | None]
-    # 이미 승인을 요청한 도구. 거절하거나 결과를 모르는 요청을 모델이 반복하지 못하게 한다.
+    # 번호는 계획을 수정하거나 같은 실행을 복원해도 바뀌지 않는다.
+    plan: NotRequired[list[GoalStep]]
+    plan_repairs: NotRequired[int]
+    retry_plan: NotRequired[bool]
+    attempts: NotRequired[list[Attempt]]
+    pending_result: NotRequired[PendingResult | None]
+    # 이전 체크포인트와 제안 확인 경로에도 필요한 승인 이력.
     requested: NotRequired[list[str]]
     step: NotRequired[StepState | None]

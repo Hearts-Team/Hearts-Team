@@ -676,7 +676,8 @@ def test_multiple_results_escalate_once_without_losing_tools(client, api):
         assert detail["cache_savings_usd"] == usage["cache_savings_usd"]
 
 
-def test_decision_uses_pinned_routes_after_restore(api, monkeypatch, reopen):
+@pytest.mark.parametrize("gateway", [None, "auto"])
+def test_decision_uses_pinned_routes_after_restore(api, monkeypatch, reopen, gateway):
     sent, replies = api
     bank = Bank()
     monkeypatch.setattr(runs.Run, "_tools", lambda self: ([bank.spec()], []))
@@ -685,7 +686,11 @@ def test_decision_uses_pinned_routes_after_restore(api, monkeypatch, reopen):
     async def scenario():
         async with reopen() as storage:
             scope = new_scope()
-            pending = runs.Run("송금 요청", "openai", scope, storage=storage)
+            routes = None
+            if gateway:
+                monkeypatch.setenv("HEARTS_MAIN_MODEL", "openai")
+                routes = ModelRoutes.load("openai", llm_gateway=gateway)
+            pending = runs.Run("송금 요청", "openai", scope, storage=storage, gateway_routes=routes)
             await pending.worker
             assert pending.waiting and not bank.sent
             await pending.suspend()
@@ -693,6 +698,7 @@ def test_decision_uses_pinned_routes_after_restore(api, monkeypatch, reopen):
         async with reopen() as storage:
             restored = (await runs.restore_runs(storage, None))[pending.id]
             assert restored.routes.automatic
+            assert restored.view().llm_gateway == gateway
             assert restored.decide(ApprovalStatus.APPROVED)
             await restored.worker
             assert len(bank.sent) == 1
@@ -700,6 +706,48 @@ def test_decision_uses_pinned_routes_after_restore(api, monkeypatch, reopen):
             assert [r["model"] for r in sent] == [LUNA, TERRA]
 
     asyncio.run(scenario())
+
+
+def test_concurrent_gateway_choices_keep_their_own_usage(monkeypatch, reopen):
+    async def send(request):
+        model = json.loads(request.content)["model"]
+        return httpx.Response(request=request, **response(message("답변"), model=model))
+
+    async def scenario():
+        async with reopen() as storage:
+            selected = runs.Run(
+                "두 곳의 장단점 비교해줘",
+                "openai",
+                new_scope(),
+                storage=storage,
+                gateway_routes=ModelRoutes.load("openai", llm_gateway="luna"),
+            )
+            regular = runs.Run("두 곳의 장단점 비교해줘", "openai", new_scope(), storage=storage)
+            await asyncio.gather(selected.worker, regular.worker)
+            for run, model, policy in ((selected, LUNA, "luna"), (regular, TERRA, None)):
+                view = run.view()
+                assert view.status == "completed" and view.llm_gateway == policy
+                usage = view.summary.bedrock
+                assert [(item.model_id, item.requests) for item in usage.models] == [(model, 1)]
+
+    with mock_openai(monkeypatch, send):
+        asyncio.run(scenario())
+
+
+def test_gateway_policy_is_opt_in_and_respects_role_settings(monkeypatch):
+    monkeypatch.setenv("HEARTS_LLM_MODELS", '{"chat":"openai","memory_select":"luna"}')
+    defaults = ModelRoutes.load("openai")
+    assert "llm_gateway" not in defaults.model_dump(mode="json")
+    for policy in ("luna", "terra", "auto"):
+        routes = ModelRoutes.load("openai", llm_gateway=policy)
+        assert routes.select(ModelRole.MEMORY_SELECT) == LUNA
+        assert routes.select(ModelRole.BROWSER_PLAN) == defaults.select(ModelRole.BROWSER_PLAN)
+        assert routes.select(ModelRole.CHAT) == TERRA
+        assert routes.automatic == (policy == "auto")
+    assert ModelRoutes.load("openai") == defaults
+    for mode in ("mock", "bedrock"):
+        with pytest.raises(ValueError, match="OpenAI"):
+            ModelRoutes.load(mode, llm_gateway="auto")
 
 
 def test_explicit_mode_and_existing_checkpoints_are_not_upgraded(monkeypatch):
@@ -795,6 +843,24 @@ def test_memory_disables_shortcut_and_retains_output_limit(client, api, monkeypa
     (output,) = [item for item in sent[1]["input"] if item.get("type") == "function_call_output"]
     assert "오전 10시 팀 회의" in output["output"]
     assert [r["max_output_tokens"] for r in sent] == [MEMORY_ANSWER_MAX_TOKENS] * 2
+
+
+def test_mobile_plan_is_separate_from_routing_and_browser(monkeypatch):
+    monkeypatch.setenv("HEARTS_LLM_MODELS", '{"browser_plan":"openai"}')
+    routes = ModelRoutes.load()
+    assert routes.select(ModelRole.MOBILE_PLAN) == TERRA
+    assert routes.select(ModelRole.TOOL_SELECT) == routes.select(ModelRole.CHAT) == LUNA
+    assert routes.select(ModelRole.BROWSER_PLAN) == TERRA
+    saved = routes.model_dump_json()
+    monkeypatch.setenv("HEARTS_LLM_MODELS", '{"browser_plan":"openai","mobile_plan":"luna"}')
+    changed = ModelRoutes.load()
+    assert changed.select(ModelRole.MOBILE_PLAN) == LUNA
+    for role in ModelRole:
+        if role != ModelRole.MOBILE_PLAN:
+            assert changed.select(role) == routes.select(role)
+            assert changed.uses_openai(role) == routes.uses_openai(role)
+    assert ModelRoutes.model_validate_json(saved).select(ModelRole.MOBILE_PLAN) == TERRA
+    assert ModelRoutes.load("mock").select(ModelRole.MOBILE_PLAN) == "mock"
 
 
 def test_auto_role_overrides_and_existing_specialists(monkeypatch):

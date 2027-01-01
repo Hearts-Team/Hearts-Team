@@ -7,6 +7,8 @@ description: Develop a Hearts capability, investigate behavior, verify an end-to
 
 This Skill is for the developer. Hearts does not read this directory. Resolve links from this file. Run commands at the server root.
 
+For a reported failure, **even if the user asks only how to group failures or what might help**, use [hearts-diagnose](../hearts-diagnose/SKILL.md) before you recommend a change. If a check below reveals a mismatch, use the same Skill. Resume here after diagnosis.
+
 ## Find the path before changing it
 
 1. State the observable result, the forbidden effects, and what would disprove success. Use the matching intent and acceptance criteria. For example, [existing orders](../../../docs/intent/real-e2e.md) and [their checks](../../../docs/spec/capability-map.md) do not authorize a new order or a cart change. Ask the Coordinator only for missing product decisions or permission. Proceed with safe work.
@@ -31,7 +33,6 @@ git log -5 --oneline -- app/interaction/computer_use/guides tests/interaction/co
 
 - For Mobile Use or Browser Use, follow [the shared checks](../../../docs/agent-use-validation.md) and the [device](../../../docs/mobile-use-v2.md) or [worker](../../../docs/browser-use-v2.md) procedure before the run. Tell the teammate where to watch that execution. Check build variant, endpoint, model, tool availability, and permissions. The [phone lab](../../../tools/phone_lab/README.md) in scripted mode checks wiring only.
 - Compare [events](../../../docs/interfaces.md#agent-실행-이벤트) with [diagnostics](../../../docs/run-logging.md#실행-흐름-읽기) from that execution. For an offline example of events, run `uv run --locked python -m examples.trace`. The demo uses a fake model and calendar.
-- For a reported failure, a mismatch during verification, or a proposed fix for a symptom, use [hearts-diagnose](../hearts-diagnose/SKILL.md) before choosing what to change. Resume here after diagnosis.
 
 ## Deliver knowledge only where Hearts reads it
 

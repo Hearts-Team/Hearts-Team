@@ -35,6 +35,31 @@ Pydantic 모델로 데이터 형식을 검증합니다.
 | [verification.py](../app/contracts/verification.py) | Verification | operation_id, verdict, checked_at, evidence, reason(선택) | integration → runtime |
 | [interfaces.py](../app/contracts/interfaces.py) | ToolSpec | tool, needs_approval, prepare(선택), preview(선택), revise(선택), recover(선택), retry_on_unknown(선택), stepper(선택), direct_answer(선택), display_name(선택) | interaction, integration → runtime |
 
+## iOS와 Android 첫 대화
+
+[첫 대화 라우터](../app/runtime/match.py)는 공용 서버의 기존 API 키와 `X-Hearts-Platform` 헤더 하나를 사용합니다. 값은 `ios` 또는 `android`입니다. 같은 계정은 두 플랫폼에서 진행 중인 대화, 남은 시간, 확인 글과 확정한 기억을 공유합니다.
+`RUNTIME_DATABASE_URL`로 연결한 PostgreSQL, `HEARTS_MEMORY=1`, 기존 `memory_extract` 모델 설정,
+음성 전용 `HEARTS_MATCH_OPENAI_API_KEY`와 대상 `HEARTS_MATCH_USER_ID`가 필요합니다.
+대상은 `/api/config`의 user_id 한 개입니다. 전체 계정에 열 때만 `all`로 지정합니다.
+음성 키는 앱에 내려보내지 않습니다. OpenAI로 글과 기억을 정리할 때는 기존 `OPENAI_API_KEY`도 필요합니다.
+비용은 음성 전용 프로젝트와 기존 모델 게이트웨이에 각각 발생합니다.
+서버에서 계정마다 24시간 동안 시작 3회, 한 대화당 음성 연결 5회와 글 80회까지 허용합니다.
+
+| 요청 | 응답과 동작 |
+| --- | --- |
+| GET /api/config | 대상에게만 `match`에 `{"version":1,"seconds":600,"voice":true}`를 줍니다. 로그인 전에는 전체 활성화 시에만 GET /api/runs/match/capabilities에서 같은 공개 설정을 줍니다. |
+| GET /api/runs/match | `status`는 none, talking, decide, declined, review, done 중 하나입니다. 진행 중이면 id, agent, mode, assistant, seconds_left가 있습니다. |
+| POST /api/runs/match | request_id(UUID), agent(dawnmist, moonhalo, tangerine), language(ko 또는 en), mode(voice 또는 text), consent(true). 재연결과 방식 변경에도 첫 시작 시각부터 600초입니다. |
+| POST /api/runs/match/{id}/voice | request_id, consent, sdp(오디오만). 선택 필드 `voice`는 연결마다 `noeul`(기본) 또는 `sandeul`입니다. 다시 연결해도 기존 대화와 종료 시각을 유지합니다. NDJSON의 answer.sdp로 WebRTC를 잇습니다. ready, ping, clock.seconds_left, user.text, assistant.text, verdict.together, end.reason을 보냅니다. |
+| POST /api/runs/match/{id}/messages | request_id, text. 같은 NDJSON으로 다음 질문을 반환합니다. 같은 요청을 재전송해도 새 턴을 만들지 않습니다. |
+| POST /api/runs/match/{id}/decision | `{"together":true}`면 확인 글을 엽니다. false이면 초안을 폐기합니다. 서버는 호칭 외에 사용자 발화로 확인된 내용이 하나라도 있을 때만 결정을 묻습니다. |
+| GET /api/runs/match/{id}/review | 대화 중 준비한 `{"segments":[{"text":"답은 "},{"text":"짧게","fact":"f1"},{"text":" 드릴게요."}]}`를 읽습니다. 공백을 유지합니다. |
+| PUT /api/runs/match/{id}/review | `{"edits":[{"fact":"f1","text":""}]}`처럼 변경분만 보냅니다. 빈 값은 제외하고 수정하지 않은 것은 강조된 원문만 기존 기억으로 옮깁니다. 확인과 초안 삭제는 한 트랜잭션입니다. |
+| GET /api/runs/match/{id}/morning | 삭제한 기억은 빼고 같은 segments 규격으로 인사를 만듭니다. |
+
+음성과 자막의 보관 범위는 [첫 대화와 기억 확인](privacy.md#ios와-android-첫-대화와-기억-확인)을 따릅니다.
+키를 비워 기능을 중지해도 확정한 기억은 기존 기억 API에서 관리할 수 있습니다.
+
 ## iPhone 예약 알림과 제안함
 
 Android는 `platform: android`로 등록한다. [Android 예약 알림](notification-contracts.md#android-예약-알림)은 iPhone과 달리 건강검진 **예약 시각**도 받는다. 검진 마감과 구분한다.
@@ -180,6 +205,9 @@ API 키로 호출할 때는 경로 앞에 `/api`를 붙입니다. 소유자는 �
 | --- | --- |
 | `GET /runs/memory/sensitive-consent` | `{"agreed": false, "decided_at": null}`처럼 현재 선택을 반환합니다. `decided_at`이 `null`이면 아직 고르지 않은 것이며 동의하지 않은 것으로 처리합니다. |
 | `PUT /runs/memory/sensitive-consent` | `{"agreed": true}`는 동의, `{"agreed": false}`는 거부 또는 철회입니다. 저장된 선택을 반환합니다. 이미 동의했으면 처음 동의한 시각을 그대로 둡니다. |
+| `POST /runs/mobile-route`의 선택 헤더 `X-Hearts-Request-Id` | 이어지는 `POST /runs`의 `request_id`와 같은 UUID를 보내면 동의한 소유자의 [개선용 사용 기록](run-logging.md#개선용-사용-기록)에서 두 실행을 연결합니다. 없거나 UUID가 아니면 무시합니다. 분류와 권한, 중복 처리에는 쓰지 않습니다. |
+| `GET /runs/record-consent` | [개선용 사용 기록](privacy.md#개선용-사용-기록) 동의를 같은 형식으로 반환합니다. 기록을 남기지 않는 서버는 404입니다. |
+| `PUT /runs/record-consent` | `{"agreed": true}`는 동의, `{"agreed": false}`는 거부 또는 철회입니다. 철회하면 남긴 기록도 지웁니다. 503이면 바뀌었는지 확인되지 않은 것이므로 다시 요청하세요. |
 
 - 화면은 목적, 항목, 보관 기간, 거부할 권리와 거부할 때의 불이익을 약관과 분리해 알린 뒤에만 동의를 보냅니다. [현재 처리](privacy.md#기억)
 - 동의한 뒤에 기억할 말을 고르기 시작한 메시지부터 저장합니다. 동의하기 직전에 보낸 메시지도 포함될 수 있습니다. 철회하면 구분해 둔 민감정보를 바로 지우며 되돌릴 수 없습니다. 철회하기 전에 고른 민감정보는 그 뒤에 다시 동의해도 저장하지 않습니다.
@@ -300,10 +328,11 @@ ToolSpec(tool=pay, needs_approval=True)
 - `display_name`은 [실행 미리보기](#실행-미리보기)에 표시할 고정 업무명입니다. 승인 여부와 관계없이 지정할 수 있습니다.
 - `preview`는 검증한 실행안을 받아 [공통 승인 카드](#공통-승인-카드)를 만듭니다.
 - `revise`는 승인할 때 사용자가 수정할 수 있는 항목을 검사하고 최종 인자를 반환합니다. 등록하지 않은 도구는 `edits`를 받지 않습니다. 검증에 실패하면 `ValueError`를 발생시키며 원래 승인안과 만료 시각을 유지합니다.
+- `target_key(arguments)`는 `prepare` 후 인자에서 같은 대상이면 같은 값을 내는 비어 있지 않은 문자열을 반환합니다. 예를 들어 발신 도구는 표기법을 통일한 번호를 사용합니다. 수정 가능한 문구나 작업 ID는 키에서 뺍니다. 승인 화면에서 이 키를 바꿀 수 없습니다. 키가 없으면 정렬한 전체 인자를 비교하며 성공 뒤 새 대상에 대한 반복 요청은 허용하지 않습니다.
 - `recover`는 실행 중 재시작, 응답 유실, 재시도 승인 직후에 같은 `operation_id`의 결과만 조회합니다. 외부 작업을 다시 실행하면 안 됩니다. 조회할 수 없으면 `unknown`을 반환하세요. 통화 접수처럼 실행이 확인됐고 업무 결과만 불명확하면 `ToolResult(outcome="unknown", execution_confirmed=True, ...)`로 구분합니다. 다른 작업을 조회했거나 `ActionConflict`가 발생하면 실행을 중단합니다.
 - `retry_on_unknown`의 기본값은 `True`입니다. 전화처럼 재승인 후에도 결과 조회만 허용할 도구는 `needs_approval=True`, `recover`, `retry_on_unknown=False`를 함께 등록합니다. 이때 통화 기록이 만료되거나 조회에 실패하면 결과를 `unknown`으로 처리하고 재발신하지 않습니다.
 - Runtime은 도구의 입력 규격에 따라 공개 인자를 검사합니다. 서버가 주입하는 `action`이나 실행 상태는 모델에 요구하지 않습니다. 정수만 허용하고 추가 필드를 금지한 도구라면 문자열 `"3"`이나 미지원 필드를 실행 전에 거부합니다.
-- 잘못된 인자는 모델에 오류 항목을 돌려주고 도구를 실행하지 않습니다. 모델이 요청한 횟수는 한도에 반영하지만 실제 도구 호출 횟수에는 포함하지 않습니다. 조회 도구 실행 중 발생한 오류는 작업 실패로 처리합니다.
+- 잘못된 인자는 모델에 오류 항목을 돌려주고 도구를 실행하지 않습니다. 모델이 요청한 횟수는 한도에 반영하지만 실제 도구 호출 횟수에는 포함하지 않습니다. 조회 예외가 발생하면 계획에 실패를 기록합니다. 계획이 없는 일반 실행도 다른 조회 수단이 남으면 대안을 판단합니다. 예외 후에는 조회 성공을 확인해야 변경을 제안할 수 있습니다.
 - 일반 조회는 `@tool(response_format="content_and_artifact")`로 등록하고 `(모델에 보낼 문자열, ToolOutcome)`을 반환합니다. Runtime은 `ToolMessage.artifact`의 열거형만 읽습니다. 문자열만 반환하는 기존 도구도 동작하며 결과는 `unknown`입니다. 본문이나 오류 문구에서 결과를 추측하지 않습니다.
 
 승인이 필요한 도구는 다음 순서로 실행합니다.
@@ -312,8 +341,19 @@ ToolSpec(tool=pay, needs_approval=True)
 reason → propose(승인안 저장) → approve(interrupt로 중단) ··· 사용자의 결정 ··· → execute → reason
 ```
 
-- 최초 승인 거절과 만료는 `failed`로 모델에 돌려줍니다. 모델은 한 실행에서 같은 도구의 승인을 반복 요청할 수 없습니다. [재확인](#외부-작업-재확인)은 Runtime이 같은 호출을 보류한 채 처리합니다.
+- 최초 승인 거절과 만료는 `failed`와 승인 상태를 모델에 돌려주고 같은 도구의 추가 요청을 막습니다. [재확인](#외부-작업-재확인)은 Runtime이 같은 호출을 보류한 채 처리합니다.
+- 승인한 작업의 실패가 확정되면 같은 도구로 다른 대상을 제안할 수 있습니다. 성공 뒤에는 별개의 계획 단계와 다른 대상 키가 모두 필요합니다. 매번 새 승인 ID와 작업 ID를 발급합니다. 같은 대상에 대한 반복, 대상 근거가 없는 구버전 승인 이력의 반복은 거부합니다. 일부 처리나 미확인 결과가 남으면 추가 변경을 제안할 수 없습니다.
 - 같은 응답에서 함께 요청한 다른 도구는 보류합니다. 승인 대기 중 보류한 도구가 후보에서 빠져도 승인·거절·만료 결과는 원래 호출 ID로 모델에 전달합니다. 모델은 결과를 보고 필요한 도구를 다시 요청합니다.
+
+### 일반 실행의 계획과 완료 판정
+
+도구가 있고 계획 등록 후 실행과 답변까지 가능한 일반 대화에서 모델은 선행 조건이나 여러 결과가 필요한 요청에 [`plan_task`](../app/runtime/planner.py)를 사용할 수 있습니다. 동일한 도구를 여러 대상에 쓰거나 앞의 결과를 다음 인자로 쓰는 등 호출이 두 번 이상 필요하면 모델에 첫 응답에서 계획부터 요청합니다. 계획에 쓸 수 있는 도구 이름은 실행별로 제공하고 서버가 다시 검사합니다. 한 번의 조회나 대화에 별도 계획을 강제하지 않습니다. 예약 제안 확인 등 전용 실행은 자체 권한과 완료 판정을 유지합니다.
+
+- `steps`는 1~12개이며 각 항목은 민감정보를 뺀 목적 `goal`(100자 이내), 현재 등록된 도구 이름 `tool`, 먼저 성공해야 할 앞 단계 번호 배열 `after`를 담습니다. 번호는 1부터 시작합니다. 예를 들어 조회 후 변경이라면 첫 단계는 `[]`, 두 번째는 `[1]`로 둡니다. 첫 계획이 잘못되면 올바른 계획을 받기 전까지 변경을 제안하지 않습니다. 계획 등록과 수정도 모델의 도구 요청 한도에 포함됩니다. 외부 동작이나 승인은 발생하지 않습니다.
+- 첫 승인 요청 전에 계획을 등록합니다. 계획 중에는 한 번에 한 도구만 요청합니다. 서버가 해당 도구를 쓰는 첫 번째 실행 가능 단계에 결과 한 건을 연결합니다. 같은 도구로 같은 인자와 같은 결과를 반복한 조회는 한 단계에만 씁니다. 변경을 확인한 뒤의 재조회는 다시 인정합니다. 계획에 없는 보조 조회와 사용자 질문은 단계를 완료하지 않습니다. 등록된 단계만 검사할 수 있으므로 모델이 계획에서 놓친 요구까지 보장하지는 않습니다.
+- 남은 방법을 바꿀 때는 전체 목록을 다시 보냅니다. 단계 삭제, 목적·선행 관계 변경, 성공한 단계 교체, 조회와 변경 사이의 전환은 거부합니다. 새 단계는 끝에 추가합니다. 승인 도구 교체는 미시작 또는 실패 확정 때만 가능합니다.
+- 실행 조회의 `task_preview.fields`에 단계별 고정 표시명과 서버 판정을 표시합니다. 조회는 정형 `ToolOutcome`, 변경은 같은 작업의 `ToolResult`로 확인합니다. 결과가 없는 단계가 남았는데 모델이 종료하면 호출 예산 내에서 최대 두 번 더 판단하게 합니다. 거절·만료·일부 처리·미확인인 승인 작업은 재촉하지 않습니다.
+- 미완료 계획, 계획 없이 승인했다가 실패·일부 처리·미확인으로 남은 변경, 대체 조회로 확인하지 못한 조회 예외는 최종 `status=partial_failed`와 서버가 만든 안내를 반환합니다. 명시적 계획 없는 단순 조회는 개별 조회 실패를 알려 주는 답변으로 종료할 수 있습니다. 단일 요청의 최초 거절·만료도 실행하지 않고 답변을 마칠 수 있습니다. SSE의 `task_completed`는 답변 종료를 나타냅니다. 실제 처리는 마지막 `result.status`와 `result_preview`에서 확인하세요.
 
 ### 외부 작업 재확인
 
@@ -322,10 +362,13 @@ reason → propose(승인안 저장) → approve(interrupt로 중단) ··· 사
 | 확인한 상태 | Runtime 동작 |
 | --- | --- |
 | 종료 저장 확인 | 재시작해도 실행하지 않습니다. 남은 기록만 정리합니다. |
+| 접수는 확인됐지만 업무 결과가 늦음 | `execution_confirmed=true`, `outcome=unknown`이고 `recover`가 있으면 아래의 결과 대기로 이어 갑니다. |
 | 도구 결과까지 저장됨 | 저장한 결과로 다음 판단을 이어 갑니다. 같은 작업을 재전송하거나 결과를 다시 조회하지 않습니다. |
 | 재시작 시 승인 결정은 남았지만 실행 노드에 진입하지 않음 | 취소 요청이 유실됐을 수 있어 `unconfirmed_decision`으로 실행 여부를 다시 묻습니다. |
 | 실행 노드에서 재시작했거나 응답을 잃음 | 결과를 먼저 조회합니다. 이미 실행됐거나 결과가 확정됐으면 다시 보내지 않습니다. |
 | 실행 여부를 여전히 확인할 수 없음 | `unknown_outcome`으로 중복 가능성을 안내하고 재시도 여부를 묻습니다. 거절·만료 시 최초 요청의 결과는 `unknown`으로 유지합니다. |
+
+결과 대기는 같은 실행을 `running`으로 유지하며 활성 실행 자리를 반납합니다. 대기 전 승인한 작업, 접수 결과, 절대 마감 시각과 조회 횟수를 저장합니다. `wait_result(action, result)`가 있으면 `True` 신호 뒤 `recover`로 원래 작업을 다시 읽습니다. 신호 자체는 성공 근거가 아닙니다. `False`면 미확인으로 마칩니다. 신호를 지원하지 않거나 신호 후에도 원본 조회가 불확실하면 간격을 늘려 총 6회까지 재조회합니다. 기본 대기는 300초이고 도구별 양의 정수 `result_wait_seconds`로 조정할 수 있습니다. 상한은 실행 보관 시간입니다. 대기 중 복원해도 원래 기한과 횟수를 이어 갑니다. 취소하거나 기한이 지나면 뒤늦은 결과로 새 실행을 시작하지 않습니다.
 
 재확인도 `waiting_approval`과 [공통 승인 카드](#공통-승인-카드)를 사용합니다. `approval.recovery_reason`으로 사유를 구분합니다. 새 `approval_id`와 만료 시각을 발급하고 기존 작업 ID, 범위, 최종 인자와 원본 버전을 유지합니다. 소유자만 새 ID로 결정할 수 있습니다. 이전 ID는 409, 재확인 중 `edits`는 422입니다.
 
@@ -501,20 +544,115 @@ Hearts 자체 할 일을 [서버 DB](../app/integration/widget_store.py)에 저�
 
 ## Playground 실행 API
 
+### Playground에서 Runtime 고르기
+
+기본값은 기존 Runtime입니다. 웹 설정 `GET /config`의 `runtime_7a`가 참일 때 **7a · 큐 + Worker**를 선택할 수 있습니다. 선택한 텍스트 요청은 기본적으로 `POST /runs/queue`로 보냅니다. 아래의 Mock 가상 조회 조합에서만 접수를 두 단계로 나눕니다. 앱과 개발자 API는 기존 `POST /api/runs`를 사용합니다. [Android 일반 채팅](#android-일반-채팅에서-7a-시험하기)도 웹 전용 경로를 호출하지 않습니다.
+
+- `runtime`은 `7a`로 지정하고 `message`, `mode`(mock, openai, bedrock), `request_id`(UUID)를 함께 보냅니다. 기존 루프는 `previous_run_id`로 대화를 이어갈 수 있습니다. `agent_loop`가 `7c`(가상 조회) 또는 `7c-tools`(실제 조회)이면 이전 대화를 받지 않습니다. 실제 조회는 OpenAI와 Bedrock에서만 가능합니다. `llm_gateway`는 OpenAI에서만 선택하며 혼합 정책은 7c에서만 사용합니다. 첨부·음성·기기 제어용 필드는 받지 않습니다.
+- 원 실행이 있는 동안 같은 접수의 재전송은 같은 실행을 반환합니다. 같은 요청 ID로 Runtime이나 입력을 바꾸면 409입니다. PostgreSQL 미설정이나 Worker 기동 실패 시 503을 반환합니다. 큐 포화가 확인되면 입력을 소비하지 않고 429를 반환합니다. 확인 직후에 큐가 찬 경우에는 미접수가 확실할 때만 같은 턴으로 최대 2분 기다립니다. 큐 처리가 불확실해도 기존 경로로 다시 보내지 않습니다.
+- 7a 일반 루프는 승인·거절·추가 답변과 다음 턴의 큐 접수를 같은 DB 거래에 저장한 뒤 성공을 알립니다. 503을 받으면 원 실행을 조회하세요. 미접수가 확인되면 기한이 남은 원래 카드에서 다시 제출할 수 있습니다. 접수 결과를 대조하는 동안에는 새 턴을 만들지 않습니다.
+- 재기동 시 원 실행과 영수증, 미배정 작업, 그래프의 대기 지점이 일치해야 같은 후속 턴을 이어 갑니다. 복구한 외부 변경 승인은 실행 전에 다시 확인합니다. 7c 가상·실제 조회 전용 루프는 큐 접수 후 메모리에 답변을 반영하며 재기동 복구 대상에서 제외합니다.
+- 같은 소유 범위와 요청 ID에 미완료 실행이 여러 건이거나 직접 실행으로 보이는 기록에 7a 처리 이력이 남아 있으면 어느 쪽도 자동 재개하지 않습니다. 해당 기록이 남아 있는 동안 같은 요청 ID로 새로 시작하면 503입니다. 실행권을 잃고 원 기록이 남은 경우에도 같은 규칙을 적용합니다. 정상적인 기존 실행은 설정을 바꿔도 원래 경로로 이어집니다.
+- 7a 실행에만 `runtime` 값 `7a`가 표시됩니다. 최초 실행과 승인·답변 뒤의 재개를 각각 한 번씩 큐에 넣고 사용자 입력 대기 중에는 Worker를 반납합니다. 조회·SSE·7b·답변·승인·취소는 모두 원래 `run_id`를 씁니다. 실행 제한과 비용 집계는 기존 경로와 공유합니다.
+- 일반 루프의 저장된 질문·승인은 재기동 후에도 7a로 이어집니다. 실행권을 잃은 Worker는 체크포인트·대기 카드·종료 결과를 갱신할 수 없습니다. 기존 티켓이 반납되거나 감독자가 종료를 확인하고 임대 기한이 지나 회수될 때까지 복구를 보류합니다.
+- 진행 중 끊긴 턴은 자동 재실행하지 않습니다. 승인한 외부 작업의 전송 단계에 진입했으면 저장한 결과를 우선합니다. 결과가 없으면 원래 접수·승인·체크포인트가 일치할 때 해당 작업의 결과만 조회합니다. 외부 작업이 실패하면 `failed`, 성공·일부 처리·확인 불가이면 전체 요청이 중단됐음을 `partial_failed`와 안내 문구로 표시합니다. 그 밖의 중단은 `failed`로 표시합니다. 7c 조회 전용 루프의 대화 상태는 서버를 재시작하면 사라집니다.
+
+#### 7a 가상 조회의 접수 응답을 잃었을 때
+
+웹 `GET /config`에서 `runtime_read_receipts`가 참이고 **Mock + 7a + 7c 가상 조회**를 함께 선택하면 다음 순서로 동작합니다.
+
+1. `POST /runs/queue/prepare`에 `message`, `mode=mock`, `runtime=7a`, `agent_loop=7c`만 보냅니다. 서버는 해당 입력에 쓸 `request_id` 하나를 반환합니다. 이때는 실행을 만들지 않습니다.
+2. 같은 본문에 발급받은 ID를 추가해 `POST /runs/queue/submit`으로 보냅니다. 첫 턴이 7a에 접수되면 202와 기존 실행 화면을 반환합니다. 동시에 같은 요청이 들어와도 공개 `run_id`는 하나입니다. 이 ID 형식(접두사 `7a1451`인 UUIDv8)은 서버 재시작 후에도 기존 실행 경로의 `request_id`로 쓸 수 없습니다.
+3. 응답이 끊기면 `POST /runs/status`에 발급받은 `request_id`만 보냅니다. `accepted`이면 공개 `run_id`로 원 실행을 조회합니다. 접수 후 처리에 실패한 경우 원래 실패 결과를 표시합니다. `unknown_outcome`이거나 조회가 끊기면 화면에 **미확인**이 표시됩니다. 같은 탭의 같은 대화에서 같은 설정과 내용으로 다시 보내면 상태만 조회합니다.
+
+제출 전에 큐나 실행 자리가 가득 찼다는 429 응답을 받으면 같은 내용을 수동으로 다시 보낼 때 같은 발급 ID로 제출합니다. 503이나 응답 유실 때는 상태만 조회합니다.
+
+접수 확인에는 원래 사용자와 로그인 키, 발급 근거와 실행이 필요합니다. 서버는 발급 후 최대 2시간 동안 완료한 건을 포함해 사용자 범위당 128건, 프로세스당 1,024건까지 근거를 유지합니다. 한도에 도달하면 새 발급에 429를 반환합니다. 새 대화나 새로고침을 하면 탭의 접수용 ID가 사라집니다. 일반 요청과 앱은 기존 방식을 사용합니다.
+
+### Android 일반 채팅에서 7a 시험하기
+
+[서버 설정](development.md#android-채팅의-7a-배정)에 따라 인증된 API 사용자 전체 또는 한 계정에 적용합니다. 대상 사용자가 보낸 요청에 `X-Hearts-Platform: android` 헤더가 하나일 때, `message`와 유효한 `request_id`만 보내거나 `previous_run_id`를 함께 보내는 일반 채팅을 7a로 시작합니다. 플랫폼 표시는 기기 인증 수단이 아닙니다. 같은 계정의 다른 키로도 이 요청 형식을 보내면 대상입니다.
+
+- 전체 적용 시 새 OpenAI 일반 채팅의 응답에 `runtime=7a`와 `llm_gateway=auto`가 함께 표시됩니다. 한 계정만 지정한 경우 해당 사용자의 [Gateway 정책](development.md#android-채팅의-7a-배정)이 설정됐을 때만 `llm_gateway`(`auto`, `luna`, `terra`)를 표시합니다. 정책 적용에 필요한 OpenAI 키가 없거나 역할 설정이 충돌하면 새 실행을 만들지 않고 422를 반환합니다. Bedrock은 Gateway 정책을 바꾸지 않습니다.
+- 앱은 기존 Agent Loop, SSE, 조회·답변·승인·취소 API를 사용합니다. 파일, 음성, 기기 작업, 명시적 모델 지정과 제안 처리는 기존 경로를 유지합니다. `/api/runs` 본문에서 Runtime·Agent Loop·Gateway를 고를 수 없습니다.
+- 응답의 `runtime`이 `7a`인 실행에만 위 큐 규칙을 적용합니다. 원 실행이 남아 있는 동안 같은 입력과 키로 같은 접수를 다시 보내면 서버의 배정 설정이 바뀌어도 원 실행을 반환합니다. 중복 여부는 최초 실행의 규칙을 따릅니다. 7a는 키와 이전 실행 ID까지 대조하고, 기존 일반 경로는 이전 실행 ID를 별도로 저장하거나 비교하지 않습니다. 미확정 접수와 충돌하면 409로 중단합니다. 설정 변경 뒤에도 기존 대기의 답변과 승인은 원 실행을 이어갑니다.
+
+#### 기존 그래프의 7c 조회 판단
+
+[7c 조회 판단](development.md#android-일반-채팅의-7c-조회-판단)을 전체 또는 한 계정에 적용하면 해당 Android 7a 실행의 접수·상태·SSE 결과에만 `decision_policy=7c`가 추가됩니다. 요청에서 이 값을 지정할 수 없습니다. 기존 그래프와 모델 정책을 쓰며 Playground의 `agent_loop` 값은 붙지 않습니다. 이전 대화, 사용자 답변, 승인·거절, 취소와 대기 복구는 같은 실행 규칙을 따릅니다.
+
+기존 계획의 선행 조건과 도구 결과를 [7c 판단](../app/runtime/chat_decision.py)에 전달합니다. 실행 가능한 조회와 미확인·실패한 단계를 구분하고, 확인한 단계를 유지한 채 남은 조회의 대안을 검토합니다. 동일 인자의 연속 단독 조회는 직전 성공이나 결과 미확인을 확인하면 생략합니다. 다른 단계를 성공 처리하지 않습니다. 앞 조회가 미확인이고 같은 도구의 다음 단계와 구분할 수 없으면 조회를 보류합니다. 인자가 바뀌거나 질문·변경 작업이 끼면 다시 조회할 수 있습니다. 미확인으로 생략한 조회는 같은 계획 단계에서 대체 도구가 확인한 성공으로 보완할 수 있습니다. 계획 밖에서는 같은 도구의 새 성공을 확인합니다. 단계형 탐색과 승인 대상은 이 중복 생략에서 제외됩니다. 사용자 입력과 모델이 제안한 변경은 기존 검증과 승인 절차를 거칩니다.
+
 ### Playground에서 Agent Loop 고르기
 
-기본값은 기존 Agent Loop입니다. 웹에서 **7c · 읽기 전용**을 선택하면 새 요청을 `POST /runs/read`로 보냅니다. 이 경로는 Playground 전용이며 개발자 API에 추가하지 않습니다. 기존 `POST /runs`의 본문과 동작은 유지합니다.
+기본값은 기존 Agent Loop입니다. Runtime과 Gateway가 모두 기본일 때 웹에서 **7c · 읽기 전용**을 선택하면 새 요청을 `POST /runs/read`로 보냅니다. 이 경로는 Playground 전용이며 개발자 API에 추가하지 않습니다. 기존 `POST /runs`의 본문과 동작은 유지합니다.
 
 - 요청은 `message`, `mode`(mock, openai, bedrock), `request_id`만 받습니다. 같은 소유자의 같은 요청 ID로 실행 방식이나 입력을 바꾸면 409를 반환합니다. 같은 프로세스가 실행을 보관하는 동안에만 재접수를 구분합니다.
-- 7c 실행에만 `agent_loop` 값 `7c`가 표시됩니다. 실행 ID로 기존 조회, SSE, 추가 질문 답변과 취소 경로를 사용합니다. 선택을 바꾸면 이전 대화를 연결하지 않습니다. 미지원 요청을 기존 그래프에 넘기지 않습니다.
+- 가상 조회 실행에는 `agent_loop` 값 `7c`가 표시됩니다. 실행 ID로 기존 조회, SSE, 추가 질문 답변과 취소 경로를 사용합니다. 선택을 바꾸면 이전 대화를 연결하지 않습니다. 미지원 요청을 기존 그래프에 넘기지 않습니다.
 - [가상 일정·날씨·카페](tool-framework.md#개발용-조회-그래프)만 조회합니다. 도구는 가상이고 모델은 선택한 설정을 따릅니다. 명시하지 않은 요일은 선택지로 확인합니다. 파일, 음성, 실제 변경과 발신은 받지 않습니다.
 - 같은 서버 프로세스에서 새로고침하면 원래 실행을 조회합니다. 서버가 재시작하면 7c 질문·결과를 복원하거나 다시 실행하지 않습니다. 기존 실행의 체크포인트와 분리하고 공통 동시 실행 한도, 사용량 원장과 비용 대상을 유지합니다.
+
+#### 7c · 실제 조회
+
+OpenAI 또는 Bedrock을 선택한 뒤 **7c · 실제 조회**를 고릅니다. 웹 `GET /config`의 `read_tools.browser`와 `read_tools.calendar` 중 켜진 도구만 예시로 표시합니다. Mock에서 유료 모델로 자동 전환하지 않습니다.
+
+- “https://example.com/ 문서 제목 알려줘”처럼 공개 HTTPS 주소 하나를 공백으로 구분합니다. [공개 브라우저](tool-framework.md#공개-문서와-본인-일정-조회)가 원 주소에서 확인한 제목이나 단일 패키지 설치 명령을 표시합니다. 로그인, 쿼리·조각이 붙은 URL, 명령 실행은 지원하지 않습니다.
+- “내일 내 일정 알려줘”처럼 날짜와 본인을 지정합니다. 접수 시점의 한국 날짜를 기준으로 현재 Playground 소유자의 Hearts 일정과 마감을 조회합니다. 앱의 일정과는 분리합니다. 두 도구가 켜져 있으면 “https://example.com/ 문서 제목과 내일 내 일정 알려줘”로 함께 요청할 수 있습니다.
+- 기존 Runtime에서는 웹 전용 `POST /runs/tools`에 `message`, `mode`(`openai` 또는 `bedrock`), UUID `request_id`, `agent_loop` 값 `7c-tools`를 보냅니다. OpenAI에서는 선택한 경우에만 `llm_gateway`에 `auto`, `luna`, `terra`, `hybrid` 중 하나를 추가합니다. 7a에서는 같은 본문에 `runtime` 값 `7a`를 추가해 `POST /runs/queue`로 보냅니다. Gateway 선택은 이 두 경로를 바꾸지 않습니다.
+- 실행 조회의 `agent_loop`도 `7c-tools`입니다. 기존 조회·중지·SSE·7b 구독을 사용합니다. 같은 소유자의 같은 요청 ID로 가상 조회와 실제 조회를 바꾸면 409입니다. 등록 가능한 도구가 없으면 503, 허용 범위를 확인하지 못하면 422로 거절합니다. 모델·도구 실패 시 가상 데이터로 대체하지 않습니다.
+- 파일, 음성, 이전 대화, 쓰기와 발신은 받지 않습니다. 7c의 실행 상태는 메모리에서만 관리하므로 서버 재시작 후 복구하지 않습니다. 별도 동의가 필요한 [개선용 사용 기록](privacy.md#개선용-사용-기록)은 복구에 사용하지 않습니다.
+
+### Playground에서 LLM Gateway 고르기
+
+[7a Runtime](#playground에서-runtime-고르기)에서는 Gateway 선택도 `POST /runs/queue`에 함께 보냅니다. 아래 경로는 기존 Runtime을 선택한 경우에 적용합니다.
+
+Gateway가 **서버 기본**이면 기존 루프는 `POST /runs`, 7c 가상 조회는 `POST /runs/read`로 보냅니다. 둘 다 기존 공통 Gateway를 사용합니다. OpenAI가 설정돼 있으면 **자동 · Luna / Terra**, **Luna 고정**, **Terra 고정** 중 하나로 새 실행의 [모델 선택 방식](development.md#llm-gateway)을 바꿀 수 있습니다. 7c에서는 **혼합 · 7c**도 선택할 수 있습니다. 수신 방식은 SSE와 7b 중에서 따로 고릅니다.
+
+- 기존 루프나 가상 조회에서 직접 고르면 웹 전용 `POST /runs/gateway`에 `message`, `mode` 값 `openai`, `request_id`와 `llm_gateway` 값 `auto`, `luna`, `terra` 중 하나를 보냅니다. 기존 루프에서는 `previous_run_id`로 같은 제공자의 대화를 이을 수 있습니다. 7c 가상 조회는 `agent_loop` 값 `7c`를 보내고 이전 대화를 받지 않습니다.
+- 가상 조회의 혼합은 같은 경로에 `agent_loop` 값 `7c`와 `llm_gateway` 값 `hybrid`를 함께 보냅니다. 기존 루프에서는 422를 반환합니다. 앱과 개발자 API 및 서버 기본 설정은 그대로입니다.
+- 실행 조회와 결과에는 웹에서 직접 고르거나 [Android 일반 채팅](#android-일반-채팅에서-7a-시험하기)에 별도 정책을 적용했을 때만 `llm_gateway`가 포함됩니다. 실제 사용한 모델과 호출 수는 실행 요약에서 확인합니다. 같은 실행을 다시 구독하거나 질문에 답할 때는 모델 정책을 다시 선택하지 않습니다.
+- 같은 소유자의 같은 요청 ID로 선택 방식을 바꾸면 409를 반환합니다. 서버 기본과 같은 모델을 직접 골라도 다른 선택입니다. OpenAI 키가 없거나 자동 선택과 역할 설정이 충돌하면 새 실행 전에 422를 반환합니다. 다른 모델이나 루프로 자동 전환하지 않습니다.
+
+### Playground에서 실시간 수신 고르기
+
+Playground의 **전송 방식**은 Runtime, Agent Loop, Gateway 선택과 독립적입니다. 네 방식 모두 기존 HTTP 경로로 실행을 한 번만 만듭니다.
+
+| 선택 | 상태 변경 수신 | 질문 답변·승인·수정 후 승인·거절·실행 취소 |
+| --- | --- | --- |
+| SSE (기본) | SSE | HTTP |
+| 7b · WebSocket | WebSocket 알림 후 HTTP로 화면 조회 | HTTP |
+| 7b · 양방향 | WebSocket 알림 후 HTTP로 화면 조회 | 같은 WebSocket |
+| 7b · 상세 수신 | WebSocket으로 화면·추적·최종 결과까지 수신 | 같은 WebSocket |
+
+양방향과 상세 수신에서 서버가 [요청한 기능](../app/websocket_v1/README.md#양방향을-선택한-연결)을 수락하면 해당 연결의 `features_id`를 구독에 넣습니다. 서버는 원 실행의 대기 대상·기한·수정 가능 항목과 저장 결과를 HTTP와 같은 처리기로 확인합니다. 수정 제안(`edit`)은 실행하지 않습니다. 사용자가 수정 후 승인하면 `approve_with_edits`를 보냅니다. 명령은 실행·구독·명령 ID와 목표 버전(`expected_revision=1`)을 포함합니다. 이 모드에서는 목표를 바꾸지 않으므로 알림 순번이 늘어도 버전은 그대로입니다.
+
+`ack`는 명령 접수 또는 이미 종료된 실행의 취소를 확인합니다. 실행 결과는 같은 화면에서 따로 확인합니다. 10초 동안 응답을 받지 못하면 원 명령 ID로 `command.status`를 한 번만 보내고, 10초 더 지나도 확인되지 않으면 같은 실행의 SSE로 전환합니다. 같은 ID로 내용을 바꾸면 충돌로 거절합니다. 서버 재시작 후에는 복원 가능한 실행에서 [접수 기록](privacy.md#실행-이어보기)만 조회할 수 있습니다. 판정 근거가 없으면 `unknown_outcome`을 돌려주며 자동으로 다시 제출하지 않습니다. 상세 수신에서는 답변·승인·거절 접수 후 10초 안에 대기 화면이 바뀌지 않아도 같은 실행의 SSE로 전환합니다. 중지 접수가 미확정이거나 접수 후 3초 안에 결과를 확인하지 못하면 같은 실행의 SSE로 전환합니다. 이때 사용자가 다시 중지를 누르면 기존 HTTP 취소 경로를 사용합니다.
+
+- 웹 전용 `/runs/ws`에서 [hearts.v1](../app/websocket_v1/README.md)로 연결합니다. `hello` 뒤에 실행 ID와 구독 ID로 `subscribe`하면 새 화면의 현재 상태(`sync`)를 받고, 이후 `event`로 변경을 알립니다. 여러 변경이 알림 하나에 합쳐질 수 있습니다.
+- 일반 구독과 양방향은 알림을 받으면 `GET /runs/{run_id}/timeline?after=0`에서 현재 화면과 공개 추적을 읽습니다. 이후 `after`에는 마지막으로 표시한 AgentEvent의 `sequence`를 넣습니다.
+- **상세 수신**은 `sync`와 `event`의 `timeline.view`에서 진행 상태, 질문·승인 카드와 최종 답변을 읽습니다. `timeline.events`는 첫 화면에 기존 공개 추적을 모두 담고, 이후에는 새 추적만 담습니다. 정상 구독 중에는 명령 접수 뒤에도 실행 화면을 HTTP로 다시 읽지 않습니다. 실행 기록 JSON은 이미 받은 추적과 조회 결과를 표시합니다. 새로고침 복원, 브라우저 미리보기와 통화 등 별도 조회는 기존 HTTP를 유지합니다.
+- 화면을 갱신한 뒤 보내는 `applied.seq`는 구독 안의 알림 번호입니다. AgentEvent의 `sequence` 및 SSE의 `Last-Event-ID`와 구별합니다.
+- 같은 탭을 새로고침하면 저장된 실행 ID를 먼저 조회하고 새 구독으로 이어봅니다. 연결이나 동기화가 실패하면 화면에 알리고 동일한 실행의 SSE로 전환합니다. 실행이나 명령을 다시 보내지 않습니다. HTTP로 종료 결과를 이미 받았다면 마지막 추적을 최대 3초 기다린 뒤 결과를 표시합니다. 기존 루프와 7c의 서버 재시작 시 복구 범위는 각각 유지됩니다.
+- 웹·관리자 구독은 각각 `/runs/ws`와 `/admin/runs/ws`에서만 허용합니다. 앱의 API 키를 받지 않습니다. [Nginx 예시](../deploy/playground.nginx.conf.example)의 전용 경로만 Upgrade를 전달합니다. 호스트 설정을 별도로 반영하고 `nginx -t` 성공 후 다시 읽습니다.
+
+#### 실행 중 자동 재접속
+
+첫 화면을 반영한 뒤 WebSocket이 일시적으로 끊기면 250~500ms 후 같은 실행에 한 번 자동 재접속합니다. 새 구독 ID로 현재 화면과 전체 추적을 다시 받아 교체하고, 양방향 명령은 새 연결에서 다시 협상합니다. 같은 탭에서 대기 대상과 내용, 기한이 그대로인 경우에만 작성 중인 답변이나 수정 내용을 이어 쓸 수 있습니다.
+
+명령의 처리 여부를 확인 중이거나 서버가 구독을 거부한 경우, 메시지 형식이나 순서가 잘못된 경우에는 자동 재접속을 건너뜁니다. 다시 연결하지 못하거나 같은 실행에서 또 끊기면 기존 SSE 복구를 사용합니다.
+
+### Android 일반 채팅의 7b 수신
+
+1. [시험 계정](development.md#android-일반-채팅의-7b-구독)의 `GET /api/config`만 `android_7b: true`를 반환합니다. 일반 채팅을 기존 HTTP로 한 번 접수하고 실행 중인 `runtime=7a` 응답만 구독합니다. 음성·파일·기기 작업·예약 확인·위젯과 기존 앱은 그대로입니다.
+2. 앱은 같은 호스트의 `/api/runs/ws`에서 `hearts.v1`, `X-Hearts-Platform: android`, 원 실행의 `X-API-Key`로 연결합니다. 쿼리, 웹 세션, 명령 협상은 허용하지 않습니다. `hello`의 `android.timeline`을 확인하고 실행 ID와 새 구독 ID로 `subscribe`합니다.
+3. `sync`와 `event`마다 `GET /api/runs/{run_id}/timeline?after=0`에서 같은 키의 현재 화면(`view`), 검색·탐색 신호(`events`), 마지막 SSE 위치(`through`)를 받습니다. 다음 조회의 `after`는 반영한 `through`입니다. 화면 반영 후 `applied.seq`로 구독 알림 순번을 확인합니다. 첫 동기화 순번은 0입니다.
+4. 연결·동기화·조회 실패나 수신 지연 시 같은 실행의 SSE를 이어봅니다. `Last-Event-ID`는 마지막으로 반영한 `through`이며 구독 순번과 구분합니다. 브라우저 화면은 기존 HTTP 조회로 받습니다. 답변·승인·거절·취소는 기존 HTTP로만 보내고 연결 실패로 재제출하지 않습니다.
 
 ### 기존 실행
 
 iPhone의 [화면 이미지 전송](mobile-use.md#iphone-화면-이미지)은 서버 지원 여부와 계정의 동의 설정, 해당 실행의 iOS 화면 공유 승인을 확인한 후에만 사용합니다.
 
-[모바일 탐색 v1](mobile-use.md)은 개인 키로 인증한 Android 앱에서 제공합니다. iPhone 앱 조작은 기본적으로 꺼져 있으며 iOS의 구성 응답에서 제외합니다. Android는 `X-Hearts-Platform: android`를 보냅니다. 이전 Android 앱의 OkHttp 기본 헤더도 지원합니다. iOS나 플랫폼 미확인 요청의 사전 분류와 `mobile.platform = ios`인 실행은 모델 호출 전에 404로 거절합니다. 별도의 개발 환경에서만 `HEARTS_IPHONE_USE=1`로 iPhone 연동 검사를 켤 수 있습니다. 이때도 원래 플랫폼과 앱 ID를 보냅니다. 두 플랫폼은 [네이티브 앱의 다음 행동과 완료 판정](mobile-use.md#네이티브-앱)을 공유하며 `web:` 화면에는 기존 웹 규칙을 적용합니다. 기기는 `mobile_use.routing`이 참이면 실행 전 `POST /api/runs/mobile-route`로 원문을 보내 일반 채팅, 확인 질문, 기기 작업 중 하나를 받습니다. 대상 앱과 화면 공유를 확인한 실행에서만 화면을 보냅니다. [요청·응답 모델](../app/contracts/mobile_use.py)에 따라 `POST /api/runs`에 `mobile`을 넣고 `/mobile`로 화면과 명령을 주고받습니다. `/steer`에서 진행 중인 지시를 바꿉니다. 실행 조회와 같은 요청의 재접수 시 `mobile.intent_rev`는 최신 지시 버전입니다.
+[모바일 탐색 v1](mobile-use.md)은 개인 키로 인증한 Android와 iPhone 개발 앱에서 제공합니다. iPhone은 구성 조회와 모바일 요청에 `X-Hearts-Platform: ios`와 `X-Hearts-Mobile-Use: 1`을 함께 보내야 합니다. 공용 서버의 iPhone 세션은 화면 문구와 버튼을 쓰는 네이티브 앱만 지원합니다. Android는 `X-Hearts-Platform: android`를 보냅니다. 이전 Android 앱의 OkHttp 기본 헤더도 지원합니다. 기능 표시가 빠진 iOS 요청이나 기기 종류가 다른 실행은 모델 호출 전에 404로 거절합니다. 기존 iPhone 실험 앱과 화면 이미지 전송은 별도 개발 환경의 `HEARTS_IPHONE_USE=1`에서만 지원합니다. 이때도 원래 플랫폼과 앱 ID를 보냅니다. 두 플랫폼은 [네이티브 앱의 다음 행동과 완료 판정](mobile-use.md#네이티브-앱)을 공유하며 `web:` 화면에는 기존 웹 규칙을 적용합니다. 기기는 `mobile_use.routing`이 참이면 실행 전 `POST /api/runs/mobile-route`로 원문을 보내 일반 채팅, 확인 질문, 기기 작업 중 하나를 받습니다. 대상 앱과 화면 공유를 확인한 실행에서만 화면을 보냅니다. [요청·응답 모델](../app/contracts/mobile_use.py)에 따라 `POST /api/runs`에 `mobile`을 넣고 `/mobile`로 화면과 명령을 주고받습니다. `/steer`에서 진행 중인 지시를 바꿉니다. 실행 조회와 같은 요청의 재접수 시 `mobile.intent_rev`는 최신 지시 버전입니다.
 
 `uv run --locked uvicorn app.playground:app --host 127.0.0.1 --port 8010 --no-proxy-headers`로 실행합니다.
 위 로컬 진입점은 인증이 없으므로 외부에 공개하거나 프록시로 연결하지 마세요.
@@ -667,7 +805,7 @@ Playground와 개발자 API는 같은 응답 형식을 사용합니다. API 키�
 - `waiting_clarification`에 같은 질문 ID가 남아 있을 때만 답변을 다시 제출합니다. 최초 만료 시각은 연장되지 않습니다. 이미 실행 중이거나 다음 질문·승인으로 넘어갔다면 이전 답변을 다시 보내지 않습니다. Playground는 같은 질문이 남아 있으면 입력을 유지하고 답변 버튼을 다시 활성화합니다.
 ### 쓱닷컴 비교의 다음 행동
 
-Android는 `POST /api/runs/shopping-step`으로 사용자 요청과 현재 화면에서 읽은 상품을 보냅니다. `tool_select` 모델이 다음 행동 하나를 고릅니다. 인증, 모바일 탐색 사용 조건, 동시 실행 한도, 사용량과 예산은 `mobile-route`와 같습니다. 서버는 단계 사이의 상태를 보관하지 않고 모델 판단을 다시 시도하지 않습니다.
+Android는 `POST /api/runs/shopping-step`으로 사용자 요청과 현재 화면에서 읽은 상품을 보냅니다. `mobile_plan` 모델이 다음 행동 하나를 고릅니다. 인증, 모바일 탐색 사용 조건, 동시 실행 한도, 사용량과 예산은 `mobile-route`와 같습니다. 서버는 단계 사이의 상태를 보관하지 않고 모델 판단을 다시 시도하지 않습니다.
 
 ```json
 {"goal":"쓱닷컴에서 바디워시를 추천해 줘","category":"바디워시","page":"results","query":"바디워시","max_price":null,"min_ml":null,"rows":[{"title":"무향 바디워시","price":4000,"ml":500,"state":"candidate","on_screen":true}],"can_scroll":["down"],"history":[{"action":"search","query":"바디워시","rows":[]}],"visits_left":8}
@@ -750,12 +888,12 @@ Playground의 각 답변 아래에는 그 실행의 모델 ID, 입력·출력 �
 
 | 필드 | 집계 기준 |
 | --- | --- |
-| `agent_calls`, `browser_calls`, `memory_calls` | 상위 모델, 브라우저 내부 판단, 기억 선택·추출의 단계별 첫 전송 횟수입니다. 독립적인 메일 판단의 첫 전송은 해당 배치의 `agent_calls`에 포함됩니다. [메일과 알림의 단일 전송](development.md#모델-장애-후-메일-처리)에서 미송신 보류는 집계하지 않습니다. 음성 최종 답변 스트림은 한 번으로 셉니다. |
+| `agent_calls`, `browser_calls`, `memory_calls` | 상위 모델, 브라우저 내부 판단, 기억 선택·추출의 단계별 첫 전송 횟수입니다. 모바일 화면 판단의 첫 전송도 `agent_calls`에 포함됩니다. 독립적인 메일 판단의 첫 전송은 해당 배치의 `agent_calls`에 포함됩니다. [메일과 알림의 단일 전송](development.md#모델-장애-후-메일-처리)에서 미송신 보류는 집계하지 않습니다. 음성 최종 답변 스트림은 한 번으로 셉니다. |
 | `retries` | 같은 단계에서 다시 전송한 횟수입니다. 대기 중 취소되거나 대기 한도를 초과하면 전송 횟수에 포함하지 않습니다. |
 | `total_requests` | 첫 전송 세 항목과 재시도 횟수의 합입니다. 상위 판단 2회와 브라우저 판단 1회는 합계 3건입니다. [미리보기](development.md#브라우저-실행과-진단)도 같은 판단을 별도 전송으로 더하지 않습니다. |
 | `input_tokens`, `output_tokens` | 전체 역할의 사용량 합계입니다. 사용량 누락, 429 또는 결제 한도 오류가 있으면 조각의 임시 사용량을 제외하고 전체 토큰과 비용을 미확인으로 둡니다. |
 | `models[]` | 리전과 모델 ID별로 재시도를 포함한 `requests`, 입출력 토큰, `estimated_cost_usd`를 제공합니다. 여러 역할이 같은 모델을 쓰면 한 행으로 합칩니다. |
-| `roles[]` | 역할·리전·모델별로 `models[]`와 같은 수치에 `role`, `retries`를 추가합니다. 같은 전송을 다른 기준으로 나눈 값이므로 두 배열을 더하지 않습니다. 역할이 없는 과거 실행은 생략합니다. |
+| `roles[]` | 역할·리전·모델별로 `models[]`와 같은 수치에 `role`, `retries`를 추가합니다. 같은 전송을 다른 기준으로 나눈 값이므로 두 배열을 더하지 않습니다. 실행 안에서 모바일 조작 판단의 요청 수와 비용은 `mobile_plan` 행에서 확인합니다. 역할이 없는 과거 실행은 생략합니다. |
 | `cache_read_tokens`, `cache_write_tokens` | 입력 토큰 중 캐시에서 읽은 수와 캐시에 쓴 수입니다. 전체, 모델별, 역할별로 제공합니다. 수량을 모르면 생략합니다. |
 | `estimated_cost_usd` | 캐시 단가를 적용한 예상 비용입니다. 단가나 사용량이 불확실한 호출이 있으면 해당 모델·역할의 비용과 전체 비용은 `null`입니다. |
 | `standard_cost_usd` | 캐시 사용 시 같은 입력을 전부 일반 단가로 계산한 비교 금액입니다. 과거 기록에 캐시 여부만 남아 있다면 이 금액만 표시합니다. |
@@ -794,6 +932,24 @@ LangChain이 반환하는 `input_tokens`에는 캐시 토큰이 포함됩니다.
 - `known_cost_usd`는 확인된 비용 합계, `unpriced_requests`는 비용 미확인 전송 수입니다. 비용 미확인 건이 있으면 `estimated_cost_usd`와 `cache_savings_usd`는 `null`입니다. [사후 정산](development.md#미결-비용-정산)으로 비용을 확인해도 토큰 누락 건수는 그대로이며, 토큰이나 캐시 내역을 모르면 `cache_savings_usd`는 계속 `null`입니다. [전송별 예상 비용](#캐시-적용-비용-계산)은 실제 청구액과 차이가 날 수 있습니다.
 - 키 없는 관리자·로컬 실행, 독립 배치와 Gateway를 통과하지 않는 임베딩·전화·음성 합성·외부 도구 비용은 제외합니다.
 
+### Iris 관리자 대시보드
+
+`https://admin.heyiris.xyz/`에서 [Cloudflare Access와 서버의 이메일 검증](dashboard-access.md)을 통과한 관리자만 사용합니다. 전용 Nginx가 API 경로의 `/admin`을 떼고 전달합니다. [집계와 검토 규격](dashboard-records.md) · [CloudWatch 범위와 설정](dashboard-aws.md)
+
+| 외부 경로 | 제공 기능 |
+| --- | --- |
+| `GET /admin/runs/dashboard` | 동의한 실행을 기간과 조건별로 집계합니다. 요청 본문 없이 단계, 경로, 상태, 검토, 분석 기준별 통계와 실행 ID 목록을 반환합니다. |
+| `POST /admin/runs/records/search` | 기존 `GET /admin/runs/records`의 조건을 JSON 본문으로 받아 조회합니다. 검색어를 URL에 넣지 않습니다. |
+| `GET /admin/runs/records/{run_id}` | 열람 이력을 남기고 저장된 순서대로 해당 실행의 이벤트를 반환합니다. |
+| `GET /admin/runs/dashboard/inspect` | 테스트용 원문 보기 설정 `enabled`와 현재 운영자의 변경 권한 `can_manage`를 반환합니다. |
+| `POST /admin/runs/dashboard/inspect` | 지정 소유자만 `{"enabled":false}` 또는 `{"enabled":true}`로 표시 여부를 변경합니다. 반환값은 조회와 같습니다. 기존 동의 기록과 수집 설정은 변경하지 않습니다. |
+| `GET /admin/runs/records/{run_id}?inspect=true` | 위 설정이 켜져 있을 때 동의한 실행의 기록을 조회하고 열람 이력을 남깁니다. 꺼져 있거나 권한이 없으면 403, 기록이 없으면 404입니다. |
+| `POST /admin/runs/records/{run_id}/review` | 구조화된 검토를 메모로 추가합니다. 성공 시 204, 기록이 없거나 만료되었으면 404입니다. 자유 메모는 기존 `/note` 경로를 사용합니다. |
+| `GET /admin/runs/metrics` | 서버 전체의 익명 통계와 단계별 지연 시간입니다. 상세 실행 필터가 적용되지 않습니다. |
+| `GET /admin/runs/dashboard/usage` | 모델 사용량, 비용과 설정된 예산을 반환합니다. 키별 집계에 ID와 이름을 포함하지 않습니다. |
+| `GET /admin/developer/answer-reports` | 최근 30일 이내 미처리 신고를 50건까지 조회합니다. |
+| `GET /admin/runs/dashboard/aws` | 서버가 허용한 리소스 지표와 진단 이벤트 표본을 분리해 반환합니다. 설정이 꺼졌거나 권한이 없을 때는 상태를 표시합니다. |
+
 ### 기능별 병목 조회
 
 `GET /runs/metrics?days=7`은 팀 전체 실행을 단계별로 합산한 결과입니다. [읽는 방법과 계산 기준](team-metrics.md)
@@ -826,6 +982,17 @@ LangChain이 반환하는 `input_tokens`에는 캐시 토큰이 포함됩니다.
 공용 대기와 개별 대기가 겹치면 공용에 한 번만 기록합니다. 대기 취소나 한도 초과 시에는 실제 기다린 시간만 집계합니다. 첫 전송 전에 만료되면 `bedrock`은 비어 있어도 `bedrock_timing`에서 대기를 확인할 수 있습니다. 모의 실행과 시간 기록이 없는 구버전 체크포인트를 복원한 실행에서는 시간 필드를 생략하거나 `null`로 둡니다.
 
 SDK 응답 시간으로 제공자 내부의 추론 시간만 분리할 수는 없습니다. 병렬 호출은 각각 합산하고 도구 실행과 승인 대기는 제외하므로 네 항목의 합은 사용자가 답변을 받기까지 걸린 시간과 다를 수 있습니다.
+
+### Android QA 실시간 음성 대화
+
+[로컬 시험 서버](../tools/phone_lab/README.md#실시간-음성-대화)의 `--live-voice`에서만 `POST /api/live-voice`를 엽니다. `X-API-Key`로 인증합니다. 기존 `POST /api/runs`의 `voice` 옵션과 달리 Agent 실행을 만들지 않습니다. iPhone과 웹, 공용 API는 이 경로를 사용하지 않습니다.
+
+- 요청은 `request_id`(새 UUID), `consent`(불리언 `true`), `sdp`(영상이 없는 WebRTC 음성 제안)만 담은 JSON입니다. `Content-Length`가 필요하며 최대 64 KiB입니다. 같은 요청을 재전송하지 마세요.
+- `200`은 스트림을 열었다는 뜻입니다. 응답은 `application/x-ndjson`입니다. `answer`의 `sdp`를 적용하고 `ready`를 기다립니다. 연결 실패 시 `answer` 전에 `end`가 올 수 있습니다. 앱은 WebRTC 원격 음성을 직접 재생합니다.
+- `user.text`는 사용자 자막 조각입니다. `assistant`의 `text`는 Iris의 자막 조각입니다. 자막은 재생과 독립적이며 스트림에 음성이나 재생 허가를 보내지 않습니다. `ping`은 연결 유지용입니다.
+- 서버는 `client delegation`마다 같은 세션의 별도 연결로 해당 작업을 실행하지 않았다고 GPT-Live에 알립니다. 앞서 한 말과 다르면 스스로 정정하도록 지시합니다. 위임은 실행을 승인하거나 시작하지 않습니다.
+- `end.reason`은 `stop`(그만), `budget`(시간 소진), `closed`(연결 종료), `error`(오류) 중 하나입니다. 기기에서 대화를 끝내거나 양쪽이 30초 동안 조용하면 앱이 스트림과 마이크를 닫습니다. 스트림이 끊기면 재접속하지 않습니다.
+- `401`은 앱 인증 실패, `403`은 동의나 접근 권한 누락, `409`는 중복 요청 또는 이전 세션 미정산, `429`는 남은 시간 부족입니다. `503`이면 사용 시간을 확인하지 못한 상태입니다.
 
 ### 음성 출력
 
@@ -940,16 +1107,17 @@ data: {"run_id":"…","search":{"query":"서울 날씨","sources":[{"title":"예
    `edits`를 생략하면 초안 그대로 발신합니다. 생략한 항목은 유지하고, 조건과 제한은 빈 문자열로 지울 수 있습니다. 목적은 필수입니다. 번호 변경이나 거절 시 수정은 허용하지 않습니다.
 
 3. 승인하면 `running`으로 돌아갑니다. 통화가 끝나면 모델이 `ToolMessage`에서 확정한 내용(`data.details`), 통화 상태와 업무 결과를 받아 후속 도구 호출 여부를 판단합니다. 같은 실행의 SSE에서 마지막 `result`까지 기다리세요. 새 실행을 생성하거나 발신을 반복할 필요가 없습니다.
+   결과 보고를 받도록 설정한 경우 통화가 끝나도 보고가 없으면 [결과 대기](#외부-작업-재확인)에 들어갑니다. 같은 작업과 통화 기록의 보고만 반영합니다. 실패가 확정되어 다른 번호를 제안하면 새 승인안을 확인하세요.
    통화 결과 응답이 끊겼을 때는 [결과 저장과 재전송](kat-calls.md#결과-저장과-재전송)을 참고하세요.
 4. 거절하거나 30분이 지나면 발신하지 않고 모델이 그 사실을 받아 답변합니다. 승인 대기 중에 실행을 중지하면 `cancelled`로 끝납니다.
 5. 통화 상태는 `GET /phone-calls/{operation_id}`로 조회합니다. `operation_id`는 `approval.action`에 있으며 발신을 시작한 뒤부터 조회할 수 있습니다. 이미 발신한 통화는 실행 중지와 별도로 `POST /phone-calls/{operation_id}/end`를 통해 종료를 요청합니다.
 
 ## 공통 Runtime 대기열
 
-[명령](../app/runtime/queue/commands.py)과 [PostgreSQL 저장소](../app/runtime/queue/store.py)는 별도 실행부용 Python 경계입니다. 현재 앱의 HTTP·SSE 처리와 Proactivity 실행을 자동으로 전환하지 않습니다. 배포 시 한 쪽만 쓰도록 소유권을 옮기기 전까지는 격리한 시험 DB와 합성 참조를 씁니다.
+[명령](../app/runtime/queue/commands.py)과 [PostgreSQL 저장소](../app/runtime/queue/store.py)는 별도 실행부용 Python 경계입니다. 웹에서 [7a를 선택한 실행](#playground에서-runtime-고르기)과 [Android 일반 채팅](#android-일반-채팅에서-7a-시험하기)이 [실행 턴 처리기](../app/runtime/queued_turn.py)를 공유합니다. 앱의 HTTP·SSE 처리와 Proactivity 실행은 유지합니다. 이 처리기는 같은 프로세스의 원 실행만 호출합니다. 다른 처리기는 격리한 시험 DB와 합성 참조를 씁니다.
 
 1. 서버가 인증한 `Scope`와 논리적 제출자를 확인합니다. [Handler](../app/runtime/queue/commands.py)에 명령 이름, 버전, 허용 제출자, 범위별 참조 검증 함수, 실행 함수, 도구 그룹, 변경과 모델 호출 권한을 등록합니다. 입력·체크포인트·선택·결과는 처리기별 형식과 버전, 소유자, 현재 권한을 검증할 수 있는 불변 UUID 참조입니다. 검증 함수는 DB 잠금 중에도 호출하므로 외부 통신을 하지 않습니다. 처리기는 신뢰하는 서버 코드이며 주입한 권한만 사용하고 자식 호출을 모두 기다려야 합니다.
-2. Runtime 소유 스키마의 쓰기 연결 풀로 `Commands(pool, registry)`를 만듭니다. 배포 준비 때 `await commands.setup()`으로 [테이블](../app/runtime/queue/schema.sql)을 한 번 준비합니다. 접수와 조회에서는 Worker를 시작하지 않습니다. 실행 프로세스는 같은 DB와 지원 버전 목록으로 `WorkerPool(JobQueue(pool, registry))`을 만들고 `await workers.run()`을 한 번 호출합니다. 알림용 autocommit 연결 하나 외에 짧은 거래용 연결이 필요합니다. 정상 종료 시 `workers.stop()` 후 실행 종료까지 기다립니다. 기본 30초 안에 정리가 끝나지 않으면 취소를 전달하고 미확정 티켓을 보존합니다. 취소에 응답하지 않는 프로세스는 외부 감독자가 종료합니다. [실제 조립과 대역](../tests/runtime/queue/test_pool.py)을 참고합니다.
+2. Runtime 소유 스키마의 쓰기 연결 풀로 `Commands(pool, registry)`를 만듭니다. 배포 준비 때 `await commands.setup()`으로 [테이블](../app/runtime/queue/schema.sql)을 한 번 준비합니다. 공통 접수·조회 함수는 Worker를 시작하지 않습니다. 서버는 웹과 앱의 첫 7a 요청을 접수하거나 저장된 7a 질문·승인을 재개하기 전에 실행부를 준비합니다. 실행 프로세스는 같은 DB와 지원 버전 목록으로 `WorkerPool(JobQueue(pool, registry))`을 만들고 `await workers.run()`을 한 번 호출합니다. 알림용 autocommit 연결 하나 외에 짧은 거래용 연결이 필요합니다. 정상 종료 시 `workers.stop()` 후 실행 종료까지 기다립니다. 기본 30초 안에 정리가 끝나지 않으면 취소를 전달하고 미확정 티켓을 보존합니다. 취소에 응답하지 않는 프로세스는 외부 감독자가 종료합니다. [실제 조립과 대역](../tests/runtime/queue/test_pool.py)을 참고합니다.
 3. `direct(scope, request, request_id)`, `scheduled(scope, request, schedule_id, due)`, `read(scope, request, collection_id)`가 각각 직접 요청, UTC 예약 한 회차, 계정을 지정한 독립 조회를 접수합니다. 직접 요청 ID 생략 시 재전송을 구별하지 못합니다. 최초 입력·출처·처리기 버전을 고정하며 지원하지 않는 버전은 호환 기동이 올 때까지 기다립니다. 독립 조회에는 모델·승인·변경 권한을 주지 않습니다. 결과와 원본 이벤트, 다음 커서를 함께 확정합니다.
 4. 접수 영수증에는 Task·Run·등록 버전·저장 순번이 있습니다. `decide(scope, run_id, decision)`은 명령 ID와 대기 ID, 선택한 질문 응답 또는 승인안 참조를 검사합니다. 직접 입력형 질문은 선택지를 비우고 `authorize_answer`를 등록합니다. 이 함수는 결정 저장과 처리기 진입 때 소유 범위·대기 ID·체크포인트와 답변 참조의 관계를 확인합니다. 거절은 승인 대기를 종료합니다. 취소는 해당 Run의 추가 진입과 결과 저장을 막습니다. 동일 명령은 최초 영수증으로 합류합니다. `request_status`와 `status`는 각각 원 요청과 결정 영수증을 조회합니다. 저장소에서 조회할 수 없으면 503과 `LOOKUP_UNAVAILABLE`을 반환합니다. 정상 조회 결과가 비어도 미접수가 확정되지는 않습니다.
 5. 권한 밖 Run은 404, 키 충돌·소비된 대기는 409, 입력 오류는 422, 개인 포화는 429입니다. 503에서는 전체·배경 포화와 저장 미확정(`SUBMIT_UNCONFIRMED`, `DECISION_UNCONFIRMED`)을 구분합니다. 후자는 원래 키로 먼저 대조합니다. `snapshot`과 `events(after=...)`는 현재 권한의 소유자에게 상태와 큐 변경 이력만 돌려줍니다. 알림에는 본문이 없고 순번으로 다시 조회합니다.
@@ -985,7 +1153,7 @@ data: {"run_id":"…","search":{"query":"서울 날씨","sources":[{"title":"예
 - 새 앱은 [Intake](../app/runtime/queue/receipts.py)를 사용합니다. 서버는 인증 범위와 논리적 제출자, 원 제출 기회와 유효 기한을 검증합니다. 입력마다 원본 담당이 같은 불변 근거 ID를 제공하고 `authorize(scope, kind, evidence_id, run_id, payload)`가 현재 권한·원 입력과의 동일성·버전·이력 연속성을 확인해야 합니다. 본문 없는 조회는 `payload=None`입니다. 보관이 끝나거나 이력이 끊긴 기회는 다시 발급하지 않습니다.
 - 서버의 `issue(scope, evidence_id, expires_at=...)`로 생성 키를 발급하고 `submit(scope, request_id, request)`로 한 번 제출합니다. 명령은 발급 시 `run_id`를 고정하고 `decide(scope, run_id, decision)`을 호출합니다. 생성의 원본은 `rt_task(owner,producer,source_key)`, 명령은 `rt_client_command(owner,command_id)`입니다. 양쪽 모두 발급과 판정은 [rt_receipt](../app/runtime/queue/receipts.sql)에 둡니다. 계정 미선택과 선택을 구분합니다. 발급은 인증된 서버 내부 절차입니다. 외부에 임의의 UUID 발급이나 내부 `direct`를 열지 않습니다.
 - 현재 범위에서 동일한 제출은 원 접수로 합류합니다. 다른 Run·입력·의도는 `KEY_CONFLICT`, 소비된 대기에 다른 명령을 내면 `STALE_WAIT`, 근거가 불명확하면 `UNKNOWN_OUTCOME`입니다. 접수 확정과 거절 판정은 분리합니다. 다른 입력으로 재시도하거나 새 키를 만들어 과거 결과를 추정하지 않습니다.
-- 생성 조회는 `POST /runs/status` 또는 개발자 API의 `POST /api/runs/status`에 JSON의 `request_id` 하나만 보냅니다. 서버가 등록한 `app.state.runtime_intake.request_status`만 호출합니다. 명령 조회는 `Intake.command_status(scope, command_id)`입니다. 응답은 `state`와 허용된 경우의 `run_id`뿐입니다. 상태는 `accepted`, `rejected`, `unknown_outcome`입니다. 권한 거부는 403입니다. 미등록·빈 조회·만료·저장 불명은 미접수의 증거가 아닙니다. 현재 앱의 기존 `POST /runs`는 계속 기존 실행부가 소유하며 새 등록이 없으면 조회 결과는 `unknown_outcome`입니다. 같은 요청을 두 경로로 제출하지 않습니다.
+- 생성 조회는 `POST /runs/status` 또는 개발자 API의 `POST /api/runs/status`에 JSON의 `request_id` 하나만 보냅니다. 웹의 [7a 가상 조회](#7a-가상-조회의-접수-응답을-잃었을-때)는 발급한 [ReadIntake](../app/runtime/read_intake.py)가 영수증과 원 실행을 대조합니다. 나머지는 서버가 등록한 `app.state.runtime_intake.request_status`를 사용합니다. 명령 조회는 `Intake.command_status(scope, command_id)`입니다. 응답은 `state`와 허용된 경우의 `run_id`뿐입니다. 상태는 `accepted`, `rejected`, `unknown_outcome`입니다. 권한 거부는 403입니다. 미등록·빈 조회·만료·저장 불명은 미접수의 증거가 아닙니다. 현재 앱의 기존 `POST /runs`는 계속 기존 실행부가 소유하며 새 등록이 없으면 조회 결과는 `unknown_outcome`입니다. 같은 요청을 두 경로로 제출하지 않습니다.
 - 신규 승인의 `edit`는 원 대기와 별도 최종안 참조가 필요합니다. 등록한 `authorize_edit`가 두 안의 버전과 관계를 확인합니다. 새 대기만 만들고 별도 `approve` 전에는 실행하지 않습니다. 최초 질문·승인 대기는 최대 30분이고 편집으로 연장되지 않습니다. 기존 승인에 카드 시점의 원안 근거가 없으면 변경을 허용하지 않습니다. 기존 HTTP 편집 의미는 그대로입니다.
 
 ### 큐 사건과 화면 순서
@@ -1002,6 +1170,8 @@ data: {"run_id":"…","search":{"query":"서울 날씨","sources":[{"title":"예
 
 - 재구독은 같은 함수에 `Cursor(run_id,view_id,seq)`와 `Replay(encoded_size,max_bytes,deadline)`를 넘깁니다. 동기식 검사기는 전체 묶음을 현재 권한·기능·전송 형식으로 확인해 바이트 수 또는 지원 불가를 반환합니다. 기한은 서버 단조 시계 기준입니다. 동일한 유효 화면의 연속 0~64건만 재생합니다. 65건 이상, 공백, 화면 유실, 자격·정책 변경, 호환·크기·시간 미확인은 새 스냅샷을 요구합니다. 같은 화면의 미래 위치는 거부합니다. 권한이 없으면 상태도 보내지 않습니다.
 - `Sync`는 전송 전 내부 자료입니다. 현재 대기 참조와 만료는 허용된 상호작용 화면에만 제공하고 재생에는 상태 변화와 종료만 담습니다. 과거 카드 본문·검색어·합성 음성·내부 키·사용량은 보내지 않습니다. 개별 참조 권한이 철회되면 대기 ID도 숨깁니다. 외부 작업 결과 불명은 `verification_pending`, 부분 결과는 `partial_failed`로 유지합니다. 결과 본문은 별도 근거가 없으면 사용할 수 없습니다. 7b는 실제 전송 직전에 권한과 공개 가능성을 다시 확인하고 허용한 형태로 인코딩합니다. 구독과 재생은 모델·도구·합성·승인 소비·정산을 수행하지 않습니다.
+
+[7b 재구독](../app/websocket_v1/README.md#공통-runtime의-재구독)은 위 공개 위치에서 누락된 변경과 마지막 동기화 메시지를 준비합니다. 현재 웹·앱의 실행 구독은 기존 스냅샷 방식을 유지합니다.
 
 ### 모델 대기와 재개
 

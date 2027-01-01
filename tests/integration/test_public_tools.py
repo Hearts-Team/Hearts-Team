@@ -3,7 +3,7 @@
 import asyncio
 import json
 from threading import Barrier
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import ANY, AsyncMock, Mock
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -156,11 +156,12 @@ def test_fixed_https_json_only(status, body, monkeypatch):
     response = conn.getresponse.return_value.__enter__.return_value
     response.status = status
     response.read.return_value = body
+    attempt = public_data.ApiAttempt("public_data", "lookup")
     if body == b"[]":
-        assert public_data._get("/test", {"q": "key+a&b"}) == []
+        assert public_data._get("/test", {"q": "key+a&b"}, attempt=attempt) == []
     else:
         with pytest.raises(ValueError):
-            public_data._get("/test", {"q": "key+a&b"})
+            public_data._get("/test", {"q": "key+a&b"}, attempt=attempt)
     assert client.call_args.args == ("apis.data.go.kr",)
     assert conn.request.call_count == 1 and conn.request.call_args.args[0] == "GET"
     assert parse_qs(urlsplit(conn.request.call_args.args[1]).query) == {"q": ["key+a&b"]}
@@ -202,7 +203,7 @@ def test_two_approved_tools_run_in_parallel_through_agent(monkeypatch, configure
     monkeypatch.setenv("PUBLIC_DATA_API_IDS", ",".join(catalog()[n]["source"]["id"] for n in names))
     barrier = Barrier(2, timeout=3)
 
-    def service(path, params):
+    def service(path, params, *, attempt):
         barrier.wait()
         if path.endswith("/getTrackingParking"):
             return {"floor": "가상 1층", "parking": 10, "parkingarea": 25}
@@ -226,6 +227,12 @@ def test_two_approved_tools_run_in_parallel_through_agent(monkeypatch, configure
     calls = [r for r in logs if r["stage"] == "tool"]
     assert len({r["call_id"] for r in calls}) == 2
     assert {r["tool_name"] for r in calls} == {"public_data"}
+    waits = [r for r in logs if r["stage"] == "public_api_wait"]
+    assert len(waits) == 4 and len({r["call_id"] for r in waits}) == 2
+    for parent in {r["call_id"] for r in calls}:
+        begin, end = [r for r in waits if r["parent_call_id"] == parent]
+        assert (begin["status"], end["status"]) == ("started", "completed")
+        assert begin["call_id"] == end["call_id"]
     assert len({r["run_id"] for r in logs}) == 1
     assert all(word not in str(logs) for word in [*names, "fixture-only", "가상 공항", "인천공항"])
     assert set(names) <= set(model.calls[0][0])
@@ -314,7 +321,7 @@ def test_parse_public_xml_and_exclude_header_or_private_fields(configured, monke
     configured.return_value = public_data._xml(raw.encode())
     tool = public_tools.spec("kr_welfare").tool
     msg = asyncio.run(tool.ainvoke(call(tool.name, searchWrd="지원")))
-    assert configured.call_args.kwargs == {"xml": True}
+    assert configured.call_args.kwargs == {"xml": True, "attempt": ANY}
     assert json.loads(msg.text)["rows"] == [{"servNm": "가상지원"}, {"servNm": "두 번째"}]
     assert public_data._xml(b"<response><resultCode>03</resultCode></response>") == []
     assert public_data._rows(
@@ -361,7 +368,7 @@ def test_applyhome_operation_and_no_data(configured, monkeypatch, args, operatio
     configured.return_value = {"currentCount": 0, "data": []}
     msg = asyncio.run(tool.ainvoke(call(tool.name, address="가상동", **args)))
     path, query = configured.call_args.args
-    assert configured.call_args.kwargs == {"host": "api.odcloud.kr"}
+    assert configured.call_args.kwargs == {"host": "api.odcloud.kr", "attempt": ANY}
     assert path == f"/api/ApplyhomeInfoDetailSvc/v1/{operation}"
     assert query["cond[HSSPLY_ADRES::LIKE]"] == "가상동" and "supply" not in query
     assert not any(v is None for v in query.values())

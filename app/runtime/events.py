@@ -1,8 +1,10 @@
 """실행 복원용 사건과 구독 중에만 필요한 음성 프레임을 구분한다."""
 
+import asyncio
 import json
 from bisect import bisect_right
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Literal, Self
 from uuid import UUID
@@ -136,6 +138,28 @@ def storage_events(events: list[RunEvent]) -> dict:
     if any(event.seq != event.sse_id for event in events):
         data["sse_ids"] = [event.sse_id for event in events]
     return data
+
+
+class RunChanges(asyncio.Event):
+    """기존 SSE 신호와 별개로 각 화면에 변경 사실만 남긴다."""
+
+    def __init__(self):
+        super().__init__()
+        self._listeners: set[asyncio.Event] = set()
+
+    @contextmanager
+    def watch(self) -> Iterator[asyncio.Event]:
+        wake = asyncio.Event()
+        self._listeners.add(wake)
+        try:
+            yield wake
+        finally:
+            self._listeners.discard(wake)
+
+    def set(self) -> None:
+        super().set()
+        for wake in self._listeners:
+            wake.set()
 
 
 class EventHistory(Sequence[str]):

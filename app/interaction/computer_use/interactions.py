@@ -150,11 +150,13 @@ class SearchFields:
     def _asks_more(self, sent: list[tuple[str, str]]) -> bool:
         """A second search word makes the results answer another question. A search within
         results repeats the word that is already in the address of the page."""
-        shown = [pair for pairs in self._read(urlsplit(self.address).query) for pair in pairs]
+        known = list(self.buttons)
+        for pairs in self._read(urlsplit(self.address).query):
+            known += pairs
         return any(
             value and unquote(name).casefold() in QUERY_NAMES
             for name, value in sent
-            if (name, value) not in self.buttons + shown
+            if (name, value) not in known
         )
 
     def declared(self, url: str, term: str, dates: dict, *, submit: bool) -> bool:
@@ -255,6 +257,8 @@ def search_url(host: str, text: str) -> str:
         return "https://search.dcinside.com/combine/q/" + term.replace("%", ".")
     if host == "map.naver.com":
         return "https://map.naver.com/p/search/" + term
+    if host == "www.google.com":
+        return "https://www.google.com/maps/search/?api=1&query=" + term
     raise ValueError("unregistered search")
 
 

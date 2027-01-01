@@ -1,11 +1,29 @@
-"""병합된 PR에서 검사한 트리와 이번 push의 트리가 같은지 확인한다."""
+"""병합된 PR에서 검사한 트리와 이번 머지 커밋의 트리가 같은지 확인한다."""
 
 import json
 import os
 import re
 import subprocess
 
-CHECKS = {"check", "Memory DB", "Runtime DB", "Playground UI", "Gitleaks", "Docker"}
+# 모든 PR에서 항상 실행되어 통과해야 하는 핵심 상시 검사.
+CHECKS = {
+    "check",
+    "Check core",
+    "Check runtime",
+    "Gitleaks",
+    "Docker",
+}
+# PR에서는 변경 경로에 따라 선택 실행하고, 머지 후(dev/main)에는 PR 통과 증명 없는 잡을 보충 실행한다.
+SELECTIVE_CHECKS = {
+    "memory_db": "Memory DB",
+    "runtime_db": "Runtime DB",
+    "runtime_queue_db": "Runtime Queue DB",
+    "booking_phone": "Booking Phone DB",
+    "playground_ui": "Playground UI",
+    "browser_agent_ui": "Browser Agent UI",
+    "browser_orders_ui": "Browser Orders UI",
+}
+BOOKING_PHONE = SELECTIVE_CHECKS["booking_phone"]
 SHA = r"[0-9a-f]{40}"
 
 
@@ -28,8 +46,15 @@ def successful_step(job, pattern):
     return None
 
 
-def reuse(repo, branch, sha, before, get=github):
+def reuse(repo, branch, sha, before, get=None, *, event="push"):
     """근거가 불완전하면 빈 결과를 반환해 기존 CI를 모두 실행한다."""
+    if event == "workflow_dispatch":
+        if branch != "dev":
+            return {}
+    elif event != "push":
+        return {}
+    if get is None:
+        get = github
     prs = [
         pr
         for pr in get(f"commits/{sha}/pulls")
@@ -40,8 +65,8 @@ def reuse(repo, branch, sha, before, get=github):
     pr = prs[0]
     head = pr["head"]["sha"]
     if (
-        pr["head"]["repo"]["full_name"] != repo
-        or pr["base"]["repo"]["full_name"] != repo
+        (pr["head"]["repo"] or {}).get("full_name") != repo
+        or (pr["base"]["repo"] or {}).get("full_name") != repo
         or not re.fullmatch(SHA, head)
     ):
         return {}
@@ -63,6 +88,15 @@ def reuse(repo, branch, sha, before, get=github):
 
     run_id, attempt = int(run["id"]), int(run["run_attempt"])
     jobs = get(f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100")["jobs"]
+    selective_names = set(SELECTIVE_CHECKS.values())
+    # 동일 회차의 선택 잡 중 비정상 결론(실패·취소·진행 중)이 섞여 있으면 재사용하지 않는다.
+    for job in jobs:
+        if (
+            job["name"] in selective_names
+            and job["run_attempt"] == attempt
+            and job["conclusion"] not in ("success", "skipped")
+        ):
+            return {}
     passed = {
         job["name"]: job
         for job in jobs
@@ -89,13 +123,23 @@ def reuse(repo, branch, sha, before, get=github):
         return {}
 
     # Gitleaks는 최종 파일뿐 아니라 push에 포함된 각 커밋을 검사한다.
-    same_range = parents == [before, head] == [p["sha"] for p in merged["parents"]]
+    merged_parents = [p["sha"] for p in merged["parents"]]
+    if event == "workflow_dispatch":
+        # 자동 머지 workflow_dispatch에는 github.event.before가 없다.
+        # dev의 2-parent 머지 커밋이 PR CI가 검사한 두 부모([base, head])와 일치할 때만 재사용한다.
+        same_range = parents == merged_parents and all(re.fullmatch(SHA, p) for p in parents)
+    else:
+        same_range = bool(re.fullmatch(SHA, before)) and parents == [before, head] == merged_parents
     image = successful_step(passed["Docker"], r"PR image ([0-9a-f]{64}) OpenAPI ([0-9a-f]{64})")
     return {
         "run_id": str(run_id),
         "attempt": str(attempt),
         "tested": tested,
         "same_range": "true" if same_range else "false",
+        **{
+            f"{key}_passed": "true" if name in passed else "false"
+            for key, name in SELECTIVE_CHECKS.items()
+        },
         "image_sha": image[1] if image else "",
         "openapi_sha": image[2] if image else "",
     }
@@ -103,10 +147,18 @@ def reuse(repo, branch, sha, before, get=github):
 
 def main():
     env = os.environ
+    event = env.get("GITHUB_EVENT_NAME", "push")
     try:
-        plan = reuse(
-            env["GITHUB_REPOSITORY"], env["GITHUB_REF_NAME"], env["GITHUB_SHA"], env["BEFORE"]
-        )
+        if event == "workflow_dispatch" and env.get("GITHUB_REF") != "refs/heads/dev":
+            plan = {}
+        else:
+            plan = reuse(
+                env["GITHUB_REPOSITORY"],
+                env["GITHUB_REF_NAME"],
+                env["GITHUB_SHA"],
+                env.get("BEFORE", ""),
+                event=event,
+            )
     except (
         OSError,
         subprocess.SubprocessError,
