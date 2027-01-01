@@ -30,10 +30,15 @@ def pr_run():
     names = (
         "CI plan",
         "check",
+        "Check core",
+        "Check runtime",
         "Memory DB",
         "Runtime DB",
+        "Runtime Queue DB",
         "Booking Phone DB",
         "Playground UI",
+        "Browser Agent UI",
+        "Browser Orders UI",
         "Gitleaks",
         "Docker",
     )
@@ -57,8 +62,13 @@ def pr_run():
         f"git/commits/{MERGED}": merged,
     }
 
+    def get(path):
+        if path == "actions/runs/12/attempts/2/jobs?per_page=100":
+            return {"jobs": list(jobs.values())}
+        return responses[path]
+
     def plan(before=BASE, *, branch="dev", event="push"):
-        return reuse(REPO, branch, MERGED, before, responses.__getitem__, event=event)
+        return reuse(REPO, branch, MERGED, before, get, event=event)
 
     return plan, pr, run, jobs, merged, responses
 
@@ -90,6 +100,7 @@ def test_skipped_or_stale_booking_phone_db_cannot_be_reused_as_passed():
     assert plan()["booking_phone_passed"] == "false"
     jobs["Booking Phone DB"].update(conclusion="success", run_attempt=1)
     assert plan()["booking_phone_passed"] == "false"
+    jobs["Booking Phone DB"].update(conclusion="success", run_attempt=2)
     jobs.pop("Booking Phone DB")
     assert plan()["booking_phone_passed"] == "false"
 
@@ -143,6 +154,30 @@ def test_unrelated_or_incomplete_pr_cannot_skip_checks():
     assert plan() == {}
     jobs["Runtime DB"].update(conclusion="success", run_attempt=1)
     assert plan() == {}
+    jobs["Runtime DB"].update(conclusion="success", run_attempt=2)
+    # 분할된 상시 잡과 집계 잡 중 하나라도 누락·건너뜀·이전 회차이면 재사용하지 않는다.
+    new_shards = (
+        "Check core",
+        "Check runtime",
+        "Runtime Queue DB",
+        "Browser Agent UI",
+        "Browser Orders UI",
+    )
+    for shard in ("check", *new_shards):
+        jobs[shard]["conclusion"] = "skipped"
+        assert plan() == {}
+        jobs[shard].update(conclusion="success", run_attempt=1)
+        assert plan() == {}
+        jobs[shard].update(conclusion="success", run_attempt=2)
+        saved = jobs.pop(shard)
+        assert plan() == {}
+        jobs[shard] = saved
+
+    # 전환기(분할 전 PR이 분할 후 dev에 머지되는 경우): 새 5개 샤드가 모두 없어도 fail-closed({})한다.
+    for shard in new_shards:
+        jobs.pop(shard)
+    assert plan() == {}
+    assert plan("", event="workflow_dispatch") == {}
 
 
 def test_push_requires_matching_before_for_gitleaks_reuse():

@@ -11,6 +11,7 @@ import pytest
 import yaml
 
 from tools.ci_booking_phone import needs_booking_phone, pr_changed_paths, should_run
+from tools.ci_reuse import BOOKING_PHONE, CHECKS
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
@@ -280,6 +281,35 @@ def _eval_booking_phone_job(event_name: str, booking_phone: str, run_id: str, pa
     )
 
 
+def _eval_check_gate(
+    *,
+    event_name: str,
+    run_id: str,
+    plan_result: str,
+    core_result: str,
+    runtime_result: str,
+) -> str:
+    should_run_gate = (event_name == "pull_request" or plan_result == "success") and run_id == ""
+    if not should_run_gate:
+        return "skipped"
+    if plan_result == "success" and core_result == "success" and runtime_result == "success":
+        return "success"
+    return "failure"
+
+
+ALWAYS_ON_JOBS = (
+    "check",
+    "check-core",
+    "check-runtime",
+    "memory-db",
+    "runtime-db",
+    "runtime-queue-db",
+    "playground-ui",
+    "browser-agent-ui",
+    "browser-orders-ui",
+)
+
+
 def _eval_deploy_gate(
     *,
     event_name: str,
@@ -305,13 +335,8 @@ def _eval_deploy_gate(
     booking_ok = results["booking-phone-db"] == "success" or (
         results["booking-phone-db"] == "skipped" and run_id != "" and booking_phone_passed == "true"
     )
-    core_ok = all(
-        results[k] == "success" for k in ("check", "memory-db", "runtime-db", "playground-ui")
-    ) or (
-        run_id != ""
-        and all(
-            results[k] == "skipped" for k in ("check", "memory-db", "runtime-db", "playground-ui")
-        )
+    core_ok = all(results[k] == "success" for k in ALWAYS_ON_JOBS) or (
+        run_id != "" and all(results[k] == "skipped" for k in ALWAYS_ON_JOBS)
     )
     return docker_ok and gitleaks_ok and booking_ok and core_ok
 
@@ -348,18 +373,192 @@ def test_workflow_wiring_and_deploy_gate_never_bypass_booking_phone_db():
     ):
         assert module in booking_run
 
-    runtime_run = JOBS["runtime-db"]["steps"][-1]["run"]
+    assert JOBS["plan"]["name"] == "CI plan"
+    assert JOBS["booking-phone-db"]["name"] == BOOKING_PHONE
+    assert {
+        JOBS[job_id].get("name", job_id) for job_id in (*ALWAYS_ON_JOBS, "gitleaks", "docker")
+    } == CHECKS
+
+    runtime_job = JOBS["runtime-db"]
+    assert runtime_job["name"] == "Runtime DB"
+    assert runtime_job["needs"] == "plan"
+    assert runtime_job["if"] == "needs.plan.outputs.run_id == ''"
+    runtime_run = runtime_job["steps"][-1]["run"]
     assert "-m 'runtime_db and not booking_phone_db' tests/runtime" in runtime_run
+    assert "--ignore=tests/runtime/queue" in runtime_run
+    assert "--ignore=tests/runtime/test_playground_queue.py" in runtime_run
     assert "tests.runtime.test_notice_proposals" in runtime_run
 
+    queue_job = JOBS["runtime-queue-db"]
+    assert queue_job["name"] == "Runtime Queue DB"
+    assert queue_job["needs"] == "plan"
+    assert queue_job["if"] == "needs.plan.outputs.run_id == ''"
+    queue_run = queue_job["steps"][-1]["run"]
+    assert "-m 'runtime_db and not booking_phone_db'" in queue_run
+    assert "tests/runtime/queue tests/runtime/test_playground_queue.py" in queue_run
+    assert "tests.runtime.queue tests.runtime.test_playground_queue" in queue_run
+
+    check_core = JOBS["check-core"]
+    assert check_core["name"] == "Check core"
+    assert check_core["needs"] == "plan"
+    assert check_core["if"] == "needs.plan.outputs.run_id == ''"
+    check_core_runs = [step.get("run", "") for step in check_core["steps"]]
+    assert "uv run --locked ruff check ." in check_core_runs
+    assert "uv run --locked ruff format --check ." in check_core_runs
+    assert "tests/deploy/postgres-backup.sh" in check_core["steps"][-1]["run"]
+    assert "--ignore=tests/runtime" in check_core["steps"][-1]["run"]
+    check_rt = JOBS["check-runtime"]
+    assert check_rt["name"] == "Check runtime"
+    assert check_rt["needs"] == "plan"
+    assert check_rt["if"] == "needs.plan.outputs.run_id == ''"
+    assert "tests/runtime" in check_rt["steps"][-1]["run"]
+    check_gate = JOBS["check"]
+    assert check_gate["needs"] == ["plan", "check-core", "check-runtime"]
+    assert " ".join(check_gate["if"].split()) == (
+        "always() && (github.event_name == 'pull_request' || needs.plan.result == 'success') && "
+        "needs.plan.outputs.run_id == ''"
+    )
+    assert check_gate["steps"][0]["if"] == "always()"
+    assert 'test "$PLAN_RESULT" = "success"' in check_gate["steps"][0]["run"]
+    assert 'test "$CORE_RESULT" = "success"' in check_gate["steps"][0]["run"]
+    assert 'test "$RUNTIME_RESULT" = "success"' in check_gate["steps"][0]["run"]
+
+    chromium_expected = {
+        "playground-ui": (
+            "Playground UI",
+            "--ignore=tests/interaction/computer_use --ignore=tests/integration",
+            [
+                "tests.interaction.test_playground_ui",
+                "tests.interaction.test_playground_socket_live",
+            ],
+        ),
+        "browser-agent-ui": (
+            "Browser Agent UI",
+            "tests/interaction/computer_use",
+            [
+                "tests.interaction.computer_use",
+                "tests.interaction.computer_use.test_automatic",
+                "tests.interaction.computer_use.test_chromium",
+                "tests.interaction.computer_use.test_masking",
+                "tests.interaction.computer_use.test_plans",
+                "tests.interaction.computer_use.test_public_search",
+                "tests.interaction.computer_use.test_widgets",
+            ],
+        ),
+        "browser-orders-ui": (
+            "Browser Orders UI",
+            "tests/integration",
+            [
+                "tests.integration",
+                "tests.integration.test_real_order_browser",
+                "tests.integration.test_real_order_shop_browser",
+                "tests.integration.test_real_order_shop_candidates",
+            ],
+        ),
+    }
+    for job_id, (display_name, pytest_args, report_groups) in chromium_expected.items():
+        job = JOBS[job_id]
+        assert job["name"] == display_name
+        assert job["needs"] == "plan"
+        assert job["if"] == "needs.plan.outputs.run_id == ''"
+        assert "\n" not in job["env"]["CHROMIUM_PYTEST_ARGS"]
+        assert "\n" not in job["env"]["CHROMIUM_REPORT_GROUPS"]
+        assert job["env"]["CHROMIUM_PYTEST_ARGS"] == pytest_args
+        assert job["env"]["CHROMIUM_REPORT_GROUPS"].split() == report_groups
+    assert JOBS["playground-ui"]["steps"] == JOBS["browser-agent-ui"]["steps"]
+    assert JOBS["playground-ui"]["steps"] == JOBS["browser-orders-ui"]["steps"]
+
+    build_step = next(
+        step
+        for step in JOBS["docker"]["steps"]
+        if step.get("uses", "").startswith("docker/build-push-action@")
+    )
+    assert "hearts-dev-dependencies" in build_step["with"]["cache-from"]
+    assert "hearts-dev" in build_step["with"]["cache-from"]
+    assert build_step["with"]["cache-to"].strip() == (
+        "${{ github.event_name != 'pull_request' && 'type=gha,mode=max,scope=hearts-dev' || '' }}"
+    )
+    pr_upload_step = next(
+        step
+        for step in JOBS["docker"]["steps"]
+        if step.get("name")
+        == "PR image ${{ steps.pr_image.outputs.sha }} OpenAPI ${{ steps.swagger.outputs.sha }}"
+    )
+    assert pr_upload_step["uses"].startswith("actions/upload-artifact@")
+    assert pr_upload_step["with"]["name"] == "pr-api-${{ github.run_attempt }}"
+    assert JOBS["rebuild"]["steps"] == JOBS["docker"]["steps"]
+
     deploy = JOBS["deploy"]
-    assert "booking-phone-db" in deploy["needs"]
+    for required_job in (*ALWAYS_ON_JOBS, "booking-phone-db", "gitleaks", "docker", "plan"):
+        assert required_job in deploy["needs"]
     deploy_if = " ".join(deploy["if"].split())
     assert (
         "(needs.booking-phone-db.result == 'success' || "
         "(needs.booking-phone-db.result == 'skipped' && needs.plan.outputs.run_id != '' && "
         "needs.plan.outputs.booking_phone_passed == 'true'))"
     ) in deploy_if
+    all_success_clause = " && ".join(
+        f"needs.{job_id}.result == 'success'" for job_id in ALWAYS_ON_JOBS
+    )
+    all_skipped_clause = " && ".join(
+        f"needs.{job_id}.result == 'skipped'" for job_id in ALWAYS_ON_JOBS
+    )
+    assert (
+        f"(({all_success_clause}) || (needs.plan.outputs.run_id != '' && {all_skipped_clause}))"
+    ) in deploy_if
+
+    # check 집계 잡 진리표: PR에서는 실패·취소 시 반드시 failure가 되어 브랜치 보호를 우회할 수 없다.
+    for plan_res, core_res, rt_res in product(
+        ("success", "failure", "cancelled"),
+        ("success", "failure", "cancelled", "skipped"),
+        ("success", "failure", "cancelled", "skipped"),
+    ):
+        expected_pr = (
+            "success"
+            if (plan_res, core_res, rt_res) == ("success", "success", "success")
+            else "failure"
+        )
+        assert (
+            _eval_check_gate(
+                event_name="pull_request",
+                run_id="",
+                plan_result=plan_res,
+                core_result=core_res,
+                runtime_result=rt_res,
+            )
+            == expected_pr
+        )
+    for event_name in ("push", "workflow_dispatch"):
+        assert (
+            _eval_check_gate(
+                event_name=event_name,
+                run_id="12",
+                plan_result="success",
+                core_result="skipped",
+                runtime_result="skipped",
+            )
+            == "skipped"
+        )
+        assert (
+            _eval_check_gate(
+                event_name=event_name,
+                run_id="",
+                plan_result="failure",
+                core_result="skipped",
+                runtime_result="skipped",
+            )
+            == "skipped"
+        )
+        assert (
+            _eval_check_gate(
+                event_name=event_name,
+                run_id="",
+                plan_result="success",
+                core_result="cancelled",
+                runtime_result="success",
+            )
+            == "failure"
+        )
 
     # PR: 무관한 PR은 건너뛰고, 관련 PR·누락(빈 값)은 실행한다.
     assert _eval_booking_phone_job("pull_request", "false", "", "") is False
@@ -374,24 +573,22 @@ def test_workflow_wiring_and_deploy_gate_never_bypass_booking_phone_db():
     assert _eval_booking_phone_job("workflow_dispatch", "", "12", "false") is True
     assert _eval_booking_phone_job("workflow_dispatch", "", "", "") is True
 
-    # Deploy dev 진리표: booking-phone-db 통과 증명 없이 절대 배포할 수 없다.
-    for bp_res, run_id, bp_passed in product(
+    # Deploy dev 진리표: booking-phone-db 및 분할된 상시 잡 통과 증명 없이 절대 배포할 수 없다.
+    for event_name, bp_res, run_id, bp_passed in product(
+        ("push", "workflow_dispatch"),
         ("success", "skipped", "failure", "cancelled"),
         ("", "12"),
         ("", "false", "true"),
     ):
         results = {
             "plan": "success",
-            "check": "skipped" if run_id else "success",
-            "memory-db": "skipped" if run_id else "success",
-            "runtime-db": "skipped" if run_id else "success",
-            "playground-ui": "skipped" if run_id else "success",
+            **{job_id: "skipped" if run_id else "success" for job_id in ALWAYS_ON_JOBS},
             "gitleaks": "skipped" if run_id else "success",
             "docker": "skipped" if run_id else "success",
             "booking-phone-db": bp_res,
         }
         allowed = _eval_deploy_gate(
-            event_name="push",
+            event_name=event_name,
             ref="refs/heads/dev",
             run_id=run_id,
             same_range="true",
@@ -403,3 +600,27 @@ def test_workflow_wiring_and_deploy_gate_never_bypass_booking_phone_db():
             bp_res == "skipped" and run_id != "" and bp_passed == "true"
         )
         assert allowed is expected
+
+    # 상시 분할 잡 중 하나만 누락·실패·혼합 스킵되면 배포할 수 없다.
+    for job_id in ALWAYS_ON_JOBS:
+        mixed = {
+            "plan": "success",
+            **{k: "success" for k in ALWAYS_ON_JOBS},
+            "gitleaks": "success",
+            "docker": "success",
+            "booking-phone-db": "success",
+        }
+        for bad in ("skipped", "failure", "cancelled"):
+            mixed[job_id] = bad
+            assert (
+                _eval_deploy_gate(
+                    event_name="push",
+                    ref="refs/heads/dev",
+                    run_id="12" if bad == "skipped" else "",
+                    same_range="true",
+                    booking_phone_passed="true",
+                    image_ok=True,
+                    results=mixed,
+                )
+                is False
+            )
