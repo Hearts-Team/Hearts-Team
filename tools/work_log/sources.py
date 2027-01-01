@@ -6,7 +6,15 @@ import subprocess
 from collections import Counter
 
 from tools.ci_reuse import SHA
-from tools.work_log.inputs import _REQUIRED_CHECKS, _check_state, _object, _required, pull_request
+from tools.work_log.inputs import (
+    _REQUIRED_CHECKS,
+    _SELECTIVE_CHECKS,
+    _check_state,
+    _object,
+    _required,
+    _selective_state,
+    pull_request,
+)
 
 _DEPENDENCIES = {
     "pyproject.toml",
@@ -54,18 +62,19 @@ def _attempts(source: dict, ci: str, counters: dict) -> None:
         if not isinstance(workflow, str) or not isinstance(name, str):
             continue
         key = workflow, name
-        if key not in _REQUIRED_CHECKS:
+        if key not in _REQUIRED_CHECKS and key not in _SELECTIVE_CHECKS:
             continue
         if "runAttempt" not in check:
             incomplete = True
             continue
         attempt = _required(check["runAttempt"], 1)
         attempts[key] = max(attempt, attempts.get(key, 0))
-        if attempt == 1 and _check_state(check) == "fail":
+        state = _check_state(check) if key in _REQUIRED_CHECKS else _selective_state(check)
+        if attempt == 1 and state == "fail":
             first_failed = True
     if first_failed:
         counters.update(first_pass=0, observed_prs=1)
-    if not incomplete and attempts.keys() == _REQUIRED_CHECKS:
+    if not incomplete and _REQUIRED_CHECKS <= attempts.keys():
         reruns = sum(
             max(n for (w, _), n in attempts.items() if w == workflow) - 1
             for workflow in {w for w, _ in attempts}

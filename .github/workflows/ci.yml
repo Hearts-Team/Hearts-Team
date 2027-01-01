@@ -15,6 +15,14 @@ on:
 permissions:
   contents: read
 
+# PR에 커밋을 연달아 푸시할 때만 이전 실행을 자동 취소한다.
+# push와 workflow_dispatch는 실행별 고유 그룹(run_id)과 비취소로 서로 간섭하지 않는다.
+concurrency:
+  group: >-
+    backend-ci-${{ github.event_name == 'pull_request' &&
+    format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   plan:
     name: CI plan
@@ -28,8 +36,20 @@ jobs:
       attempt: ${{ steps.reuse.outputs.attempt }}
       tested: ${{ steps.reuse.outputs.tested }}
       same_range: ${{ steps.reuse.outputs.same_range }}
+      memory_db: ${{ steps.scope.outputs.memory_db }}
+      runtime_db: ${{ steps.scope.outputs.runtime_db }}
+      runtime_queue_db: ${{ steps.scope.outputs.runtime_queue_db }}
       booking_phone: ${{ steps.scope.outputs.booking_phone }}
+      playground_ui: ${{ steps.scope.outputs.playground_ui }}
+      browser_agent_ui: ${{ steps.scope.outputs.browser_agent_ui }}
+      browser_orders_ui: ${{ steps.scope.outputs.browser_orders_ui }}
+      memory_db_passed: ${{ steps.reuse.outputs.memory_db_passed }}
+      runtime_db_passed: ${{ steps.reuse.outputs.runtime_db_passed }}
+      runtime_queue_db_passed: ${{ steps.reuse.outputs.runtime_queue_db_passed }}
       booking_phone_passed: ${{ steps.reuse.outputs.booking_phone_passed }}
+      playground_ui_passed: ${{ steps.reuse.outputs.playground_ui_passed }}
+      browser_agent_ui_passed: ${{ steps.reuse.outputs.browser_agent_ui_passed }}
+      browser_orders_ui_passed: ${{ steps.reuse.outputs.browser_orders_ui_passed }}
       image_sha: ${{ steps.reuse.outputs.image_sha }}
       openapi_sha: ${{ steps.reuse.outputs.openapi_sha }}
     steps:
@@ -46,10 +66,10 @@ jobs:
       - name: 'PR #${{ github.event.number }} into ${{ github.base_ref }} at ${{ github.sha }}'
         if: github.event_name == 'pull_request'
         run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-      - name: Check whether booking phone DB tests apply
+      - name: Check which selective DB and Chromium suites apply
         id: scope
         if: github.event_name == 'pull_request'
-        run: python3 -I tools/ci_booking_phone.py
+        run: python3 -I tools/ci_scope.py
       - name: Find a successful PR run for this tree
         id: reuse
         if: >-
@@ -133,7 +153,10 @@ jobs:
   memory-db:
     name: Memory DB
     needs: plan
-    if: needs.plan.outputs.run_id == ''
+    if: >-
+      (github.event_name == 'pull_request' && needs.plan.outputs.memory_db != 'false') ||
+      (github.event_name != 'pull_request' &&
+       (needs.plan.outputs.run_id == '' || needs.plan.outputs.memory_db_passed != 'true'))
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -159,7 +182,10 @@ jobs:
   runtime-db:
     name: Runtime DB
     needs: plan
-    if: needs.plan.outputs.run_id == ''
+    if: >-
+      (github.event_name == 'pull_request' && needs.plan.outputs.runtime_db != 'false') ||
+      (github.event_name != 'pull_request' &&
+       (needs.plan.outputs.run_id == '' || needs.plan.outputs.runtime_db_passed != 'true'))
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -187,7 +213,10 @@ jobs:
   runtime-queue-db:
     name: Runtime Queue DB
     needs: plan
-    if: needs.plan.outputs.run_id == ''
+    if: >-
+      (github.event_name == 'pull_request' && needs.plan.outputs.runtime_queue_db != 'false') ||
+      (github.event_name != 'pull_request' &&
+       (needs.plan.outputs.run_id == '' || needs.plan.outputs.runtime_queue_db_passed != 'true'))
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -240,7 +269,10 @@ jobs:
   playground-ui:
     name: Playground UI
     needs: plan
-    if: needs.plan.outputs.run_id == ''
+    if: >-
+      (github.event_name == 'pull_request' && needs.plan.outputs.playground_ui != 'false') ||
+      (github.event_name != 'pull_request' &&
+       (needs.plan.outputs.run_id == '' || needs.plan.outputs.playground_ui_passed != 'true'))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -301,7 +333,10 @@ jobs:
   browser-agent-ui:
     name: Browser Agent UI
     needs: plan
-    if: needs.plan.outputs.run_id == ''
+    if: >-
+      (github.event_name == 'pull_request' && needs.plan.outputs.browser_agent_ui != 'false') ||
+      (github.event_name != 'pull_request' &&
+       (needs.plan.outputs.run_id == '' || needs.plan.outputs.browser_agent_ui_passed != 'true'))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -319,7 +354,10 @@ jobs:
   browser-orders-ui:
     name: Browser Orders UI
     needs: plan
-    if: needs.plan.outputs.run_id == ''
+    if: >-
+      (github.event_name == 'pull_request' && needs.plan.outputs.browser_orders_ui != 'false') ||
+      (github.event_name != 'pull_request' &&
+       (needs.plan.outputs.run_id == '' || needs.plan.outputs.browser_orders_ui_passed != 'true'))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -535,20 +573,32 @@ jobs:
       (needs.gitleaks.result == 'success' ||
        (needs.gitleaks.result == 'skipped' && needs.plan.outputs.run_id != '' &&
         needs.plan.outputs.same_range == 'true')) &&
+      ((needs.check.result == 'success' && needs.check-core.result == 'success' &&
+        needs.check-runtime.result == 'success') ||
+       (needs.plan.outputs.run_id != '' &&
+        needs.check.result == 'skipped' && needs.check-core.result == 'skipped' &&
+        needs.check-runtime.result == 'skipped')) &&
+      (needs.memory-db.result == 'success' ||
+       (needs.memory-db.result == 'skipped' && needs.plan.outputs.run_id != '' &&
+        needs.plan.outputs.memory_db_passed == 'true')) &&
+      (needs.runtime-db.result == 'success' ||
+       (needs.runtime-db.result == 'skipped' && needs.plan.outputs.run_id != '' &&
+        needs.plan.outputs.runtime_db_passed == 'true')) &&
+      (needs.runtime-queue-db.result == 'success' ||
+       (needs.runtime-queue-db.result == 'skipped' && needs.plan.outputs.run_id != '' &&
+        needs.plan.outputs.runtime_queue_db_passed == 'true')) &&
       (needs.booking-phone-db.result == 'success' ||
        (needs.booking-phone-db.result == 'skipped' && needs.plan.outputs.run_id != '' &&
         needs.plan.outputs.booking_phone_passed == 'true')) &&
-      ((needs.check.result == 'success' && needs.check-core.result == 'success' &&
-        needs.check-runtime.result == 'success' && needs.memory-db.result == 'success' &&
-        needs.runtime-db.result == 'success' && needs.runtime-queue-db.result == 'success' &&
-        needs.playground-ui.result == 'success' && needs.browser-agent-ui.result == 'success' &&
-        needs.browser-orders-ui.result == 'success') ||
-       (needs.plan.outputs.run_id != '' &&
-        needs.check.result == 'skipped' && needs.check-core.result == 'skipped' &&
-        needs.check-runtime.result == 'skipped' && needs.memory-db.result == 'skipped' &&
-        needs.runtime-db.result == 'skipped' && needs.runtime-queue-db.result == 'skipped' &&
-        needs.playground-ui.result == 'skipped' && needs.browser-agent-ui.result == 'skipped' &&
-        needs.browser-orders-ui.result == 'skipped'))
+      (needs.playground-ui.result == 'success' ||
+       (needs.playground-ui.result == 'skipped' && needs.plan.outputs.run_id != '' &&
+        needs.plan.outputs.playground_ui_passed == 'true')) &&
+      (needs.browser-agent-ui.result == 'success' ||
+       (needs.browser-agent-ui.result == 'skipped' && needs.plan.outputs.run_id != '' &&
+        needs.plan.outputs.browser_agent_ui_passed == 'true')) &&
+      (needs.browser-orders-ui.result == 'success' ||
+       (needs.browser-orders-ui.result == 'skipped' && needs.plan.outputs.run_id != '' &&
+        needs.plan.outputs.browser_orders_ui_passed == 'true'))
     outputs:
       rebuild: ${{ steps.fallback.outputs.rebuild }}
     env:

@@ -5,20 +5,25 @@ import os
 import re
 import subprocess
 
+# 모든 PR에서 항상 실행되어 통과해야 하는 핵심 상시 검사.
 CHECKS = {
     "check",
     "Check core",
     "Check runtime",
-    "Memory DB",
-    "Runtime DB",
-    "Runtime Queue DB",
-    "Playground UI",
-    "Browser Agent UI",
-    "Browser Orders UI",
     "Gitleaks",
     "Docker",
 }
-BOOKING_PHONE = "Booking Phone DB"
+# PR에서는 변경 경로에 따라 선택 실행하고, 머지 후(dev/main)에는 PR 통과 증명 없는 잡을 보충 실행한다.
+SELECTIVE_CHECKS = {
+    "memory_db": "Memory DB",
+    "runtime_db": "Runtime DB",
+    "runtime_queue_db": "Runtime Queue DB",
+    "booking_phone": "Booking Phone DB",
+    "playground_ui": "Playground UI",
+    "browser_agent_ui": "Browser Agent UI",
+    "browser_orders_ui": "Browser Orders UI",
+}
+BOOKING_PHONE = SELECTIVE_CHECKS["booking_phone"]
 SHA = r"[0-9a-f]{40}"
 
 
@@ -83,6 +88,15 @@ def reuse(repo, branch, sha, before, get=None, *, event="push"):
 
     run_id, attempt = int(run["id"]), int(run["run_attempt"])
     jobs = get(f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100")["jobs"]
+    selective_names = set(SELECTIVE_CHECKS.values())
+    # 동일 회차의 선택 잡 중 비정상 결론(실패·취소·진행 중)이 섞여 있으면 재사용하지 않는다.
+    for job in jobs:
+        if (
+            job["name"] in selective_names
+            and job["run_attempt"] == attempt
+            and job["conclusion"] not in ("success", "skipped")
+        ):
+            return {}
     passed = {
         job["name"]: job
         for job in jobs
@@ -122,7 +136,10 @@ def reuse(repo, branch, sha, before, get=None, *, event="push"):
         "attempt": str(attempt),
         "tested": tested,
         "same_range": "true" if same_range else "false",
-        "booking_phone_passed": "true" if BOOKING_PHONE in passed else "false",
+        **{
+            f"{key}_passed": "true" if name in passed else "false"
+            for key, name in SELECTIVE_CHECKS.items()
+        },
         "image_sha": image[1] if image else "",
         "openapi_sha": image[2] if image else "",
     }
