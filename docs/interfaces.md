@@ -50,7 +50,7 @@ Pydantic 모델로 데이터 형식을 검증합니다.
 | GET /api/config | 대상에게만 `match`에 `{"version":1,"seconds":600,"voice":true}`를 줍니다. 로그인 전에는 전체 활성화 시에만 GET /api/runs/match/capabilities에서 같은 공개 설정을 줍니다. |
 | GET /api/runs/match | `status`는 none, talking, decide, declined, review, done 중 하나입니다. 진행 중이면 id, agent, mode, assistant, seconds_left가 있습니다. |
 | POST /api/runs/match | request_id(UUID), agent(dawnmist, moonhalo, tangerine), language(ko 또는 en), mode(voice 또는 text), consent(true). 재연결과 방식 변경에도 첫 시작 시각부터 600초입니다. |
-| POST /api/runs/match/{id}/voice | request_id, consent, sdp(오디오만). NDJSON의 answer.sdp로 WebRTC를 잇습니다. ready, ping, clock.seconds_left, user.text, assistant.text, verdict.together, end.reason을 보냅니다. |
+| POST /api/runs/match/{id}/voice | request_id, consent, sdp(오디오만). 선택 필드 `voice`는 연결마다 `noeul`(기본) 또는 `sandeul`입니다. 다시 연결해도 기존 대화와 종료 시각을 유지합니다. NDJSON의 answer.sdp로 WebRTC를 잇습니다. ready, ping, clock.seconds_left, user.text, assistant.text, verdict.together, end.reason을 보냅니다. |
 | POST /api/runs/match/{id}/messages | request_id, text. 같은 NDJSON으로 다음 질문을 반환합니다. 같은 요청을 재전송해도 새 턴을 만들지 않습니다. |
 | POST /api/runs/match/{id}/decision | `{"together":true}`면 확인 글을 엽니다. false이면 초안을 폐기합니다. 서버는 호칭 외에 사용자 발화로 확인된 내용이 하나라도 있을 때만 결정을 묻습니다. |
 | GET /api/runs/match/{id}/review | 대화 중 준비한 `{"segments":[{"text":"답은 "},{"text":"짧게","fact":"f1"},{"text":" 드릴게요."}]}`를 읽습니다. 공백을 유지합니다. |

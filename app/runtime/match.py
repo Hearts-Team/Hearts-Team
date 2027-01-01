@@ -25,7 +25,7 @@ from app.memory.store import MemoryStore
 
 from .checkpoint import RuntimeStore
 from .live_voice import Offer, _line
-from .match_voice import Interview
+from .match_voice import Interview, Voice
 from .runs import run_capacity
 
 router = APIRouter(prefix="/runs/match", tags=["첫 대화"])
@@ -69,6 +69,10 @@ class Start(Contract):
     agent: Agent
     language: Language = "ko"
     consent: StrictBool
+
+
+class MatchOffer(Offer):
+    voice: Voice = "noeul"
 
 
 class Message(Contract):
@@ -160,7 +164,7 @@ def stream(messages):
 
 
 @router.post("/{match_id}/voice")
-async def voice(request: Request, match_id: UUID, body: Offer):
+async def voice(request: Request, match_id: UUID, body: MatchOffer):
     store = storage(request)
     if not body.consent:
         raise HTTPException(403, "음성 전송에 동의해 주세요.")
@@ -180,7 +184,7 @@ async def voice(request: Request, match_id: UUID, body: Offer):
         await store.save(conn, match)
     interview = Interview(store, match, request_usage(request))
 
-    return stream(interview.run(body.sdp, live_key()))
+    return stream(interview.run(body.sdp, live_key(), voice=body.voice))
 
 
 async def text_events(match: Match, message: Message):
