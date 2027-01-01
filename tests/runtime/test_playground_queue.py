@@ -1600,15 +1600,24 @@ def test_restart_uses_the_committed_unclaimed_turn(postgres, monkeypatch, action
     assert before[0] and before[1] == "ready"
     if action == "startup_error":
         register = JobQueue.register
-        attempts = []
+        sweep = _Jobs.sweep
+        instances = []
 
         async def retry_registration(self):
-            attempts.append(1)
-            if len(attempts) == 1:
+            if not instances:
+                instances.append(None)
                 raise TimeoutError
-            return await register(self)
+            instance = await register(self)
+            instances.append(instance)
+            return instance
+
+        async def retry_sweep(self):
+            if len(instances) == 2:
+                raise TimeoutError
+            return await sweep(self)
 
         monkeypatch.setattr(JobQueue, "register", retry_registration)
+        monkeypatch.setattr(_Jobs, "sweep", retry_sweep)
     with local_client() as client:
         if action in ("missing_checkpoint", "changed_choice"):
             wait_for_run(client, path, "failed", timeout=10)
@@ -1628,7 +1637,11 @@ def test_restart_uses_the_committed_unclaimed_turn(postgres, monkeypatch, action
         assert final["message"] == "처리 완료"
         assert client.post(url, json=data).status_code == 409
     if action == "startup_error":
-        assert len(attempts) >= 2
+        assert len(instances) == 3
+        # 세 번째 기동의 정리 주기가 이미 지난 경우 종료 행도 삭제된다.
+        assert postgres.execute(
+            "SELECT status FROM runtime.rt_instance WHERE instance_id=%s", (instances[1],)
+        ).fetchone() in (None, ("stopped",))
     assert_resumed_once(model, bank, kind, data)
     assert_completed_turns(postgres, body, 3 if action == "approve" else 2)
     assert postgres.execute(

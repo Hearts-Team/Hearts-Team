@@ -64,6 +64,18 @@ class _Turn:
 class _Jobs(JobQueue):
     _next_prune = 0.0
 
+    async def retire_unstarted(self, instance_id: UUID):
+        # ready 전에 종료가 확인된 자체 풀만 평소 정리 대상에 넣는다.
+        async with self.transaction() as cur:
+            await cur.execute(
+                """UPDATE runtime.rt_instance i SET status='stopped', seen_at=clock_timestamp()
+                   WHERE instance_id=%s AND handlers=ARRAY[%s]::text[]
+                     AND status IN ('starting','active') AND exit_proof IS NULL
+                     AND NOT EXISTS (SELECT FROM runtime.rt_ticket h
+                                     WHERE h.instance_id=i.instance_id)""",
+                (instance_id, _KEY),
+            )
+
     async def sweep(self):
         # 이 풀은 원 프로세스에서 발급한 턴만 담당한다. 다른 처리기의 외부 작업,
         # 대기, 회수나 재실행 판정을 대신하지 않는다.
@@ -196,6 +208,12 @@ class TurnQueue:
                 # ready 이전에 종료된 풀은 배정을 시작한 적이 없다. 실패한 TaskGroup이
                 # 끝난 뒤 같은 접수·선점 보류 목록을 유지하며 실행부만 다시 만든다.
                 await asyncio.gather(self._driver, return_exceptions=True)
+                if self._workers.instance_id is not None:
+                    try:
+                        await self._jobs.retire_unstarted(self._workers.instance_id)
+                    except Exception as exc:
+                        logger.warning("7a 기동 실패 정리 미확정 (%s)", type(exc).__name__)
+                        raise QueueUnavailable from None
                 self._workers = WorkerPool(self._jobs)
                 self._driver = None
             if not self.available:
