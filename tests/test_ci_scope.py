@@ -167,6 +167,7 @@ def test_db_common_paths_trigger_all_four_db_jobs(path):
         ),
         ("app/runtime/queued_turn.py", {"runtime_db", "runtime_queue_db", "playground_ui"}),
         ("app/runtime/resume_turn.py", {"runtime_db", "runtime_queue_db", "playground_ui"}),
+        ("app/runtime/worker_turn.py", {"runtime_db", "runtime_queue_db", "playground_ui"}),
         ("app/websocket_v1/recovery.py", {"runtime_db", "runtime_queue_db", "playground_ui"}),
         ("app/interaction/task_skills.py", {"runtime_db", "browser_agent_ui", "browser_orders_ui"}),
         (

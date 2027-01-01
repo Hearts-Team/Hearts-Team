@@ -137,34 +137,28 @@ _RUNTIME_DB_PREFIXES = (
     "app/websocket_v1/",
 )
 
+_RUNTIME_QUEUE_EXCLUDED_EXACT = frozenset(
+    {
+        "app/runtime/checks.py",
+        "app/runtime/dashboard.py",
+        "app/runtime/file_api.py",
+        "app/runtime/file_tools.py",
+        "app/runtime/live_time.py",
+        "app/runtime/live_voice.py",
+        "app/runtime/mobile.py",
+        "app/runtime/proposal_source.py",
+        "app/runtime/widget_work.py",
+    }
+)
+_RUNTIME_QUEUE_EXCLUDED_PREFIXES = (
+    "app/runtime/check_",
+    "app/runtime/chat_",
+)
 _RUNTIME_QUEUE_EXACT = frozenset(
     {
         "app/main.py",
         "app/playground.py",
         "app/developer_openapi.py",
-        "app/runtime/__init__.py",
-        "app/runtime/activity.py",
-        "app/runtime/queued_turn.py",
-        "app/runtime/resume_turn.py",
-        "app/runtime/playground_read.py",
-        "app/runtime/planner.py",
-        "app/runtime/grants.py",
-        "app/runtime/checkpoint.py",
-        "app/runtime/router.py",
-        "app/runtime/runs.py",
-        "app/runtime/demo.py",
-        "app/runtime/clarification.py",
-        "app/runtime/events.py",
-        "app/runtime/graph.py",
-        "app/runtime/executor.py",
-        "app/runtime/recovery.py",
-        "app/runtime/routing.py",
-        "app/runtime/state.py",
-        "app/runtime/trace.py",
-        "app/runtime/run_records.py",
-        "app/runtime/completion.py",
-        "app/runtime/steps.py",
-        "app/runtime/previews.py",
         "app/memory/conversation.py",
         "app/memory/idempotency.py",
         "app/interaction/account.py",
@@ -180,7 +174,6 @@ _RUNTIME_QUEUE_EXACT = frozenset(
 )
 _RUNTIME_QUEUE_PREFIXES = (
     "app/runtime/queue/",
-    "app/runtime/read_",
     "app/websocket_v1/",
     "tests/runtime/queue/",
 )
@@ -322,6 +315,12 @@ def needs_runtime_queue_db(paths: Iterable[str]) -> bool:
             or _is_db_common(path)
             or path in _RUNTIME_QUEUE_EXACT
             or path.startswith(_RUNTIME_QUEUE_PREFIXES)
+        ):
+            return True
+        if (
+            path.startswith("app/runtime/")
+            and path not in _RUNTIME_QUEUE_EXCLUDED_EXACT
+            and not path.startswith(_RUNTIME_QUEUE_EXCLUDED_PREFIXES)
         ):
             return True
     return False
