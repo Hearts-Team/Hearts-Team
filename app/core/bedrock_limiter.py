@@ -21,6 +21,7 @@ from .llm_recovery import is_throttled as is_throttled
 from .llm_recovery import retry_after as retry_after
 from .model_queue import Allocation, Choice, FairQueue, Lane, Policy, Work
 from .quota import QuotaSubject
+from .worker import active_turn
 
 
 class BedrockQueueTimeout(TimeoutError):
@@ -87,6 +88,8 @@ async def verify_evidence(*, before_send: bool = False) -> None:
         await budget.verify_send()
     if before_send and budget and budget.verify_input:
         await budget.verify_input()
+    if before_send and (lease := active_turn.get()):
+        await lease.check()
 
 
 def on_owner_loop(check: Callable[[], None]) -> Callable[[], None]:

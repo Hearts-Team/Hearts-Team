@@ -6,6 +6,7 @@ import json
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import nullcontext
+from contextvars import Context as TaskContext
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
@@ -60,6 +61,7 @@ from app.core.logging import PhaseResult, RunLog
 from app.core.quota import QuotaSubject
 from app.core.throttling import failure_code
 from app.core.usage import UsageTracker, active_usage, using
+from app.core.worker import active_turn
 from app.integration import public_tools
 from app.integration.connectors import schedule
 from app.integration.connectors import search as search_provider
@@ -73,7 +75,16 @@ from app.interaction.voice import VoiceCharacter, VoiceOutput
 from app.memory import conversation
 from app.memory.evidence import Evidence, MemoryChanged, MemoryInput
 from app.memory.store import MemoryStore
-from app.runtime.resume_turn import ResumeWrite, WaitConflict, recover_turn, resume_ref
+from app.runtime.resume_turn import (
+    InterruptedTurn,
+    ResumeWrite,
+    WaitConflict,
+    recover_tickets,
+    recover_turn,
+    resume_ref,
+)
+from app.runtime.steps import pending_calls
+from app.runtime.worker_turn import TurnLease, TurnSaver
 
 from . import chat_preferences, file_tools, planner
 from .check_end import build_closed_check, confirmed_close
@@ -297,6 +308,9 @@ class RunRecord(BaseModel):
     run_id: UUID
     request_id: UUID | None = None
     worker_turn: UUID | None = Field(default=None, exclude_if=lambda v: v is None)
+    worker_claim: UUID | None = Field(default=None, exclude_if=lambda v: v is None)
+    worker_operation: UUID | None = Field(default=None, exclude_if=lambda v: v is None)
+    worker_outcome: ToolOutcome | None = Field(default=None, exclude_if=lambda v: v is None)
     resume_input: UUID | None = Field(default=None, exclude_if=lambda v: v is None)
     decision_7c: bool = Field(default=False, strict=True, exclude_if=lambda v: not v)
     queued_previous: UUID | None = Field(default=None, exclude_if=lambda v: v is None)
@@ -668,6 +682,7 @@ class Run:
         self._turn_key: UUID | None = None
         self._incoming: _Incoming | None = None
         self._resume_input: UUID | None = None
+        self._interrupted: InterruptedTurn | None = None
         self._turn_task: asyncio.Task | None = None
         self._queued_wait = False
         self._pending_read = None
@@ -751,6 +766,9 @@ class Run:
         self._slot: asyncio.Event | None = None
         self._save_lock = asyncio.Lock()
         self._ending: TaskResult | None = None
+        self._end_lease: TurnLease | None = None
+        self._retry_end = asyncio.Event()
+        self._unknown_end = False
         self._commit: asyncio.Task | None = None
         self._retry: asyncio.TimerHandle | None = None
         self._cancellation: asyncio.Task | None = None
@@ -1391,6 +1409,24 @@ class Run:
             return None
         return saved is not None and saved.value == expected
 
+    async def _write_run(self, value: dict) -> None:
+        lease = self._end_lease if "terminal" in value else active_turn.get()
+        if lease:
+            lease.require(lease.run_id == self.id and lease.key == self._turn_key)
+            if lease.pool:
+                await lease.save(value)
+            else:
+                # 7c의 메모리 전용 기록은 DB로 옮기지 않는다.
+                await lease.check()
+                try:
+                    await self.storage.store.aput(RUNS, str(self.id), value)
+                finally:
+                    await lease.check()
+        elif self._interrupted:
+            await self._interrupted.close(self.storage.store.conn, value)
+        else:
+            await self.storage.store.aput(RUNS, str(self.id), value)
+
     async def _save(self, record: RunRecord | None = None) -> None:
         async with self._save_lock:
             if self.expired or self._ending is not None or self._cancellation is not None:
@@ -1400,7 +1436,7 @@ class Run:
                 return
             # store에 전달한 쓰기는 worker를 취소해도 진행될 수 있다. 먼저 끝난 뒤 잠금을 넘긴다.
             value = (record or self._recovery_record()).model_dump(mode="json")
-            write = asyncio.create_task(self.storage.store.aput(RUNS, str(self.id), value))
+            write = asyncio.create_task(self._write_run(value))
             try:
                 await asyncio.shield(write)
             except (Exception, asyncio.CancelledError):
@@ -1592,10 +1628,28 @@ class Run:
                 }
             )
         self._ending = result
+        self._end_lease = active_turn.get()
         await self._commit_end()
 
     async def _commit_end(self) -> None:
-        await asyncio.shield(self._start_commit())
+        if self.expired:
+            return
+        if not self._end_lease or active_turn.get() is not self._end_lease:
+            # 외부 취소·종료 요청은 한 번의 저장만 기다린다. 미확정 응답은 기존 503을 유지한다.
+            await asyncio.shield(self._start_commit())
+            if self._end_lease:
+                self._retry_end.set()
+            return
+        # Worker는 반납하기 전에 같은 티켓으로 종료 저장만 재시도한다.
+        while not self.expired and not self.result:
+            await asyncio.shield(self._start_commit())
+            if self.result or self.expired or self.suspending:
+                return
+            try:
+                await asyncio.wait_for(self._retry_end.wait(), END_RETRY_SECONDS)
+            except TimeoutError:
+                pass
+            self._retry_end.clear()
 
     def _start_commit(self) -> asyncio.Task:
         assert self._ending is not None
@@ -1607,7 +1661,6 @@ class Run:
         return self._commit
 
     async def _persist_end(self, result: TaskResult) -> None:
-        key = str(self.id)
         marker = {"terminal": result.status.value}
         async with self._save_lock:
             try:
@@ -1649,10 +1702,31 @@ class Run:
                         )
                     marker = {"closed_check": self._pending_end.model_dump(mode="json")}
                     await self.checks.ledger.save(self.id, marker, self.check.version)
+                elif self._unknown_end:
+                    # 커밋 응답과 첫 조회가 모두 유실되면 원 표식을 다시 대조한다.
+                    confirmed = await self._stored(marker)
+                    if confirmed is None:
+                        raise TimeoutError
+                    if not confirmed:
+                        await self._write_run(marker)
+                    elif self._end_lease:
+                        await self._end_lease.check()
                 else:
-                    await self.storage.store.aput(RUNS, key, marker)
+                    await self._write_run(marker)
+            except WaitConflict:
+                self.expired = True
+                self.changed.set()
+                return
             except Exception as exc:
                 stored = await self._stored(marker)
+                self._unknown_end = stored is None and bool(self._end_lease or self._interrupted)
+                if stored and self._end_lease:
+                    try:
+                        await self._end_lease.check()
+                    except WaitConflict:
+                        self.expired = True
+                        self.changed.set()
+                        return
                 if not stored:
                     if isinstance(exc, (CheckConflict, CheckCorrupt)) and stored is False:
                         self.expired = True
@@ -1660,7 +1734,7 @@ class Run:
                         return
                     logger.warning("실행 종료 저장 미확정")
                     # DB 복구 뒤에는 종료 저장만 다시 시도한다. 작업을 다시 시작하지 않는다.
-                    if not self.suspending:
+                    if not self.suspending and not self._end_lease:
                         self._retry = asyncio.get_running_loop().call_later(
                             END_RETRY_SECONDS, self._start_commit
                         )
@@ -2269,8 +2343,9 @@ class Run:
             if self.accepted and not await self._can_resume():
                 return
             if self.queued and self.trace.restoring_decision:
-                # 대기 중인 질문·승인은 복원 루프에서 따로 복구한다. 실행 도중 끊긴 턴은
-                # 외부 호출의 결과를 알 수 없으므로 재기동으로 다시 보내지 않는다.
+                if self._interrupted:
+                    await self._recover_worker()
+                    return
                 await self._finish(
                     TaskStatus.FAILED,
                     "이전 7a 실행의 처리 여부가 불확실해 다시 실행하지 않았습니다.",
@@ -2350,20 +2425,89 @@ class Run:
             # 그래프가 노드 중단을 일반 예외로 전달해도 서버 종료 중에는 복원 기록을 유지한다.
             if self.suspending and asyncio.current_task().cancelling():
                 return
-            logger.warning("Agent 실행 실패 (%s)", type(exc).__name__)
-            error = "Agent 실행에 실패했습니다."
-            if self.mode == "openai" and not self.trace.model_calls:
-                error = "OpenAI를 시작할 수 없습니다. 서버 설정을 확인하세요."
-            elif self.mode == "bedrock" and not self.trace.model_calls:
-                error = "Bedrock을 시작할 수 없습니다. 서버의 AWS 인증 설정을 확인하세요."
-            self.trace.termination = ("system", "execution_error")
-            await self._finish(TaskStatus.FAILED, error)
+            await self._agent_failed(exc)
 
         finally:
             self.jpeg = None
             self._file_input = None
 
-    async def _resume_turn(self, perform: Callable[[], Awaitable[None]]) -> None:
+    async def _recover_worker(self) -> None:
+        interrupted = self._interrupted
+        pool = self.storage.store.conn
+        while True:
+            try:
+                state = await interrupted.state(pool)
+                if state != "busy":
+                    break
+                await recover_tickets(pool)
+            except WaitConflict:
+                raise
+            except Exception as exc:
+                logger.warning("7a 실행권 대조 미확정 (%s)", type(exc).__name__)
+            # 종료 증명이나 DB 복구를 기다리는 동안 다른 실행을 막지 않는다.
+            self._release(self._slot)
+            await asyncio.sleep(ANSWER_RECHECK_SECONDS)
+            await self._reacquire()
+            if not await self._can_resume():
+                return
+
+        if state == "interrupted":
+            await self._finish(
+                TaskStatus.FAILED, "이전 7a 실행의 처리 여부가 불확실해 다시 실행하지 않았습니다."
+            )
+            return
+        outcome = ToolOutcome.UNKNOWN
+        if state == "lookup":
+            try:
+                outcome = interrupted.record.worker_outcome or await self._lookup_interrupted()
+            except WaitConflict:
+                raise
+            except Exception as exc:
+                logger.warning("7a 승인 작업 결과 미확정 (%s)", type(exc).__name__)
+        self.trace.raise_if_stopped()
+        # 외부 작업이 성공해도 모델이 전체 요청을 끝냈다는 뜻은 아니다.
+        message = {
+            ToolOutcome.SUCCEEDED: "승인한 작업은 성공했습니다. 나머지 처리는 중단됐습니다.",
+            ToolOutcome.FAILED: "승인한 작업이 실패한 것을 확인했습니다.",
+            ToolOutcome.PARTIAL: "승인한 작업의 일부만 처리됐습니다.",
+            ToolOutcome.UNKNOWN: "승인한 작업의 처리 결과를 확인할 수 없습니다.",
+        }[outcome]
+        status = TaskStatus.FAILED if outcome == ToolOutcome.FAILED else TaskStatus.PARTIAL_FAILED
+        await self._finish(status, message + " 다시 실행하지 않았습니다.")
+
+    async def _lookup_interrupted(self) -> ToolOutcome:
+        saved = await self.storage.saver.aget_tuple({"configurable": {"thread_id": str(self.id)}})
+        if not saved or saved.config["configurable"]["thread_id"] != str(self.id):
+            return ToolOutcome.UNKNOWN
+        values = saved.checkpoint["channel_values"]
+        approval = Approval.model_validate(values["approval"])
+        calls = pending_calls(values)
+        action = approval.action
+        if approval != self.approval or len(calls) != 1 or calls[0]["name"] != action.tool_name:
+            return ToolOutcome.UNKNOWN
+        tools, _ = self._tools()
+        spec = next((s for s in tools if s.tool.name == action.tool_name), None)
+        if not spec or not spec.needs_approval or not spec.recover:
+            return ToolOutcome.UNKNOWN
+        if await self._interrupted.state(self.storage.store.conn) != "lookup":
+            return ToolOutcome.UNKNOWN
+        self.trace.raise_if_stopped()
+        result = await AgentRuntime._run_approved(
+            spec, action.model_copy(deep=True), recovering=True
+        )
+        return result.outcome
+
+    async def _agent_failed(self, exc: Exception) -> None:
+        logger.warning("Agent 실행 실패 (%s)", type(exc).__name__)
+        error = "Agent 실행에 실패했습니다."
+        if self.mode == "openai" and not self.trace.model_calls:
+            error = "OpenAI를 시작할 수 없습니다. 서버 설정을 확인하세요."
+        elif self.mode == "bedrock" and not self.trace.model_calls:
+            error = "Bedrock을 시작할 수 없습니다. 서버의 AWS 인증 설정을 확인하세요."
+        self.trace.termination = ("system", "execution_error")
+        await self._finish(TaskStatus.FAILED, error)
+
+    async def _resume_turn(self, perform: Callable[[TurnLease], Awaitable[None]]) -> None:
         incoming = self._incoming
         write = None
         if incoming:
@@ -2439,17 +2583,39 @@ class Run:
         # 공통 자리를 막지 않도록 Worker를 받은 뒤에만 자리를 다시 얻는다.
         self._release(self._slot)
 
-        async def perform():
+        async def perform(lease: TurnLease):
             self._turn_task = asyncio.current_task()
+            token = active_turn.set(lease)
             try:
+                if not self.read_loop:
+                    lease.pool = self.storage.store.conn
                 await self._reacquire()
+                await lease.check()
                 self._resume_input = None
                 self._queued_wait = False
                 self.changed.set()
                 self.trace.raise_if_stopped()
                 if not self.suspending and await self._can_resume():
-                    await self._drive(load_file_tools, tracker)
+                    try:
+                        await self._drive(load_file_tools, tracker)
+                    except WaitConflict:
+                        raise
+                    except MemoryChanged as exc:
+                        await self._memory_failed(exc)
+                    except (OpenAIConfigError, BedrockConfigError) as exc:
+                        await self._finish(TaskStatus.FAILED, str(exc))
+                    except Exception as exc:
+                        if self.suspending or self._cancellation:
+                            raise asyncio.CancelledError from None
+                        await lease.check()
+                        await self._agent_failed(exc)
+                lease.require(not self.expired)
+            except asyncio.CancelledError:
+                if not self.suspending and not self._cancellation:
+                    raise WaitConflict from None
+                raise
             finally:
+                active_turn.reset(token)
                 self._turn_task = None
 
         self._queued_wait = True
@@ -2676,7 +2842,9 @@ class Run:
                 wait_for_result=self._wait_for_result,
                 memory=memory,
                 files=self._file_input,
-                checkpointer=self.storage.saver,
+                checkpointer=TurnSaver(self.storage.saver, lease)
+                if (lease := active_turn.get()) and lease.pool
+                else self.storage.saver,
                 allow_clarification=True,
                 check_selection=self.check.selection if self.check else None,
                 check_findings=findings if self.check else None,
@@ -3025,12 +3193,16 @@ class Run:
         self._saving_wait = True
         try:
             await self._save(record)
+        except WaitConflict:
+            raise
         except (Exception, asyncio.CancelledError):
             if asyncio.current_task().cancelling():
                 raise
             if not await self._check_input_write(record):
                 self._saving_wait = False
                 raise
+            if lease := active_turn.get():
+                await lease.check()
         if self._cancellation or self._ending or self.expired or self.suspending:
             return
         self._saving_wait = False
@@ -3157,7 +3329,9 @@ class Run:
         if question := self.pending_question:
             seconds = (question.expires_at - self.now()).total_seconds()
             self.expiry = asyncio.get_running_loop().call_later(
-                max(0, seconds), self._expire_question
+                max(0, seconds),
+                self._expire_question,
+                context=TaskContext() if self.queued else None,
             )
             return
         seconds = (self.approval.expires_at - self.now()).total_seconds()
@@ -3173,6 +3347,7 @@ class Run:
             max(ANSWER_RECHECK_SECONDS if retry_expiry else 0, seconds),
             self.decide,
             ApprovalStatus.EXPIRED,
+            context=TaskContext() if self.queued else None,
         )
 
     def _expire_question(self) -> None:
@@ -3528,6 +3703,7 @@ class Run:
                 logger.warning("실행 중단 저장 미확정 (%s)", type(exc).__name__)
         if (
             self.check is not None
+            or self.queued
             or self.submitting_answer
             or self._resume_input
             or self._saving_wait
@@ -3697,11 +3873,22 @@ async def restore_runs(
             continue
         try:
             run = Run.from_record(record, None if record.check else phone, storage)
-            if record.resume_input and storage.turns and isinstance(storage.store, RuntimeStore):
-                queue_id = await recover_turn(storage.store.conn, record.task.scope, item.value)
-                if queue_id:
-                    storage.turns.bind_resume(run.task.scope, run.id, run._turn_key, queue_id)
+            if (
+                run.queued
+                and not run.waiting
+                and storage.turns
+                and isinstance(storage.store, RuntimeStore)
+            ):
+                match = record.resume_input and await recover_turn(
+                    storage.store.conn, record.task.scope, item.value
+                )
+                if match:
+                    storage.turns.bind_resume(
+                        run.task.scope, run.id, run._turn_key, match[0], item.value
+                    )
                     run._resume_input = record.resume_input
+                else:
+                    run._interrupted = InterruptedTurn(record, item.value)
             if record.check and not await _restore_proposal(run, checks, read_by):
                 if run._pending_execution_write or (
                     run._ending is not None and run.result is None and not run.expired

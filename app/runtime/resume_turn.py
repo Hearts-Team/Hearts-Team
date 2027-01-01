@@ -8,10 +8,10 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
 
-from app.contracts import Approval, ApprovalStatus, Clarification, Scope
+from app.contracts import Approval, ApprovalStatus, Clarification, Scope, TaskStatus
 from app.core.config import RUNTIME_RETENTION_MINUTES
 
-from .queue.commands import Rejected, Request
+from .queue.commands import Registry, Rejected, Request
 from .queue.jobs import JobQueue
 from .queue.store import one, owner
 
@@ -194,12 +194,21 @@ class ResumeWrite:
 
 
 async def _registration(cur, record: "RunRecord") -> UUID:
+    queue_id, ready = await _unentered(cur, record)
+    if not ready:
+        raise Rejected(409, "STALE_WAIT")
+    return queue_id
+
+
+async def _unentered(cur, record: "RunRecord") -> tuple[UUID, bool]:
     from .queued_turn import _KEY, _NAME
 
+    if record.worker_claim or record.worker_operation or record.worker_outcome:
+        raise Rejected(409, "STALE_WAIT")
     request = Request(name=_NAME, input_id=record.resume_input)
     row = await one(
         cur,
-        """SELECT r.run_id, r.state FROM runtime.rt_task t
+        """SELECT r.run_id, r.state, r.job_id, r.generation FROM runtime.rt_task t
            JOIN runtime.rt_run r USING(task_id)
            JOIN runtime.rt_receipt h ON h.run_id=r.run_id AND h.owner=t.owner
            JOIN runtime.rt_event e ON e.run_id=r.run_id AND e.seq=1 AND e.event='accepted'
@@ -221,18 +230,33 @@ async def _registration(cur, record: "RunRecord") -> UUID:
     )
     if not row:
         raise Rejected(409, "STALE_WAIT")
-    # 수신 확인을 기다리는 동안엔 선점할 수 없다. 이미 진입했으면 다시 열지 않는다.
-    if row["state"] != "ready" or await one(
+    # 진입 전 선점만 남아 있으면 같은 작업을 먼저 묶고 회수가 끝나기 전까지 배정을 막는다.
+    if await one(
         cur,
-        """SELECT 1 FROM runtime.rt_ticket WHERE run_id=%s
-               AND (entry_id IS NOT NULL OR NOT released)""",
+        "SELECT 1 FROM runtime.rt_ticket WHERE run_id=%s AND entry_id IS NOT NULL",
         (row["run_id"],),
     ):
         raise Rejected(409, "STALE_WAIT")
-    return row["run_id"]
+    ticket = await one(
+        cur,
+        """SELECT job_id, generation FROM runtime.rt_ticket
+        WHERE run_id=%s AND NOT released""",
+        (row["run_id"],),
+    )
+    if row["state"] == "ready" and not ticket:
+        return row["run_id"], True
+    if (
+        row["state"] == "busy"
+        and ticket
+        and all(row[k] == ticket[k] for k in ("job_id", "generation"))
+    ):
+        return row["run_id"], False
+    raise Rejected(409, "STALE_WAIT")
 
 
-async def recover_turn(pool: AsyncConnectionPool, scope: Scope, value: dict) -> UUID | None:
+async def recover_turn(
+    pool: AsyncConnectionPool, scope: Scope, value: dict
+) -> tuple[UUID, bool] | None:
     """Worker를 열기 전에 이미 접수되고 한 번도 진입하지 않은 턴만 다시 연결한다."""
     try:
         record = _resume(scope, value)
@@ -240,6 +264,97 @@ async def recover_turn(pool: AsyncConnectionPool, scope: Scope, value: dict) -> 
             async with conn.cursor(row_factory=dict_row) as cur:
                 if (await _locked(cur, record))["value"] != value:
                     return None
-                return await _registration(cur, record)
+                return await _unentered(cur, record)
     except Rejected:
         return None
+
+
+async def recover_tickets(pool: AsyncConnectionPool) -> None:
+    # 기동 시엔 TurnQueue의 별도 풀이 아직 열리지 않았다. 기존 회수 조건을 그대로 쓴다.
+    from .queued_turn import _KEY
+
+    await JobQueue(pool, Registry()).recover(handler=_KEY)
+
+
+@dataclass(frozen=True, repr=False)
+class InterruptedTurn:
+    """최초 복구 시 읽은 원본이 그대로 남아 있을 때만 결과를 대조하고 닫는다."""
+
+    record: "RunRecord"
+    value: dict
+
+    async def _state(self, cur):
+        from .queued_turn import _KEY, _NAME
+
+        record = self.record
+        row = await one(
+            cur,
+            """
+            SELECT r.state, r.outcome, r.result_id, t.request, t.handler,
+                   w.claim_id, w.released, w.entry_id, w.kind, w.settled,
+                   (i.status='stopped' AND i.exit_proof IS NOT NULL
+                    AND w.lease_until<=clock_timestamp()) AS reclaimed,
+                   EXISTS (SELECT FROM runtime.rt_receipt h
+                       WHERE h.run_id=r.run_id AND h.owner=t.owner
+                         AND h.kind='request' AND h.key_id=%s AND h.state='accepted'
+                         AND h.evidence_id IS NULL AND h.issued_at<=clock_timestamp()
+                         AND h.expires_at>clock_timestamp()) AS accepted
+            FROM runtime.rt_task t JOIN runtime.rt_run r USING(task_id)
+            LEFT JOIN runtime.rt_ticket w ON w.run_id=r.run_id AND w.generation=r.generation
+            LEFT JOIN runtime.rt_instance i USING(instance_id)
+            WHERE t.owner=%s AND t.producer='direct' AND t.source_key=%s
+            FOR SHARE OF r""",
+            (record.worker_turn, owner(record.task.scope), str(record.worker_turn)),
+        )
+        try:
+            if (await _locked(cur, record))["value"] != self.value:
+                raise WaitConflict
+        except Rejected:
+            raise WaitConflict from None
+        if row and (row["state"] == "busy" or row["released"] is False):
+            return "busy"
+        if not record.worker_claim:
+            return "interrupted"
+        try:
+            _resume(record.task.scope, self.value)
+        except Rejected:
+            return "unknown"
+        if (
+            row
+            and row["handler"] == _KEY
+            and row["request"]
+            == Request(name=_NAME, input_id=record.resume_input).model_dump(mode="json")
+            and row["state"] == "ended"
+            and row["outcome"] in ("failed", "interrupted")
+            and not row["result_id"]
+            and row["accepted"]
+            and row["claim_id"] == record.worker_claim
+            and row["entry_id"]
+            and row["kind"] == "think"
+            and row["released"]
+            and (row["settled"] or row["reclaimed"])
+            and record.approval
+            and record.approval.status == ApprovalStatus.APPROVED
+            and record.worker_operation == record.approval.action.operation_id
+        ):
+            return "lookup"
+        return "unknown"
+
+    async def state(self, pool: AsyncConnectionPool):
+        async with pool.connection() as conn, conn.transaction():
+            async with conn.cursor(row_factory=dict_row) as cur:
+                return await self._state(cur)
+
+    async def close(self, pool: AsyncConnectionPool, marker: dict) -> None:
+        async with pool.connection() as conn, conn.transaction():
+            async with conn.cursor(row_factory=dict_row) as cur:
+                state = await self._state(cur)
+                if state == "busy" and marker["terminal"] != TaskStatus.CANCELLED:
+                    raise WaitConflict
+                await cur.execute(
+                    """UPDATE runtime.store SET value=%s WHERE prefix='runs' AND key=%s
+                       AND expires_at>clock_timestamp()""",
+                    (Jsonb(marker), str(self.record.run_id)),
+                )
+                if cur.rowcount != 1:
+                    raise WaitConflict

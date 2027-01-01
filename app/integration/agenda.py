@@ -12,6 +12,7 @@ from psycopg.types.json import Jsonb
 from app.contracts import CalendarEvent, CalendarSnapshot, Scope, TimeWindow
 from app.contracts.agenda import AgendaEntry, AgendaWrite
 from app.contracts.operations import ResourceReadError
+from app.core.worker import guard_commit
 from app.integration.connectors.kat import normalize
 from app.runtime.checkpoint import RuntimeStore
 
@@ -119,7 +120,7 @@ class Agenda:
     async def _locked(self):
         """겹침 검사와 저장 사이에 같은 소유자의 다른 쓰기가 끼어들지 못하게 한다."""
         try:
-            async with self.pool.connection() as db, db.transaction():
+            async with self.pool.connection() as db, db.transaction(), guard_commit(db):
                 await db.execute(
                     "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (self.prefix,)
                 )

@@ -3,29 +3,38 @@
 import asyncio
 import json
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from threading import Barrier, Event
 from unittest.mock import AsyncMock, Mock
 from uuid import UUID, uuid4
 
 import pytest
+from langgraph.store.memory import InMemoryStore
 from psycopg.rows import dict_row
 from starlette.websockets import WebSocketDisconnect
 
+from app.contracts import ToolResult
 from app.core.config import LUNA_MODEL_ID, OPENAI_MODEL_ID
 from app.core.developer_keys import digest, keys
 from app.core.key_usage import UsageLedger
 from app.core.quota import QuotaManager
+from app.core.send_guard import check_input
+from app.core.worker import active_turn
 from app.developer_openapi import SCHEMA_PATH
+from app.integration.venues import Book, FixtureRequest
+from app.interaction.phone import PhoneService, phone_tool
 from app.playground import scope_for
-from app.runtime import demo, queued_turn, runs
+from app.runtime import clarification, demo, queued_turn, runs
 from app.runtime.checkpoint import RUNS
 from app.runtime.demo import DemoModel
-from app.runtime.queue.commands import Handler, Producer, Registry, Rejected, Request
+from app.runtime.queue.commands import Decision, Handler, Producer, Registry, Rejected, Request
 from app.runtime.queue.jobs import JobQueue
 from app.runtime.queue.pool import WorkerPool
 from app.runtime.queue.receipts import Intake
 from app.runtime.queued_turn import _Jobs, erase_turns
-from app.runtime.resume_turn import ResumeWrite
+from app.runtime.resume_turn import ResumeWrite, WaitConflict
+from app.runtime.worker_turn import TurnLease
 from tools.memory_lab import db
 
 from .api_helpers import (
@@ -44,7 +53,7 @@ from .openai_helpers import message, response
 from .queue.helpers import clear, complete, database
 from .queue.test_recovery import expire
 from .queue.test_resources import activate, actor
-from .run_helpers import DATABASE, Bank, call, question, script, use
+from .run_helpers import DATABASE, Bank, call, question, script, until, use
 from .test_playground_websocket import connect, result, snapshot
 from .test_task_progress import lookup, reader
 
@@ -1631,6 +1640,358 @@ def resume_snapshot(postgres, run_id):
     with postgres.cursor(row_factory=dict_row) as cur:
         cur.execute(RESUME_SNAPSHOT, (run_id,))
         return cur.fetchone()
+
+
+@pytest.mark.runtime_db
+def test_queued_question_expires_after_worker_released(postgres, monkeypatch):
+    model = script([question()])
+    use(monkeypatch, model)
+    monkeypatch.setattr(clarification, "CLARIFICATION_TTL", timedelta(milliseconds=100))
+    with local_client() as client:
+        path = begin(client, request("가상 요청"))
+        run = client.app_state["runs"][UUID(path.rsplit("/", 1)[1])]
+        client.portal.call(until, lambda: run.result)
+        view = wait_for_run(client, path, "cancelled", timeout=10)
+        assert "만료" in view["message"] and model.ainvoke.await_count == 1
+    assert not resume_snapshot(postgres, view["run_id"])
+    assert turns(postgres)[0]["released"]
+
+
+@pytest.mark.runtime_db
+@pytest.mark.parametrize("lost_ack", [False, True])
+def test_retry_terminal_save_holds_original_worker(postgres, monkeypatch, lost_ack):
+    saves = []
+    reads = []
+    stored = runs.Run._stored
+    original = TurnLease.save
+    model = script("처리 완료")
+    use(monkeypatch, model)
+
+    async def fail_once(self, value):
+        if "terminal" in value:
+            saves.append(self.work.ticket.claim_id)
+            if len(saves) == 1:
+                if lost_ack:
+                    await original(self, value)
+                raise TimeoutError
+        await original(self, value)
+
+    async def missing_reply(self, marker):
+        if lost_ack and "terminal" in marker:
+            reads.append(marker)
+            if len(reads) == 1:
+                return None
+        return await stored(self, marker)
+
+    monkeypatch.setattr(runs.Run, "_stored", missing_reply)
+    monkeypatch.setattr(TurnLease, "save", fail_once)
+    monkeypatch.setattr(runs, "END_RETRY_SECONDS", 0.01)
+    with local_client() as client:
+        body = request("가상 요청")
+        path = begin(client, body)
+        assert wait_for_run(client, path, "completed", timeout=10)["message"] == "처리 완료"
+    assert len(saves) == (1 if lost_ack else 2) and len(set(saves)) == 1
+    assert len(reads) == (2 if lost_ack else 0) and model.ainvoke.await_count == 1
+    assert_completed_turns(postgres, body, 1)
+
+
+@pytest.mark.runtime_db
+def test_dispatcher_loss_does_not_replace_active_run_with_failure(postgres, monkeypatch):
+    entered, offline = Event(), Event()
+
+    async def block(*args, **kwargs):
+        entered.set()
+        await asyncio.Future()
+
+    async def unavailable(self, turn):
+        await until(offline.is_set)
+        raise queued_turn.QueueUnavailable
+
+    monkeypatch.setattr(DemoModel, "ainvoke", block)
+    monkeypatch.setattr(queued_turn.TurnQueue, "_wait", unavailable)
+    with local_client() as client:
+        path = begin(client, request())
+        run_id = path.rsplit("/", 1)[1]
+        run = client.app_state["runs"][UUID(run_id)]
+        assert entered.wait(5)
+        original = resume_snapshot(postgres, run_id)
+        offline.set()
+        client.portal.call(until, lambda: run.worker.done())
+        assert run.expired and not run.result
+    saved = resume_snapshot(postgres, run_id)
+    assert saved and original
+    assert all(saved[k] == original[k] for k in ("value", "updated_at", "expires_at", "queue_id"))
+
+
+@pytest.mark.runtime_db
+def test_unentered_resume_waits_for_exit_and_reuses_same_job(postgres, monkeypatch):
+    claim = JobQueue.claim
+    with monkeypatch.context() as paused, local_client() as client:
+        path, url, data, model, bank = pending_input(
+            client, request("가상 요청"), monkeypatch, "answer"
+        )
+        paused.setattr(JobQueue, "claim", AsyncMock(return_value=None))
+        assert client.post(url, json=data).status_code == 200
+        storage = client.app_state["storage"]
+        issuer = JobQueue(storage.store.conn, storage.turns._jobs.registry)
+        instance = client.portal.call(activate, issuer)
+        ticket = client.portal.call(claim, issuer, instance, 0, uuid4())
+        saved = resume_snapshot(postgres, path.rsplit("/", 1)[1])
+        assert ticket and ticket.run_id == saved["queue_id"]
+    with local_client() as client:
+        queue = client.app_state["storage"].turns
+        client.portal.call(until, queue._workers.ready.is_set)
+        assert ticket.run_id in queue._jobs.unconfirmed and model.ainvoke.await_count == 1
+        assert client.portal.call(queue._jobs.confirm_exit, instance, uuid4())
+        assert not client.portal.call(queue._jobs.sweep)
+        assert not client.portal.call(queue._jobs.released, ticket)
+        client.portal.call(expire, queue._jobs, ticket)
+        assert wait_for_run(client, path, "completed", timeout=10)["message"] == "처리 완료"
+        assert not client.portal.call(queue._jobs.renew, ticket)
+    assert model.ainvoke.await_count == 2 and not bank.sent
+    assert postgres.execute(
+        """SELECT job_id, generation, entry_id IS NOT NULL, released FROM runtime.rt_ticket
+           WHERE run_id=%s ORDER BY generation""",
+        (ticket.run_id,),
+    ).fetchall() == [(ticket.job_id, 1, False, True), (ticket.job_id, 2, True, True)]
+
+
+@pytest.mark.runtime_db
+def test_worker_lost_during_phone_setup_never_dials(postgres, monkeypatch):
+    preparing, release = Event(), Event()
+    tickets = []
+
+    async def setup():
+        tickets.append(active_turn.get().work)
+        preparing.set()
+        await until(release.is_set)
+        return 1, 2, 3
+
+    kat = Mock(setup=setup, make_phone_call=AsyncMock())
+    phone = PhoneService(kat)
+    model = script([call("make_phone_call", phone_number="01000000000", objective="가상 문의")])
+    use(monkeypatch, model, phone_tool(phone))
+    with local_client() as client:
+        path = begin(client, request("가상 요청"))
+        approval = wait_for_run(client, path, "waiting_approval", timeout=10)["approval"]
+        try:
+            data = {"approval_id": approval["approval_id"], "approve": True}
+            assert client.post(path + "/decision", json=data).status_code == 200
+            assert preparing.wait(5)
+            (work,) = tickets
+            jobs = client.app_state["storage"].turns._jobs
+            client.portal.call(
+                jobs.decide,
+                work.scope,
+                work.ticket.run_id,
+                Decision(command_id=uuid4(), action="cancel"),
+            )
+        finally:
+            release.set()
+        client.portal.call(phone.drain)
+        kat.make_phone_call.assert_not_awaited()
+        assert "발신하지 않았습니다" in phone.calls[UUID(approval["action"]["operation_id"])].error
+    assert model.ainvoke.await_count == 1
+
+
+@pytest.mark.runtime_db
+@pytest.mark.parametrize(
+    "case",
+    ["found", "wrong_operation", "unavailable", "missing_checkpoint", "other_claim", "cancel"],
+)
+def test_interrupted_change_only_looks_up_the_original_action(postgres, monkeypatch, case):
+    body = request("가상 요청")
+    with local_client() as client:
+        path, url, data, model, bank = pending_input(client, body, monkeypatch, "approve")
+        bank.block = True
+        assert client.post(url, json=data).status_code == 200
+        client.portal.call(until, lambda: bank.sent)
+        (sent,) = bank.sent
+        run_id = path.rsplit("/", 1)[1]
+        saved = resume_snapshot(postgres, run_id)
+        assert saved["value"]["worker_operation"] == str(sent.operation_id)
+        assert saved["value"]["worker_claim"]
+        if case == "cancel":
+            assert client.post(path + "/cancel").json()["status"] == "cancelled"
+        elif case == "other_claim":
+            value = saved["value"] | {"worker_claim": str(uuid4())}
+            client.portal.call(client.app_state["storage"].store.aput, RUNS, run_id, value)
+        elif case == "missing_checkpoint":
+            client.portal.call(client.app_state["storage"].saver.adelete_thread, run_id)
+
+    async def recover(action):
+        if case == "unavailable":
+            raise TimeoutError
+        return ToolResult(
+            operation_id=uuid4() if case == "wrong_operation" else action.operation_id,
+            outcome="succeeded",
+        )
+
+    lookup = AsyncMock(side_effect=recover)
+    bank.block = False
+    use(monkeypatch, model, replace(bank.spec(), recover=lookup))
+    with local_client() as client:
+        if case == "cancel":
+            assert UUID(run_id) not in client.app_state["runs"]
+        else:
+            view = wait_for_run(client, path, "partial_failed", timeout=10)
+            assert view["runtime"] == "7a" and "다시 실행하지 않았습니다" in view["message"]
+            assert ("성공했습니다" if case == "found" else "확인할 수 없습니다") in view["message"]
+    if case in ("other_claim", "missing_checkpoint", "cancel"):
+        lookup.assert_not_awaited()
+    else:
+        lookup.assert_awaited_once_with(sent)
+    assert bank.sent == [sent] and model.ainvoke.await_count == 1
+    assert len(turns(postgres)) == 2
+
+
+@pytest.mark.runtime_db
+@pytest.mark.parametrize("committed", [False, True])
+def test_interrupted_after_confirmed_change_does_not_repeat_lookup_or_model(
+    postgres, monkeypatch, committed
+):
+    entered = Event()
+    writes = []
+    original = TurnLease._record
+
+    async def unconfirmed(self, action, outcome):
+        if outcome is not None:
+            writes.append(action.operation_id)
+            if len(writes) == 1:
+                if committed:
+                    await original(self, action, outcome)
+                raise TimeoutError
+        await original(self, action, outcome)
+
+    monkeypatch.setattr(TurnLease, "_record", unconfirmed)
+
+    async def block(*args, **kwargs):
+        entered.set()
+        await asyncio.Future()
+
+    with local_client() as client:
+        path, url, data, model, bank = pending_input(
+            client, request("가상 요청"), monkeypatch, "approve"
+        )
+        model.ainvoke.side_effect = block
+        assert client.post(url, json=data).status_code == 200
+        assert entered.wait(5)
+        saved = resume_snapshot(postgres, path.rsplit("/", 1)[1])
+        assert saved["value"]["worker_outcome"] == "succeeded"
+
+    lookup = AsyncMock()
+    use(monkeypatch, model, replace(bank.spec(), recover=lookup))
+    with local_client() as client:
+        view = wait_for_run(client, path, "partial_failed", timeout=10)
+        assert "성공했습니다" in view["message"]
+    lookup.assert_not_awaited()
+    assert len(bank.sent) == 1 and model.ainvoke.await_count == 2
+    assert writes == [bank.sent[0].operation_id] * 2
+    assert len(turns(postgres)) == 2
+
+
+@pytest.mark.runtime_db
+@pytest.mark.parametrize("message", ["일정 알려줘", "월요일 일정"])
+@pytest.mark.parametrize("lost_ack", [False, True])
+def test_volatile_worker_cannot_publish_after_losing_ticket(
+    postgres, monkeypatch, message, lost_ack
+):
+    write = InMemoryStore.aput
+    monkeypatch.setattr(WorkerPool, "_interrupt", lambda *_: None)
+    revoked = Event()
+
+    async def delayed(self, namespace, key, value, *args, **kwargs):
+        await write(self, namespace, key, value, *args, **kwargs)
+        if (
+            namespace == RUNS
+            and (lease := active_turn.get())
+            and (value.get("waiting") or "terminal" in value)
+        ):
+            work = lease.work
+            await jobs.decide(
+                work.scope, work.ticket.run_id, Decision(command_id=uuid4(), action="cancel")
+            )
+            revoked.set()
+            if lost_ack:
+                raise TimeoutError
+
+    monkeypatch.setattr(InMemoryStore, "aput", delayed)
+    with local_client() as client:
+        jobs = client.app_state["storage"].turns._jobs
+        path = begin(client, request(message, agent_loop="7c"))
+        run_id = path.rsplit("/", 1)[1]
+        run = client.app_state["runs"][UUID(run_id)]
+        assert revoked.wait(5)
+        client.portal.call(until, lambda: run.worker.done())
+        assert run.expired and not run.waiting and not run.result
+    assert not resume_snapshot(postgres, run_id)
+    assert message not in str(turns(postgres))
+
+
+@pytest.mark.runtime_db
+@pytest.mark.parametrize("at", ["model", "wait", "terminal", "venue"])
+def test_old_worker_cannot_publish_after_queue_cancellation(postgres, monkeypatch, at):
+    model = script([call(amount=3)] if at != "terminal" else "처리 완료")
+    bank = Bank()
+    use(monkeypatch, model, bank.spec())
+    revoked = Event()
+    seeded = Event()
+    save = TurnLease.save
+    invoke = model.ainvoke
+
+    async def revoke(lease):
+        work = lease.work
+        await jobs.decide(
+            work.scope, work.ticket.run_id, Decision(command_id=uuid4(), action="cancel")
+        )
+        revoked.set()
+
+    async def delayed_save(self, value):
+        if (at == "wait" and value.get("waiting")) or (at == "terminal" and "terminal" in value):
+            await revoke(self)
+        await save(self, value)
+
+    async def delayed_reply(*args, **kwargs):
+        reply = await invoke(*args, **kwargs)
+        if at == "venue":
+            await until(seeded.is_set)
+            ledger = await book.read()
+            await revoke(active_turn.get())
+            with pytest.raises(WaitConflict):
+                await book._save(
+                    ledger.model_copy(update={"source": FixtureRequest(request_id=uuid4())})
+                )
+        if at == "model":
+            await revoke(active_turn.get())
+            with pytest.raises(WaitConflict):
+                await check_input()
+        return reply
+
+    model.ainvoke = delayed_reply
+    # 취소 알림을 놓쳐서 이전 Worker가 계속 실행되는 상황에서도 DB가 쓰기를 막아야 한다.
+    monkeypatch.setattr(WorkerPool, "_interrupt", lambda *_: None)
+    monkeypatch.setattr(TurnLease, "save", delayed_save)
+    with local_client() as client:
+        jobs = client.app_state["storage"].turns._jobs
+        path = begin(client, request("가상 요청"))
+        run_id = path.rsplit("/", 1)[1]
+        run = client.app_state["runs"][UUID(run_id)]
+        if at == "venue":
+            book = Book(client.app_state["storage"], run.task.scope)
+            original = client.portal.call(
+                book.seed, FixtureRequest(request_id=uuid4()), datetime.now(UTC)
+            )
+            seeded.set()
+        assert revoked.wait(5)
+        client.portal.call(until, lambda: run.worker.done())
+        assert run.expired and not run.result and not run.waiting
+        assert not bank.sent and invoke.await_count == 1
+        if at == "venue":
+            assert client.portal.call(book.read).round_id == original.round_id
+    saved = resume_snapshot(postgres, run_id)
+    assert saved and not saved["value"]["waiting"] and not saved["value"]["approval"]
+    (row,) = turns(postgres)
+    assert row["outcome"] == "cancelled" and row["released"]
 
 
 def confirmation_gate(monkeypatch):
