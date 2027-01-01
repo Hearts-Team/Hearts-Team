@@ -78,6 +78,16 @@ async def serve(socket, handle):
 
 기본 시험값은 연결별 쓰기 중·대기 중인 UTF-8 텍스트 합계 1 MiB(`max_pending_bytes`), 하위 소켓 쓰기 한 건당 10초(`write_timeout`)다. 초과하면 해당 연결을 종료한다. 구독별 권한·순번·기한 확인과 전송 우선순위는 이 모듈에서 결정하지 않는다. [송수신 테스트](../../tests/test_websocket_v1_transport.py)는 Starlette WebSocket에 메모리 기반 ASGI 입출력을 연결해 실행한다.
 
+## 공통 Runtime의 재구독
+
+[복구 모듈](recovery.py)은 [공개 위치 저장소](../../docs/interfaces.md#큐-사건과-화면-순서)의 실행 하나를 대상으로 한다. 현재 Playground와 Android의 구독에는 등록하지 않았다. [7a 턴](../runtime/queued_turn.py) 하나의 큐 ID와 대화 전체의 실행 ID는 다르다. 기존 연결은 계속 현재 화면부터 받는다.
+
+1. 인증한 연결에서 서버가 정한 `Views`와 `Scope`, 검증한 `Subscribe`를 사용한다. `after.view_id`는 이 경로에서 발급한 소문자 UUID이고 `after.seq`는 해당 화면에서 연속 반영한 마지막 번호다. 커서가 잘못됐거나 같은 화면의 미래 위치라면 거부한다.
+2. `recover`는 누락된 `event`와 마지막 `sync`를 한 묶음으로 준비한다. `supports`는 DB 거래 중 연결에서 합의한 메시지인지 동기식으로 검사한다. `max_bytes`는 마지막 동기화를 포함한 재생 묶음의 UTF-8 크기 한도이고 `deadline`은 단조 시계 기준이다. 재생 조건을 충족하지 못하면 Runtime이 새로 허용한 `snapshot` 한 건만 준비한다. 이 한 건에도 전송 계층의 한도가 적용된다.
+3. `send_recovery`는 매 메시지 직전에 호출자가 제공한 `allowed(sync)`로 현재 세션, 화면의 공개 범위와 대기 참조 권한을 다시 확인한다. 현재 질문이나 승인 ID와 만료 시각은 마지막 화면에만 포함한다. 종료 본문은 제공하지 않는다. 재생 도중 만료·철회·송신 실패가 발생하면 그 자리에서 중단한다. 수신자는 마지막 `sync`를 받기 전에는 위치를 갱신하지 않는다.
+
+[메시지 검사](../../tests/test_websocket_v1_recovery.py)와 [DB 연동 검사](../../tests/runtime/queue/test_websocket_recovery.py)에서 복구 순서와 공개 범위를 확인한다.
+
 ## 스키마 갱신
 
 Python 메시지 모델을 변경하면 아래 명령으로 두 파일을 다시 생성한다. [회귀 검사](../../tests/test_websocket_v1.py)는 저장된 파일과 생성 결과가 다르거나 예시의 발신 방향·메시지 종류·건수가 달라지면 실패한다.
