@@ -31,7 +31,9 @@ from .queue.commands import (
 )
 from .queue.jobs import JobQueue
 from .queue.pool import WorkerPool
+from .queue.receipts import Intake
 from .queue.store import capacity
+from .read_intake import READ_KEY_PATTERN, ReadAdmission, ReadIntake, is_read_key
 
 logger = logging.getLogger(__name__)
 _NAME = "playground.turn"
@@ -89,6 +91,12 @@ class _Jobs(JobQueue):
         # 종료된 자체 턴과 그 영수증만 정리한다. 실행권 반납이 불명인 행은 남긴다.
         async with self.transaction() as cur:
             await cur.execute(
+                """DELETE FROM runtime.rt_receipt
+                   WHERE kind='request' AND state='issued' AND expires_at<=clock_timestamp()
+                     AND key_id::text LIKE %s""",
+                (READ_KEY_PATTERN,),
+            )
+            await cur.execute(
                 """
                 WITH expired AS (
                     SELECT t.task_id, r.run_id FROM runtime.rt_task t
@@ -143,6 +151,12 @@ async def erase_turns(conn, scope: Scope) -> bool:
     if await pending.fetchone():
         return False
     await conn.execute(
+        """DELETE FROM runtime.rt_receipt WHERE kind='request' AND state='issued'
+           AND key_id::text LIKE %s
+           AND owner->>'user_id'=%s AND owner->>'assistant_id'=%s""",
+        (READ_KEY_PATTERN, *pair[1:]),
+    )
+    await conn.execute(
         """
         WITH owned AS (
             SELECT t.task_id, r.run_id FROM runtime.rt_task t JOIN runtime.rt_run r USING(task_id)
@@ -187,6 +201,7 @@ class TurnQueue:
             _NAME, _VERSION, frozenset({Producer.DIRECT}), self._execute, self._authorize
         )
         self._jobs = _Jobs(self._pool, Registry(handler))
+        self.reads = ReadIntake(self._jobs)
         self._workers = WorkerPool(self._jobs)
         self._turns: dict[UUID, _Turn] = {}
         self._lock = asyncio.Lock()
@@ -271,7 +286,16 @@ class TurnQueue:
                 for turn in self._turns.values()
             )
         turn = self._turns.get(ref)
-        return turn is not None and turn.scope == scope and not turn.closed
+        if turn is not None:
+            return turn.scope == scope and not turn.closed
+        # 완료한 첫 턴은 조회만 가능하다. _execute는 살아 있는 턴을 별도로 요구한다.
+        return any(
+            entry.evidence == ref
+            and entry.current(scope, entry.owner_key)
+            and entry.admitted.done()
+            and entry.run_id is not None
+            for entry in self.reads.entries.values()
+        )
 
     async def _execute(self, work: Work, access: Access):
         turn = self._turns.get(work.input_id)
@@ -294,13 +318,25 @@ class TurnQueue:
         finally:
             turn.finished.set()
 
-    async def _submit(self, scope: Scope, ref: UUID, key: UUID):
+    async def _submit(self, scope: Scope, ref: UUID, key: UUID, read: ReadAdmission | None):
         # 사전 검사와 저장 사이에 포화된 경우에만 동일한 턴으로 기다린다.
         # 저장 응답 유실 등 접수 여부가 불명인 경우는 다시 제출하지 않는다.
         request = Request(name=_NAME, input_id=ref)
         deadline = asyncio.get_running_loop().time() + 120
         while self.available:
             try:
+                if read is not None:
+                    intake = Intake(self._jobs, read.authorize)
+                    try:
+                        return await intake.submit(scope, key, request)
+                    except Rejected as exc:
+                        if exc.code != "SUBMIT_UNCONFIRMED":
+                            raise
+                        # 응답만 유실됐다면 원 거래를 한 번 조회한다. 재제출하지 않는다.
+                        status = await intake.request_status(scope, key)
+                        if status.state != "accepted" or status.run_id is None:
+                            raise
+                        return status
                 return await self._jobs.direct(scope, request, key)
             except Rejected as exc:
                 if exc.code not in _FULL or asyncio.get_running_loop().time() >= deadline:
@@ -313,12 +349,23 @@ class TurnQueue:
     ):
         await self.start()
         # 같은 키가 재접수돼도 다른 프로세스/턴의 업무를 새 작업으로 실행하지 않는다.
-        ref = uuid4()
+        read = self.reads.entries.get(key)
+        if is_read_key(key) and (
+            read is None
+            or read.scope != scope
+            or read.run_id != run_id
+            or read.admitted.done()
+            or read.evidence in self._turns
+        ):
+            raise QueueUnavailable
+        ref = read.evidence if read else uuid4()
         turn = self._turns[ref] = _Turn(scope, run_id, perform)
         try:
             try:
-                receipt = await self._submit(scope, ref, key)
+                receipt = await self._submit(scope, ref, key, read)
                 turn.queue_id = receipt.run_id
+                if read:
+                    read.finish(turn.queue_id)
                 turn.admitted.set()
             except Exception as exc:
                 logger.warning("7a 처리 미확정 (%s)", type(exc).__name__)

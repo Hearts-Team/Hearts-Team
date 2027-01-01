@@ -22,6 +22,8 @@ from app.memory.extraction import SECRET
 
 logger = logging.getLogger(__name__)
 CONSENT_KEY = "choice"
+# 대시보드 전체의 표시 설정이다. 사용자의 저장 동의나 계정별 Scope와 연결하지 않는다.
+_INSPECTOR = "dashboard_inspector"
 MAX_PENDING = 200
 _CLOSE_SECONDS = 5
 # 사진과 파일의 원본, 암호화된 추론은 글이 아니다.
@@ -338,9 +340,45 @@ class RunRecords:
         async with self._pool.connection() as conn:
             return await read_record(conn, run_id, actor=actor)
 
+    async def inspector_enabled(self) -> bool:
+        async with self._pool.connection() as conn:
+            return await _inspector_enabled(conn)
+
+    async def set_inspector(self, enabled: bool) -> None:
+        async with self._pool.connection() as conn, conn.transaction():
+            # 아직 설정 행이 없는 첫 변경도 검사와 열람 사이에 끼어들지 않게 한다.
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (_INSPECTOR,)
+            )
+            await conn.execute(
+                """INSERT INTO runtime.store (prefix,key,value,ttl_minutes,expires_at)
+                   VALUES (%s,'settings',%s,NULL,NULL)
+                   ON CONFLICT (prefix,key) DO UPDATE SET value=EXCLUDED.value,
+                       updated_at=now(), ttl_minutes=NULL, expires_at=NULL""",
+                (_INSPECTOR, Jsonb({"enabled": enabled})),
+            )
+
+    async def inspect(self, run_id: UUID, *, actor: UUID) -> list[dict[str, Any]] | None:
+        async with self._pool.connection() as conn, conn.transaction():
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock_shared(hashtextextended(%s,0))", (_INSPECTOR,)
+            )
+            if not await _inspector_enabled(conn):
+                return None
+            return await read_record(conn, run_id, actor=actor)
+
     async def annotate(self, run_id: UUID, text: str) -> bool:
         async with self._pool.connection() as conn:
             return await annotate_record(conn, run_id, text)
+
+
+async def _inspector_enabled(conn: AsyncConnection[dict[str, Any]]) -> bool:
+    rows = await conn.execute(
+        "SELECT value FROM runtime.store WHERE prefix=%s AND key='settings'", (_INSPECTOR,)
+    )
+    row = await rows.fetchone()
+    # 허용 목록에 관리자가 설정된 경우에만 호출한다. 최초 설정 전만 켜고 손상된 값은 거절한다.
+    return row is None or (isinstance(row["value"], dict) and row["value"].get("enabled") is True)
 
 
 class RecordFilter(BaseModel):

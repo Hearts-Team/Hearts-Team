@@ -1,6 +1,7 @@
 """개발용 단일 프로세스의 Agent 실행 API."""
 
 import asyncio
+import json
 import sqlite3
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
@@ -105,6 +106,7 @@ from .file_tools import NO_TEXT
 from .queue.commands import Rejected
 from .queue.receipts import Intake, Status
 from .queued_turn import QueueFull, QueueUnavailable, TurnQueue
+from .read_intake import ReadAdmission, is_read_key
 from .run_records import RecordConsent, RecordFilter, RunRecords
 from .runs import AnswerSaveError, Mode, Run, RunView, restore_runs, run_capacity
 
@@ -478,12 +480,28 @@ async def request_status(body: RequestLookup, request: Request) -> Status:
     """서버가 발급한 요청 ID만 조회합니다. 확인 불가는 미접수나 재실행 허가를 뜻하지 않습니다."""
     if request.query_params:
         raise HTTPException(422, "요청 형식을 확인하세요.")
+    if is_read_key(body.request_id) and request.url.path != "/runs/status":
+        return Status(state="unknown_outcome")
+    return await _lookup_request_status(body.request_id, request)
+
+
+async def _lookup_request_status(request_id: UUID, request: Request) -> Status:
     # 과거 실행의 request_id는 접수 근거가 아니다. 기존 Run을 열거나 다시 생성하지 않는다.
     intake = getattr(request.app.state, "runtime_intake", None)
-    if not isinstance(intake, Intake):
-        return Status(state="unknown_outcome")
     try:
-        return await intake.request_status(request.state.scope, body.request_id)
+        if is_read_key(request_id):
+            turns = request.state.storage.turns
+            if turns is None:
+                return Status(state="unknown_outcome")
+            return await turns.reads.status(
+                request_id,
+                request.state.scope,
+                getattr(request.state, "usage_key_id", None),
+                request.state.runs,
+            )
+        if isinstance(intake, Intake):
+            return await intake.request_status(request.state.scope, request_id)
+        return Status(state="unknown_outcome")
     except Rejected as error:
         if error.status == 403:
             raise HTTPException(403, "요청의 접수 여부를 확인할 권한이 없습니다.") from None
@@ -585,6 +603,72 @@ class StartQueue(BaseModel):
     llm_gateway: GatewayPolicy | None = None
 
 
+class PrepareRead(BaseModel):
+    """웹의 가상 조회 한 종류만 서버 발급 ID를 사용한다."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    message: str = Field(min_length=1, max_length=4000)
+    mode: Literal["mock"]
+    runtime: Literal["7a"]
+    agent_loop: Literal["7c"]
+
+
+class SubmitRead(PrepareRead):
+    request_id: UUID
+
+
+async def prepare_read(body: PrepareRead, request: Request) -> RequestLookup:
+    if request.query_params or "x-mobile-token" in request.headers:
+        raise HTTPException(422, "요청 형식을 확인하세요.")
+    turns = request.state.storage.turns
+    await _prepare_queue(turns, request.state.scope)
+    try:
+        key = await turns.reads.issue(
+            request.state.scope, getattr(request.state, "usage_key_id", None), body.message
+        )
+    except Rejected as exc:
+        if exc.status == 429:
+            raise HTTPException(429, "가상 조회 요청 한도에 도달했습니다.") from None
+        raise HTTPException(503, "요청 ID를 발급하지 못했습니다.") from None
+    return RequestLookup(request_id=key)
+
+
+async def submit_read(body: SubmitRead, request: Request) -> RunView:
+    if request.query_params or "x-mobile-token" in request.headers:
+        raise HTTPException(422, "요청 형식을 확인하세요.")
+    turns = request.state.storage.turns
+    if turns is None:
+        raise HTTPException(503, "7a 접수 상태를 확인할 수 없습니다.")
+    try:
+        read = turns.reads.require(
+            body.request_id,
+            request.state.scope,
+            getattr(request.state, "usage_key_id", None),
+            body.message,
+        )
+    except Rejected:
+        raise HTTPException(409, "원래 발급한 요청을 확인할 수 없습니다.") from None
+    if read.admitted.done():
+        # 이미 종료된 첫 제출은 영수증과 원 실행이 모두 있을 때만 다시 보여 준다.
+        if read.admitted.result() is not None:
+            status = await _lookup_request_status(body.request_id, request)
+            if status.state == "accepted" and status.run_id is not None:
+                return await accepted_view(await get_run(request, status.run_id))
+        raise HTTPException(503, "7a 접수 여부를 확인하지 못했습니다. 원 요청을 조회하세요.")
+    view = await begin_run(
+        StartRun(message=body.message, mode=body.mode, request_id=body.request_id),
+        request,
+        learn=False,
+        read_loop=True,
+        queued=True,
+        read_admission=read,
+    )
+    # Run의 메모리 저장과 큐의 접수 확정은 별개다. 연결 종료가 공유 대기를 취소하지 않는다.
+    if await asyncio.shield(read.admitted) is None:
+        raise HTTPException(503, "7a 접수 여부를 확인하지 못했습니다. 원 요청을 조회하세요.")
+    return view
+
+
 async def start_queue(body: StartQueue, request: Request) -> RunView:
     if body.llm_gateway is not None and body.mode != "openai":
         raise HTTPException(422, "Gateway는 OpenAI 모드에서만 선택할 수 있습니다.")
@@ -659,12 +743,15 @@ async def begin_run(
     real_tools: bool = False,
     llm_gateway: GatewayPolicy | None = None,
     queued: bool = False,
+    read_admission: ReadAdmission | None = None,
     android_chat: bool = False,
     chat_round: UUID | None = None,
     chat_reply_hash: int | None = None,
 ) -> RunView:
     """learn이 False면 서버가 쓴 부탁이다. 실행은 같고, 그 문장에서 기억을 저장하거나 지우지 않는다."""
     started = conversation.now()
+    if body.request_id and is_read_key(body.request_id) and read_admission is None:
+        raise HTTPException(409, "가상 조회 전용 request_id입니다.")
 
     def refused_files(reason: str) -> None:
         records = request.state.storage.records
@@ -717,6 +804,13 @@ async def begin_run(
         """같은 요청으로 이미 접수한 실행. 재전송은 실행 자리를 추가로 쓰지 않는다."""
         if body.request_id is None:
             return None
+        if read_admission and (
+            request.state.storage.turns.reads.entries.get(body.request_id) is not read_admission
+            or not read_admission.current(
+                request.state.scope, getattr(request.state, "usage_key_id", None)
+            )
+        ):
+            raise HTTPException(409, "원래 발급한 요청을 확인할 수 없습니다.")
         # 저장 응답과 직후 조회를 모두 잃으면 실행 객체가 없어도 첫 선택은 유지한다.
         pending = request.state.storage.unconfirmed.get((request.state.scope, body.request_id))
         if pending:
@@ -745,7 +839,8 @@ async def begin_run(
             ):
                 raise HTTPException(409, "현재 요청과 다른 실행입니다.")
             if (
-                run.read_loop != read_loop
+                (read_admission is not None and read_admission.run_id != run.id)
+                or run.read_loop != read_loop
                 or (run.tool_read is not None) != real_tools
                 # Android는 큐와 모델 정책을 지정하지 않는다. 재전송에는 최초 배정을 유지한다.
                 or (
@@ -779,6 +874,9 @@ async def begin_run(
             ):
                 raise HTTPException(409, "다른 요청에 사용한 request_id입니다.")
             return run
+        if read_admission and read_admission.run_id is not None:
+            # 공개 실행이 정리된 뒤 같은 발급 기록으로 새 실행을 만들지 않는다.
+            raise HTTPException(409, "원 실행을 확인할 수 없습니다.")
         return None
 
     # 재전송이면 그사이 파일이 지워졌어도 처음 접수한 실행을 돌려준다.
@@ -924,8 +1022,12 @@ async def begin_run(
         # 제안 수락 기록을 저장하기 전에 연결이 끊겨도 재전송을 새 질문에 적용하지 않는다.
         run.chat_last_reply = (body.request_id, chat_reply_hash)
     runs[run.id] = run
+    if read_admission:
+        read_admission.run_id = run.id
 
     def discard_failed(_):
+        if read_admission:
+            read_admission.finish(None)
         # 응답을 기다리던 클라이언트가 연결을 끊어도 실패한 요청을 정리한다.
         if not run.accepted:
             runs.pop(run.id, None)
@@ -1215,9 +1317,50 @@ def _record_access(*permissions: Literal["can_manage_keys", "can_view_dashboard"
 # 기존 CLI의 검색 경로와 전용 호스트의 조회 권한을 분리한다.
 OperatorRecords = Annotated[RunRecords, Depends(_record_access("can_manage_keys"))]
 DashboardRecords = Annotated[RunRecords, Depends(_record_access("can_view_dashboard"))]
-DetailRecords = Annotated[
-    RunRecords, Depends(_record_access("can_manage_keys", "can_view_dashboard"))
-]
+_detail_records = _record_access("can_manage_keys", "can_view_dashboard")
+DetailRecords = Annotated[RunRecords, Depends(_detail_records)]
+
+
+def _inspector_records(request: Request) -> RunRecords | None:
+    if getattr(request.state, "can_view_dashboard", False) is not True:
+        raise HTTPException(403, "대시보드 조회 권한이 필요합니다.")
+    if getattr(request.state, "inspector_configured", False) is not True:
+        return None
+    return request.state.storage.records
+
+
+def _inspector_choice(body: bytes) -> bool:
+    # 중복 키가 마지막 값으로 덮이지 않게 객체의 모든 항목을 검사한다.
+    try:
+        pairs = json.loads(body, object_pairs_hook=tuple)
+        if isinstance(pairs, tuple) and len(pairs) == 1:
+            ((name, value),) = pairs
+            if name == "enabled" and type(value) is bool:
+                return value
+    except (ValueError, RecursionError):
+        pass
+    raise HTTPException(422, "표시 설정을 확인하세요.")
+
+
+@dashboard_router.api_route("/dashboard/inspect", methods=["GET", "POST"])
+async def inspector_settings(request: Request):
+    records = _inspector_records(request)
+    manager = getattr(request.state, "can_manage_inspector", False) is True
+    if request.query_params:
+        raise HTTPException(422, "조회 조건을 확인하세요.")
+    try:
+        if request.method == "POST":
+            if not manager:
+                raise HTTPException(403, "표시 설정을 변경할 권한이 필요합니다.")
+            if records is None:
+                raise HTTPException(503, "표시 설정을 저장할 수 없습니다.")
+            enabled = _inspector_choice(await request.body())
+            await records.set_inspector(enabled)
+        else:
+            enabled = records is not None and await records.inspector_enabled()
+    except (DatabaseError, PoolTimeout):
+        raise HTTPException(503, "표시 설정을 확인하지 못했습니다.") from None
+    return {"enabled": enabled, "can_manage": manager and records is not None}
 
 
 @dashboard_router.get("/dashboard")
@@ -1266,9 +1409,22 @@ async def search_records_body(request: Request, records: DashboardRecords, wante
 
 
 @router.get("/records/{run_id}", include_in_schema=False)
-async def read_record(request: Request, records: DetailRecords, run_id: UUID):
+async def read_record(request: Request, response: Response, run_id: UUID):
     try:
-        rows = await records.read(run_id, actor=request.state.scope.user_id)
+        if "inspect" in request.query_params:
+            records = _inspector_records(request)
+            if request.query_params.getlist("inspect") != ["true"]:
+                raise HTTPException(422, "조회 조건을 확인하세요.")
+            rows = (
+                await records.inspect(run_id, actor=request.state.scope.user_id)
+                if records is not None
+                else None
+            )
+            if rows is None:
+                raise HTTPException(403, "메시지 보기가 꺼져 있습니다.")
+        else:
+            records = _detail_records(request, response)
+            rows = await records.read(run_id, actor=request.state.scope.user_id)
     except (DatabaseError, PoolTimeout):
         raise HTTPException(503, "사용 기록을 불러오지 못했습니다.") from None
     if not rows:

@@ -3,7 +3,8 @@
 import asyncio
 import json
 from concurrent.futures import ThreadPoolExecutor
-from threading import Event
+from threading import Barrier, Event
+from unittest.mock import AsyncMock, Mock
 from uuid import UUID, uuid4
 
 import pytest
@@ -12,14 +13,17 @@ from starlette.websockets import WebSocketDisconnect
 
 from app.core.config import LUNA_MODEL_ID, OPENAI_MODEL_ID
 from app.core.developer_keys import digest, keys
+from app.core.key_usage import UsageLedger
+from app.core.quota import QuotaManager
 from app.developer_openapi import SCHEMA_PATH
 from app.playground import scope_for
-from app.runtime import queued_turn, runs
+from app.runtime import demo, queued_turn, runs
 from app.runtime.checkpoint import RUNS
 from app.runtime.demo import DemoModel
 from app.runtime.queue.commands import Handler, Producer, Registry, Rejected, Request
 from app.runtime.queue.jobs import JobQueue
 from app.runtime.queue.pool import WorkerPool
+from app.runtime.queue.receipts import Intake
 from app.runtime.queued_turn import _Jobs, erase_turns
 from app.runtime.resume_turn import ResumeWrite
 from tools.memory_lab import db
@@ -29,6 +33,7 @@ from .api_helpers import (
     expire_keys,
     issue,
     local_client,
+    login,
     shared_client,
     stream_result,
     wait_for_run,
@@ -44,6 +49,10 @@ from .test_playground_websocket import connect, result, snapshot
 from .test_task_progress import lookup, reader
 
 QUEUE = "/runs/queue"
+PREPARE = QUEUE + "/prepare"
+SUBMIT = QUEUE + "/submit"
+READ = {"message": "월요일 일정", "mode": "mock", "runtime": "7a", "agent_loop": "7c"}
+UNKNOWN = {"state": "unknown_outcome"}
 
 
 def request(message="월요일 일정", **options):
@@ -63,6 +72,17 @@ def begin(client, body):
     assert view["runtime"] == "7a"
     assert view.get("agent_loop") == body.get("agent_loop")
     return "/runs/" + view["run_id"]
+
+
+def prepare_read(client, body=READ, **kwargs):
+    issued = client.post(PREPARE, json=body, **kwargs).raise_for_status().json()
+    assert set(issued) == {"request_id"} and UUID(issued["request_id"])
+    return body | issued
+
+
+def read_status(client, body, **kwargs):
+    key = {"request_id": body["request_id"]}
+    return client.post("/runs/status", json=key, **kwargs).raise_for_status().json()
 
 
 def has_queue(conn):
@@ -115,9 +135,11 @@ def assert_completed_turns(postgres, body, count):
 def test_queue_requires_postgres_without_changing_the_default(monkeypatch):
     monkeypatch.delenv("RUNTIME_DATABASE_URL", raising=False)
     with local_client() as client:
-        assert client.get("/config").json()["runtime_7a"] is False
+        config = client.get("/config").json()
+        assert config["runtime_7a"] is False and config["runtime_read_receipts"] is False
         body = request()
         assert client.post(QUEUE, json=body).status_code == 503
+        assert client.post(PREPARE, json=READ).status_code == 503
         assert not client.app_state["runs"]
         del body["runtime"]
         start = client.post("/runs", json=body)
@@ -130,11 +152,264 @@ def test_explicit_queue_selection_is_web_only(proxy, engine, monkeypatch):
     monkeypatch.delenv("RUNTIME_DATABASE_URL", raising=False)
     with shared_client(proxy) as client:
         auth = {"X-API-Key": issue(client)["api_key"]}
-        assert "/api" + QUEUE not in client.get(SCHEMA_PATH).json()["paths"]
-        assert "runtime_7a" not in client.get("/api/config", headers=auth).raise_for_status().json()
-        assert client.post("/api" + QUEUE, headers=auth, json=request()).status_code in {404, 405}
+        public = client.get(SCHEMA_PATH).json()["paths"]
+        config = client.get("/api/config", headers=auth).raise_for_status().json()
+        assert "runtime_7a" not in config and "runtime_read_receipts" not in config
+        for route in (QUEUE, PREPARE, SUBMIT):
+            assert "/api" + route not in public
+            body = READ if route == PREPARE else request(agent_loop="7c")
+            assert client.post("/api" + route, headers=auth, json=body).status_code in {404, 405}
         assert client.post("/api/runs", headers=auth, json=request()).status_code == 422
         assert not client.app_state["runs"]
+
+
+@pytest.mark.runtime_db
+def test_prepared_read_binds_one_issued_key_to_the_original_web_input(postgres, monkeypatch):
+    with local_client() as client:
+        assert client.get("/config").json()["runtime_read_receipts"] is True
+        previous = set(client.app_state["runs"])
+        body = prepare_read(client)
+        assert read_status(client, body) == UNKNOWN
+        assert client.post(PREPARE, json=body).status_code == 422
+        assert client.post(SUBMIT, json=READ).status_code == 422
+        for path, valid in ((PREPARE, READ), (SUBMIT, body)):
+            for change in (
+                {"mode": "openai"},
+                {"runtime": "direct"},
+                {"agent_loop": "7c-tools"},
+                {"previous_run_id": str(uuid4())},
+                {"extra": "private-input"},
+            ):
+                response = client.post(path, json=valid | change)
+                assert response.status_code == 422 and "private-input" not in response.text
+        direct = {field: body[field] for field in ("message", "mode", "request_id")}
+        for path, invalid in (
+            ("/runs", direct),
+            ("/runs/read", direct),
+            (QUEUE, body),
+            (SUBMIT, body | {"message": "화요일 일정"}),
+            (SUBMIT, body | {"request_id": str(uuid4())}),
+        ):
+            assert client.post(path, json=invalid).status_code == 409
+        assert set(client.app_state["runs"]) == previous and not turns(postgres)
+        assert read_status(client, body) == UNKNOWN
+        with monkeypatch.context() as full:
+            full.setattr(
+                queued_turn, "capacity", AsyncMock(side_effect=Rejected(429, "USER_LIMIT"))
+            )
+            assert client.post(SUBMIT, json=body).status_code == 429
+            assert set(client.app_state["runs"]) == previous and not turns(postgres)
+        view = client.post(SUBMIT, json=body).raise_for_status().json()
+        assert client.post(QUEUE, json=body).status_code == 409
+        wait_for_run(client, "/runs/" + view["run_id"], "completed", timeout=10)
+    # 가상 조회의 실행과 제출 근거는 재기동으로 사라져도 일반 실행에 키를 재사용할 수 없다.
+    with local_client() as client:
+        assert read_status(client, body) == UNKNOWN
+        assert client.post(SUBMIT, json=body).status_code == 409
+        assert client.post(QUEUE, json=body).status_code == 409
+        assert client.post("/runs", json=direct).status_code == 409
+    assert_completed_turns(postgres, body, 1)
+
+
+@pytest.mark.runtime_db
+def test_concurrent_read_submission_and_status_keep_the_public_run_after_answer(postgres):
+    together = Barrier(2)
+    with local_client() as client:
+        previous = set(client.app_state["runs"])
+        body = prepare_read(client, READ | {"message": "일정 알려줘"})
+        issued = postgres.execute(
+            "SELECT issued_at, expires_at FROM runtime.rt_receipt WHERE key_id=%s",
+            (body["request_id"],),
+        ).fetchone()
+        assert issued and issued[0] < issued[1]
+
+        def send():
+            together.wait(timeout=10)
+            response = client.post(SUBMIT, json=body)
+            assert response.status_code == 202
+            return response.json()
+
+        with ThreadPoolExecutor(2) as pool:
+            replies = [pool.submit(send) for _ in range(2)]
+            first, retry = [job.result() for job in replies]
+        run_id = first["run_id"]
+        assert retry["run_id"] == run_id
+        assert first["runtime"] == "7a" and first["agent_loop"] == "7c"
+        path = "/runs/" + run_id
+        question = wait_for_run(client, path, "waiting_clarification", timeout=10)["clarification"]
+        accepted = {"state": "accepted", "run_id": run_id}
+        assert read_status(client, body) == accepted
+        choice = next(o for o in question["preview"]["options"] if "화요일" in o["label"])
+        answer = {"question_id": question["question_id"], "option_id": choice["id"]}
+        assert client.post(path + "/answer", json=answer).status_code == 200
+        final = wait_for_run(client, path, "completed", timeout=10)
+        assert "팀 회의" in final["message"] and final["summary"]["tool_calls"] == 1
+        assert read_status(client, body) == accepted
+        assert client.post(SUBMIT, json=body).raise_for_status().json()["run_id"] == run_id
+        assert set(client.app_state["runs"]) - previous == {UUID(run_id)}
+        receipt = postgres.execute(
+            """SELECT h.issued_at,h.expires_at,h.state,h.run_id,t.request->>'input_id',h.evidence_id
+               FROM runtime.rt_receipt h JOIN runtime.rt_run r USING(run_id)
+               JOIN runtime.rt_task t USING(task_id)
+               WHERE h.key_id=%s AND t.source_key=h.key_id::text""",
+            (body["request_id"],),
+        ).fetchone()
+        assert receipt[:3] == (*issued, "accepted") and receipt[3] != UUID(run_id)
+        assert UUID(receipt[4]) == receipt[5]
+
+        async def expire_receipt():
+            async with client.app_state["storage"].store.conn.connection() as conn:
+                await conn.execute(
+                    "UPDATE runtime.rt_receipt SET expires_at=clock_timestamp() WHERE key_id=%s",
+                    (body["request_id"],),
+                )
+
+        client.portal.call(expire_receipt)
+        assert read_status(client, body) == UNKNOWN
+        assert client.post(SUBMIT, json=body).status_code == 503
+        assert client.get(path).json() == final
+    assert_completed_turns(postgres, body, 2)
+
+
+@pytest.mark.runtime_db
+def test_read_receipt_requires_original_scope_and_login_key(postgres, proxy, engine, monkeypatch):
+    origin = {"Origin": f"https://{HOST}"}
+    with shared_client(proxy) as client:
+        first, second = issue(client), issue(client)
+        login(client, first)
+        body = prepare_read(client, headers=origin)
+        view = client.post(SUBMIT, json=body, headers=origin).raise_for_status().json()
+        run_id = view["run_id"]
+        path = "/runs/" + run_id
+        final = wait_for_run(client, path, "completed", timeout=10)
+        reserve, settle, record = AsyncMock(), AsyncMock(), Mock()
+        monkeypatch.setattr(QuotaManager, "reserve", reserve)
+        monkeypatch.setattr(QuotaManager, "settle", settle)
+        monkeypatch.setattr(UsageLedger, "record", record)
+        login(client, second)
+        for headers in (origin, web("dev2")):
+            assert read_status(client, body, headers=headers) == UNKNOWN
+            assert client.post(SUBMIT, json=body, headers=headers).status_code == 409
+        login(client, first)
+        assert read_status(client, body, headers=origin) == {"state": "accepted", "run_id": run_id}
+        # 같은 키로 인증해도 개발자 API는 웹 전용 영수증을 조회할 수 없다.
+        with monkeypatch.context() as patch:
+            lookup = AsyncMock()
+            patch.setattr(client.app_state["storage"].turns.reads, "status", lookup)
+            api = client.post(
+                "/api/runs/status",
+                json={"request_id": body["request_id"]},
+                headers={"X-API-Key": first["api_key"]},
+            )
+            assert api.raise_for_status().json() == UNKNOWN
+            lookup.assert_not_awaited()
+            for error, code in (
+                (Rejected(403, "FORBIDDEN"), 403),
+                (Rejected(503, "LOOKUP_UNAVAILABLE"), 503),
+                (TimeoutError(), 503),
+            ):
+                lookup.side_effect = error
+                assert client.post(SUBMIT, json=body, headers=origin).status_code == code
+        retry = client.post(SUBMIT, json=body, headers=origin)
+        assert retry.status_code == 202 and retry.json() == final
+        assert client.get(path).json()["summary"] == final["summary"]
+        reserve.assert_not_called()
+        settle.assert_not_called()
+        record.assert_not_called()
+    assert_completed_turns(postgres, body, 1)
+
+
+@pytest.mark.runtime_db
+@pytest.mark.parametrize("committed", [False, True])
+def test_unconfirmed_read_looks_up_the_original_submission_without_resending(
+    postgres, monkeypatch, committed
+):
+    submit = Intake.submit
+    attempts = []
+    read = AsyncMock(wraps=demo.read_schedule)
+
+    async def lose_reply(self, scope, request_id, request):
+        attempts.append(request_id)
+        if committed:
+            await submit(self, scope, request_id, request)
+        raise Rejected(503, "SUBMIT_UNCONFIRMED")
+
+    monkeypatch.setattr(Intake, "submit", lose_reply)
+    monkeypatch.setattr(demo, "read_schedule", read)
+    with local_client() as client:
+        body = prepare_read(client)
+        response = client.post(SUBMIT, json=body)
+        if committed:
+            assert response.status_code == 202
+            run_id = response.json()["run_id"]
+            assert read_status(client, body) == {"state": "accepted", "run_id": run_id}
+            wait_for_run(client, "/runs/" + run_id, "completed", timeout=10)
+            assert client.post(SUBMIT, json=body).raise_for_status().json()["run_id"] == run_id
+        else:
+            assert response.status_code == 503 and read_status(client, body) == UNKNOWN
+            original = set(client.app_state["runs"])
+            assert client.post(SUBMIT, json=body).status_code == 503
+            assert read_status(client, body) == UNKNOWN
+            assert set(client.app_state["runs"]) <= original
+    assert attempts == [UUID(body["request_id"])]
+    assert read.await_count == int(committed)
+    if committed:
+        assert_completed_turns(postgres, body, 1)
+    else:
+        assert not turns(postgres)
+
+
+@pytest.mark.runtime_db
+def test_lost_read_commit_and_lookup_recover_only_the_original_failed_run(postgres, monkeypatch):
+    submit = Intake.submit
+    read = AsyncMock(wraps=demo.read_schedule)
+
+    async def lose_reply(self, scope, request_id, request):
+        await submit(self, scope, request_id, request)
+        raise Rejected(503, "SUBMIT_UNCONFIRMED")
+
+    monkeypatch.setattr(demo, "read_schedule", read)
+    with local_client() as client:
+        body = prepare_read(client)
+        with monkeypatch.context() as loss:
+            loss.setattr(Intake, "submit", lose_reply)
+            loss.setattr(
+                Intake, "request_status", AsyncMock(side_effect=Rejected(503, "LOOKUP_UNAVAILABLE"))
+            )
+            assert client.post(SUBMIT, json=body).status_code == 503
+            assert read_status(client, body) == UNKNOWN
+        status = read_status(client, body)
+        assert status["state"] == "accepted"
+        path = "/runs/" + status["run_id"]
+        wait_for_run(client, path, "failed", timeout=10)
+        assert read_status(client, body) == status
+        assert client.post(SUBMIT, json=body).status_code == 503
+    assert len(turns(postgres)) == 1
+    read.assert_not_awaited()
+
+
+@pytest.mark.runtime_db
+def test_unsubmitted_read_receipts_are_erased_by_owner_and_expiry(postgres, reopen, proxy):
+    with shared_client(proxy) as client:
+        removed = prepare_read(client, headers=web())
+        expired = prepare_read(client, headers=web("dev2"))
+        kept = prepare_read(client, headers=web("dev2"))
+
+    async def prune():
+        async with reopen() as storage:
+            async with storage.store.conn.connection() as conn, conn.transaction():
+                assert await erase_turns(conn, scope_for("basic", "dev1"))
+                await conn.execute(
+                    """UPDATE runtime.rt_receipt SET issued_at=clock_timestamp()-interval '2 hours',
+                       expires_at=clock_timestamp()-interval '1 minute' WHERE key_id=%s""",
+                    (expired["request_id"],),
+                )
+            await _Jobs(storage.store.conn, Registry()).prune_turns()
+
+    asyncio.run(prune())
+    keys = {str(row[0]) for row in postgres.execute("SELECT key_id FROM runtime.rt_receipt")}
+    assert keys == {kept["request_id"]} and removed["request_id"] not in keys
+    assert not turns(postgres)
 
 
 @pytest.mark.runtime_db
@@ -395,12 +670,15 @@ def test_android_socket_rejects_other_accounts_platforms_and_command_negotiation
                 pytest.fail("허용되지 않은 Android 구독입니다.")
         with pytest.raises(WebSocketDisconnect), connect(client, ANDROID_SOCKET + "?q=1", auth):
             pytest.fail("질의 문자열을 허용했습니다.")
-        with connect(client, ANDROID_SOCKET, auth) as socket:
-            hello = socket.receive_json()
-            assert hello["features"] == ["android.timeline"] and not hello["feature_negotiation"]
-            socket.send_json({"type": "client.features", "features": ["playground.commands"]})
-            assert socket.receive_json()["code"] == "subscription_unavailable"
-            assert socket.receive()["type"] == "websocket.close"
+        for features in (["playground.commands"], ["playground.commands", "playground.details"]):
+            with connect(client, ANDROID_SOCKET, auth) as socket:
+                hello = socket.receive_json()
+                assert (
+                    hello["features"] == ["android.timeline"] and not hello["feature_negotiation"]
+                )
+                socket.send_json({"type": "client.features", "features": features})
+                assert socket.receive_json()["code"] == "subscription_unavailable"
+                assert socket.receive()["type"] == "websocket.close"
 
 
 @pytest.mark.runtime_db
@@ -444,6 +722,7 @@ def test_android_subscription_only_observes_original_key_and_resumes_same_run(
         with connect(client, ANDROID_SOCKET, auth) as socket:
             ids, sync = subscribe_app(socket)
             assert sync["view"] == {"status": "waiting_clarification"}
+            assert "timeline" not in sync
             socket.send_json(
                 {
                     "type": "command",

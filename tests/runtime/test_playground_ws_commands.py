@@ -22,11 +22,13 @@ from .run_helpers import Bank, call, new_scope, script, until, use
 from .test_playground_websocket import SESSION, SHARED, connect, result, start, unsubscribe
 
 
-def negotiate(socket):
+def negotiate(socket, *, details=False):
     hello = socket.receive_json()
     assert hello["type"] == "hello" and hello["feature_negotiation"] is True
     assert hello["features"] == ["playground.timeline"]
     features = ["playground.commands"]
+    if details:
+        features.append("playground.details")
     socket.send_json({"type": "client.features", "features": features})
     reply = socket.receive_json()
     assert reply["type"] == "features.accepted" and reply["features"] == features
@@ -40,10 +42,14 @@ def subscribe(socket, run_id, features_id):
     return ids, socket.receive_json()
 
 
-def session(socket, view):
-    ids, sync = subscribe(socket, view["run_id"], negotiate(socket))
+def session(socket, view, *, details=False):
+    ids, sync = subscribe(socket, view["run_id"], negotiate(socket, details=details))
     assert sync["type"] == "sync" and sync["through"] == 0 and sync["revision"] == 1
     assert ids.items() <= sync.items() and sync["view"]["status"] == view["status"]
+    if details:
+        assert sync["timeline"]["view"] == view
+    else:
+        assert "timeline" not in sync
     if view["status"].startswith("waiting_"):
         socket.send_json({"type": "applied", **ids, "seq": 0})
     return ids
@@ -77,14 +83,15 @@ def expect(socket, ids, request, verdict):
         }
 
 
-def test_feature_grant_is_bound_to_connection_and_owner(proxy):
+@pytest.mark.parametrize("details", [False, True])
+def test_feature_grant_is_bound_to_connection_and_owner(proxy, details):
     with shared_client(proxy) as client:
         path, view, _ = start(client, headers=web())
         with connect(client, SHARED, web()) as first:
-            grant = negotiate(first)
+            grant = negotiate(first, details=details)
             for user in ("dev1", "dev2"):
                 with connect(client, SHARED, web(user)) as other:
-                    other_grant = negotiate(other)
+                    other_grant = negotiate(other, details=details)
                     assert other_grant != grant
                     # 타인의 실행에 유효한 기능 ID를 제시해도 구독은 열리지 않는다.
                     feature_id = grant if user == "dev1" else other_grant
@@ -96,6 +103,103 @@ def test_feature_grant_is_bound_to_connection_and_owner(proxy):
                     }
                     assert other.receive()["type"] == "websocket.close"
         assert client.get(path, headers=web()).json() == view
+
+
+@pytest.mark.parametrize("route", ["/runs", "/runs/read"])
+def test_details_streams_the_public_view_and_each_trace_once(client, route):
+    path, view, _ = start(client, route)
+    run_id = view["run_id"]
+    first = client.get(path + "/timeline").raise_for_status().json()
+    with connect(client) as socket, connect(client) as legacy:
+        ids, sync = subscribe(socket, run_id, negotiate(socket, details=True))
+        assert sync["type"] == "sync" and sync["through"] == 0
+        assert sync["timeline"] == first and first["events"]
+        events = list(first["events"])
+        socket.send_json({"type": "applied", **ids, "seq": 0})
+        # 같은 실행을 동시에 구독하더라도 상세 본문은 협상한 연결에서만 받는다.
+        other = session(legacy, view)
+        question = sync["timeline"]["view"]["clarification"]
+        answer = command(
+            "answer",
+            question_id=question["question_id"],
+            option_id=next(
+                o["id"] for o in question["preview"]["options"] if "화요일" in o["label"]
+            ),
+        )
+        expect(socket, ids, answer, "accepted")
+        for seq in range(1, 65):
+            frame = socket.receive_json()
+            assert frame["type"] == "event" and frame["seq"] == seq
+            assert ids.items() <= frame.items() and frame["revision"] == 1
+            detail = frame["timeline"]
+            assert detail["view"]["run_id"] == run_id
+            events.extend(detail["events"])
+            socket.send_json({"type": "applied", **ids, "seq": seq})
+            if frame["kind"] == "result":
+                assert frame["data"]["status"] == "completed"
+                assert socket.receive()["type"] == "websocket.close"
+                break
+        else:
+            pytest.fail("상세 결과가 없습니다.")
+        result(legacy, other, "completed")
+    final = client.get(path + "/timeline").raise_for_status().json()
+    assert events == final["events"] and len(events) > len(first["events"])
+    assert detail["view"] == final["view"] == stream_result(client.get(path + "/events").text)
+    assert detail["view"]["message"] and detail["view"]["summary"]["tool_calls"] == 1
+    with connect(client) as restored:
+        current, snapshot = subscribe(restored, run_id, negotiate(restored, details=True))
+        assert snapshot["type"] == "sync" and snapshot["timeline"] == final
+        restored.send_json({"type": "applied", **current, "seq": 0})
+        assert restored.receive()["type"] == "websocket.close"
+    assert len(client.app_state["runs"]) == 1
+
+
+def test_detail_requires_first_screen_before_commands_and_bounds_unapplied_views(
+    client, monkeypatch
+):
+    from app.websocket_v1 import playground
+
+    monkeypatch.setattr(playground, "WINDOW", 1)
+    path, view, _ = start(client)
+    run_id = view["run_id"]
+    with connect(client) as socket:
+        ids, sync = subscribe(socket, run_id, negotiate(socket, details=True))
+        assert sync["timeline"]["view"] == view
+        socket.send_json(ids | command("cancel"))
+        assert socket.receive_json()["code"] == "subscription_unavailable"
+        assert socket.receive()["type"] == "websocket.close"
+    assert client.get(path).json() == view
+    with connect(client) as socket:
+        ids, sync = subscribe(socket, run_id, negotiate(socket, details=True))
+        assert sync["timeline"]["events"]
+        client.portal.call(client.app_state["runs"][UUID(run_id)].changed.set)
+        assert client.post(path + "/cancel").status_code == 200
+        socket.send_json({"type": "applied", **ids, "seq": 0})
+        final = socket.receive_json()
+        assert final["kind"] == "result" and final["seq"] == 1
+        assert final["timeline"]["view"] == client.get(path).json()
+        assert final["timeline"]["view"]["status"] == "cancelled"
+        trace = sync["timeline"]["events"] + final["timeline"]["events"]
+        assert trace == client.get(path + "/timeline").json()["events"]
+        socket.send_json({"type": "applied", **ids, "seq": 1})
+        assert socket.receive()["type"] == "websocket.close"
+
+
+def test_detail_grant_requires_commands_and_excludes_logged_out_viewers(proxy, engine):
+    with shared_client(proxy) as client:
+        login(client, issue(client))
+        path, view, _ = start(client, headers=SESSION)
+        with connect(client, SHARED, SESSION) as socket:
+            assert socket.receive_json()["type"] == "hello"
+            socket.send_json({"type": "client.features", "features": ["playground.details"]})
+            assert socket.receive_json()["code"] == "subscription_unavailable"
+            assert socket.receive()["type"] == "websocket.close"
+        with connect(client, SHARED, SESSION) as socket:
+            session(socket, view, details=True)
+            assert client.post("/logout", headers=SESSION).status_code == 204
+            client.portal.call(client.app_state["runs"][UUID(view["run_id"])].changed.set)
+            assert socket.receive()["type"] == "websocket.close"
+        assert client.get(path + "/timeline").status_code == 401
 
 
 def test_command_id_cannot_cancel_another_run_or_reveal_other_receipts(client):
@@ -243,6 +347,14 @@ def test_in_flight_text_answer_excludes_http_until_storage_confirms(client, monk
             assert started.wait(5)
             other = {"question_id": question_id, "text": "월요일"}
             assert client.post(path + "/answer", json=other).status_code == 409
+            with connect(client) as viewer:
+                _, error = subscribe(viewer, view["run_id"], negotiate(viewer, details=True))
+                assert error == {
+                    "type": "error",
+                    "code": "subscription_unavailable",
+                    "retryable": False,
+                }
+                assert viewer.receive()["type"] == "websocket.close"
             assert not run.lookups
         finally:
             client.portal.call(release.set)

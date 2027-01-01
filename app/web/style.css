@@ -69,10 +69,13 @@ p,small { color:var(--muted); word-break:keep-all }
 .budget-alert { margin-top:8px; padding:9px 12px; border-radius:9px; background:#fff5e6; color:#884109; font-size:13px; line-height:1.55 }
 .answer-model { padding:3px 8px; border-radius:7px; background:#eef1f7; color:#394866; font-weight:600 }
 .failed,#hint.error { color:#c43247 }
-#commandTransport:checked + span { color:#b7233a }
-#transportLabel + .loop-options { width:auto; flex:1; font-size:12px }
-#transportLabel + .loop-options label { flex:1 0 auto }
+#commandTransport:checked + span,#detailTransport:checked + span { color:#b7233a }
+.loop-bar:has(#transportLabel) { container-type:inline-size }
+#transportLabel + .loop-options { width:auto; flex:1; flex-wrap:wrap; font-size:12px }
 #transportLabel + .loop-options span { padding-inline:5px; justify-content:center; white-space:nowrap }
+@container (width < 360px) {
+  #transportLabel + .loop-options label { flex-basis:50% }
+}
 footer { padding:14px 0 22px; text-align:center }
 .run-options { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr)); gap:6px 24px; margin-bottom:10px }
 .loop-bar,.loop-options,.loop-options span { display:flex; align-items:center }
@@ -185,6 +188,9 @@ dialog .toolbar { height:62px; padding:0 24px; position:sticky; top:0; z-index:1
 #detail .memories details p { margin:0; padding:12px 0 14px; border-top:1px solid var(--line); color:#596174 }
 .consent-actions { display:flex; flex-wrap:wrap; gap:8px }
 .consent-actions button { min-height:44px; min-width:120px }
+.record-consent { font-size:14px; word-break:keep-all; overflow-wrap:anywhere }
+#detail .record-consent [role=status] { margin:6px 0 12px; font-weight:600; scroll-margin-top:72px }
+.record-consent .consent-actions button { flex:1; height:auto; padding:8px 12px }
 .memories ul { list-style:none; margin:0; padding:0 }
 .memories li { align-items:flex-start; justify-content:space-between; gap:16px; padding:14px 0; border-top:1px solid var(--line); font-weight:400 }
 .memories li div { min-width:0 }

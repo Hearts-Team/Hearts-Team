@@ -39,6 +39,7 @@ def subscribe(socket, run_id, **options):
 def snapshot(socket, run_id, status, **options):
     ids, sync = subscribe(socket, run_id, **options)
     assert sync["type"] == "sync" and sync["mode"] == "snapshot"
+    assert "timeline" not in sync
     assert sync["through"] == 0 and sync["view"] == {"status": status}
     assert ids.items() <= sync.items()
     socket.send_json({"type": "applied", **ids, "seq": 0})
@@ -56,6 +57,7 @@ def result(socket, ids, status):
     for seq in range(1, 65):
         update = socket.receive_json()
         assert update["type"] == "event" and update["seq"] == seq
+        assert "timeline" not in update
         assert ids.items() <= update.items()
         socket.send_json({"type": "applied", **ids, "seq": seq})
         if update["kind"] == "result":

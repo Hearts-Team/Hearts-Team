@@ -135,6 +135,7 @@ from .mobile import MobileSession
 from .previews import RunPreviews
 from .proposal_source import ResolvedProblem
 from .queued_turn import QueueUnavailable
+from .read_intake import is_read_key
 from .routing import calculate, greeting_reply
 from .state import GoalStep, Mode, RunProgress
 from .trace import RunTrace
@@ -930,11 +931,14 @@ class Run:
             )
             if self.queued and not restoring:
                 # 같은 최초 접수에는 같은 키를 쓴다. 승인·답변은 각기 새로 저장하는 턴이다.
-                self._turn_key = (
-                    uuid4()
-                    if self.accepted
-                    else uuid5(NAMESPACE_URL, f"hearts.playground.turn.v1/{self.request_id}")
-                )
+                if self.accepted:
+                    self._turn_key = uuid4()
+                elif self.request_id and is_read_key(self.request_id):
+                    self._turn_key = self.request_id
+                else:
+                    self._turn_key = uuid5(
+                        NAMESPACE_URL, f"hearts.playground.turn.v1/{self.request_id}"
+                    )
             tracker = self.trace.usage or UsageTracker(log=self.trace.log)
             tracker.routes = self.routes
             tracker.record = self.recorder

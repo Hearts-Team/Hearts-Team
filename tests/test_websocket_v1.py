@@ -154,6 +154,22 @@ def test_direction_schema_and_lossless_messages(sender, opposite, frames):
         rejects(opposite, frame)
 
 
+def test_playground_timeline_is_scoped_and_ordered_inside_a_server_frame():
+    view = {"run_id": RUN, "status": "running", "message": None}
+    first = {"run_id": RUN, "event_type": "task_started", "sequence": 1}
+    trace = {"view": view, "events": [first]}
+    sync = dict(SYNC, view={"status": "running"}, timeline=trace)
+    round_trip("server", sync)
+    rejects("app", sync)
+    for invalid in (
+        dict(trace, view=dict(view, run_id=TARGET)),
+        dict(trace, events=[dict(first, run_id=TARGET)]),
+        dict(trace, events=[first, first]),
+        dict(trace, events=[dict(first, sequence=True)]),
+    ):
+        rejects("server", dict(sync, timeline=invalid))
+
+
 @pytest.mark.parametrize(
     "payload",
     [

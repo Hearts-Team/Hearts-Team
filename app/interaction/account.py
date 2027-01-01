@@ -184,6 +184,8 @@ async def delete_account(request: Request, x_confirm_deletion: Literal["delete"]
             # 진행 중인 메일 판단도 멈춘다. 읽는 스레드의 잠금을 기다릴 수 있어 이벤트 루프 밖에서 부른다.
             await asyncio.to_thread(mail.forget, scope)
         request.state.storage.activities.recent.pop(scope, None)
+        if request.state.storage.turns is not None:
+            request.state.storage.turns.reads.forget(scope)
         for subject, ref in list(request.state.storage.unconfirmed):
             if subject == scope:
                 request.state.storage.forget_unconfirmed(scope, ref)
