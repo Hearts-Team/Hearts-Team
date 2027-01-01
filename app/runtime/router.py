@@ -338,6 +338,12 @@ class StartRun(BaseModel):
         description="사용자가 이 기기에서 현재 위치 사용을 허용했으면 true입니다. 좌표는 넣지 않습니다. "
         "필요할 때만 location_request로 요청합니다.",
     )
+    can_show_map: bool = Field(
+        default=False,
+        strict=True,
+        description="앱이 결과의 nearby_map을 지도로 그릴 수 있으면 true입니다. "
+        "보내지 않으면 장소를 글과 링크로만 안내합니다.",
+    )
     mode: Mode = Field(
         default_factory=default_mode,
         description="생략하면 서버 설정을 따릅니다. GET /config에서 default_mode를 확인하세요.",
@@ -1038,6 +1044,7 @@ async def begin_run(
         previous_visit=previous_visit,
         chat_round=chat_round,
         location=body.location,
+        can_show_map=body.can_show_map,
     )
     if chat_round and body.request_id and chat_reply_hash is not None:
         # 제안 수락 기록을 저장하기 전에 연결이 끊겨도 재전송을 새 질문에 적용하지 않는다.

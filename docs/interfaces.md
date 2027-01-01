@@ -1034,6 +1034,7 @@ ElevenLabs에 보내는 텍스트는 최종 답변의 문장으로 한정합니�
 서버에 `KAKAO_REST_API_KEY`가 있으면 `GET /config`의 `location_requests`가 true이고 `tools`에 `find_nearby_places`와 `show_on_map`이 있습니다. 모델은 정해진 낱말이 아니라 사용자가 갈 곳을 고르거나 위치를 알아야 하는 상황인지를 보고 두 도구를 고릅니다. `find_nearby_places`는 거리순으로 이름, 주소, 직선거리와 카카오맵 링크를 찾습니다. 1km 안에 없으면 3km, 10km로 넓혀 찾고, 사용자가 거리를 말했으면 그 안에서만 찾습니다. `show_on_map`은 이름을 아는 장소를 지도에 보여 주며 기기 위치를 요청하지 않습니다. 이름이 같은 다른 곳이 있으면 그 주소를, 일부만 조회하지 못했으면 그 이름을 모델에 알립니다. 평점과 영업시간은 없습니다. 규격은 [LocationRequest, LocationReply와 NearbyMap](../app/contracts/location.py)입니다.
 
 1. 사용자가 앱에서 현재 위치 사용을 허용했으면 `POST /runs`에 `"location": true`를 넣습니다. 좌표는 넣지 않습니다. `location_requests`가 없는 서버는 이 필드를 422로 거절하므로 먼저 확인합니다.
+   지도를 그릴 수 있는 앱은 `"can_show_map": true`도 함께 넣습니다. 이 값이 없으면 `show_on_map`과 `nearby_map` 없이 장소의 이름, 주소와 링크로 답합니다. iOS와 웹은 아직 보내지 않습니다.
 2. 사용자가 “강남역 근처 카페”처럼 장소를 말하면 기기 위치를 요청하지 않습니다. 장소가 없고 위치 사용을 허용했으면 SSE로 `location_request`를 보내고 실행 조회에도 같은 `request_id`와 `expires_at`을 표시합니다. 실행 상태는 `running`입니다.
 3. 앱은 20초 안에 `POST /runs/{run_id}/location`으로 답합니다. 거부했거나 읽지 못했으면 `request_id`만 보냅니다.
 4. 완료된 실행의 결과에 `nearby_map`이 있으면 앱이 지도를 그립니다. 답변에 이름이 나온 장소를 가까운 순서로 최대 5곳 보냅니다. 이름이 하나도 없으면 가까운 5곳입니다. `show_on_map`으로 고른 장소는 모두 보내고 `distance_m`은 null입니다. `show_on_map`을 다시 부르면 나중에 고른 장소만 보냅니다.
