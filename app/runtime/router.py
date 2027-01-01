@@ -480,21 +480,27 @@ async def request_status(body: RequestLookup, request: Request) -> Status:
     """서버가 발급한 요청 ID만 조회합니다. 확인 불가는 미접수나 재실행 허가를 뜻하지 않습니다."""
     if request.query_params:
         raise HTTPException(422, "요청 형식을 확인하세요.")
+    if is_read_key(body.request_id) and request.url.path != "/runs/status":
+        return Status(state="unknown_outcome")
+    return await _lookup_request_status(body.request_id, request)
+
+
+async def _lookup_request_status(request_id: UUID, request: Request) -> Status:
     # 과거 실행의 request_id는 접수 근거가 아니다. 기존 Run을 열거나 다시 생성하지 않는다.
     intake = getattr(request.app.state, "runtime_intake", None)
     try:
-        if is_read_key(body.request_id):
+        if is_read_key(request_id):
             turns = request.state.storage.turns
-            if request.url.path != "/runs/status" or turns is None:
+            if turns is None:
                 return Status(state="unknown_outcome")
             return await turns.reads.status(
-                body.request_id,
+                request_id,
                 request.state.scope,
                 getattr(request.state, "usage_key_id", None),
                 request.state.runs,
             )
         if isinstance(intake, Intake):
-            return await intake.request_status(request.state.scope, body.request_id)
+            return await intake.request_status(request.state.scope, request_id)
         return Status(state="unknown_outcome")
     except Rejected as error:
         if error.status == 403:
@@ -644,10 +650,11 @@ async def submit_read(body: SubmitRead, request: Request) -> RunView:
         raise HTTPException(409, "원래 발급한 요청을 확인할 수 없습니다.") from None
     if read.admitted.done():
         # 이미 종료된 첫 제출은 영수증과 원 실행이 모두 있을 때만 다시 보여 준다.
-        status = await request_status(RequestLookup(request_id=body.request_id), request)
-        if read.admitted.result() is None or status.state != "accepted":
-            raise HTTPException(503, "7a 접수 여부를 확인하지 못했습니다. 원 요청을 조회하세요.")
-        return await accepted_view(await get_run(request, status.run_id))
+        if read.admitted.result() is not None:
+            status = await _lookup_request_status(body.request_id, request)
+            if status.state == "accepted" and status.run_id is not None:
+                return await accepted_view(await get_run(request, status.run_id))
+        raise HTTPException(503, "7a 접수 여부를 확인하지 못했습니다. 원 요청을 조회하세요.")
     view = await begin_run(
         StartRun(message=body.message, mode=body.mode, request_id=body.request_id),
         request,

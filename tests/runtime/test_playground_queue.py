@@ -291,7 +291,26 @@ def test_read_receipt_requires_original_scope_and_login_key(postgres, proxy, eng
             assert client.post(SUBMIT, json=body, headers=headers).status_code == 409
         login(client, first)
         assert read_status(client, body, headers=origin) == {"state": "accepted", "run_id": run_id}
-        assert client.post(SUBMIT, json=body, headers=origin).raise_for_status().json() == final
+        # 같은 키로 인증해도 개발자 API는 웹 전용 영수증을 조회할 수 없다.
+        with monkeypatch.context() as patch:
+            lookup = AsyncMock()
+            patch.setattr(client.app_state["storage"].turns.reads, "status", lookup)
+            api = client.post(
+                "/api/runs/status",
+                json={"request_id": body["request_id"]},
+                headers={"X-API-Key": first["api_key"]},
+            )
+            assert api.raise_for_status().json() == UNKNOWN
+            lookup.assert_not_awaited()
+            for error, code in (
+                (Rejected(403, "FORBIDDEN"), 403),
+                (Rejected(503, "LOOKUP_UNAVAILABLE"), 503),
+                (TimeoutError(), 503),
+            ):
+                lookup.side_effect = error
+                assert client.post(SUBMIT, json=body, headers=origin).status_code == code
+        retry = client.post(SUBMIT, json=body, headers=origin)
+        assert retry.status_code == 202 and retry.json() == final
         assert client.get(path).json()["summary"] == final["summary"]
         reserve.assert_not_called()
         settle.assert_not_called()
