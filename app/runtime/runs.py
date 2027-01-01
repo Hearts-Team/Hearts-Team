@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal
-from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
+from uuid import UUID, uuid4
 from weakref import WeakKeyDictionary
 
 from pydantic import BaseModel, Field, model_serializer, model_validator
@@ -146,7 +146,7 @@ from .graph import MEMORY_FAILED, AgentRuntime, CheckExpired, model_failure
 from .mobile import MobileSession
 from .previews import RunPreviews
 from .proposal_source import ResolvedProblem
-from .queued_turn import QueueUnavailable
+from .queued_turn import QueueUnavailable, first_turn_key, queued_origins
 from .read_intake import is_read_key
 from .routing import calculate, greeting_reply
 from .state import GoalStep, Mode, RunProgress
@@ -836,10 +836,16 @@ class Run:
         run = cls.__new__(cls)
         run._setup(record.run_id, record.task, record.mode, record.voice_character, phone, storage)
         run.request_id = record.request_id
+        if not record.check and record.request_id and is_read_key(record.request_id):
+            raise ValueError("메모리 전용 조회는 복원할 수 없습니다.")
         if record.resume_input and (not record.worker_turn or record.waiting):
             raise ValueError("잘못된 7a 후속 접수입니다.")
-        if record.decision_7c and record.worker_turn is None:
-            raise ValueError("7c 판단에는 원래 7a 실행이 필요합니다.")
+        if not record.worker_turn and (record.decision_7c or record.queued_previous):
+            raise ValueError("원래 7a 턴을 확인할 수 없습니다.")
+        if (record.worker_claim or record.worker_operation or record.worker_outcome) and (
+            not record.worker_turn or record.waiting
+        ):
+            raise ValueError("외부 작업의 실행권과 대기 상태가 일치하지 않습니다.")
         if record.worker_turn is not None:
             if (
                 record.check
@@ -950,14 +956,7 @@ class Run:
             )
             if self.queued and not restoring:
                 # 같은 최초 접수에는 같은 키를 쓴다. 승인·답변은 각기 새로 저장하는 턴이다.
-                if self.accepted:
-                    self._turn_key = uuid4()
-                elif self.request_id and is_read_key(self.request_id):
-                    self._turn_key = self.request_id
-                else:
-                    self._turn_key = uuid5(
-                        NAMESPACE_URL, f"hearts.playground.turn.v1/{self.request_id}"
-                    )
+                self._turn_key = uuid4() if self.accepted else first_turn_key(self.request_id)
             tracker = self.trace.usage or UsageTracker(log=self.trace.log)
             tracker.routes = self.routes
             tracker.record = self.recorder
@@ -1714,8 +1713,7 @@ class Run:
                 else:
                     await self._write_run(marker)
             except WaitConflict:
-                self.expired = True
-                self.changed.set()
+                self._lose_turn()
                 return
             except Exception as exc:
                 stored = await self._stored(marker)
@@ -1724,8 +1722,7 @@ class Run:
                     try:
                         await self._end_lease.check()
                     except WaitConflict:
-                        self.expired = True
-                        self.changed.set()
+                        self._lose_turn()
                         return
                 if not stored:
                     if isinstance(exc, (CheckConflict, CheckCorrupt)) and stored is False:
@@ -2332,6 +2329,15 @@ class Run:
         else:
             await self._complete(report.result)
 
+    def _lose_turn(self) -> None:
+        # 만료된 객체가 메모리에서 밀려나도 원 행이 남아 있는 동안은 새 접수를 막는다.
+        if self.queued and self.request_id and not self.read_loop:
+            key = (self.task.scope, str(first_turn_key(self.request_id)))
+            self.storage.isolate_request(key, {str(self.id)})
+        self.expired = True
+        self.waiting = False
+        self.changed.set()
+
     async def _execute(self) -> None:
         try:
             if self._incoming or self._resume_input:
@@ -2391,9 +2397,7 @@ class Run:
                 await self._drive(load_file_tools, tracker)
         except WaitConflict:
             # 다른 대기나 이미 종료된 실행을 이전 결정 또는 실패 결과로 덮어쓰지 않는다.
-            self.expired = True
-            self.waiting = False
-            self.changed.set()
+            self._lose_turn()
         except QueueUnavailable:
             if (
                 not self.suspending
@@ -2630,6 +2634,18 @@ class Run:
             self.changed.set()
 
     async def _drive(self, load_file_tools: bool, tracker: UsageTracker) -> None:
+        lease = active_turn.get()
+        if self.queued:
+            if not lease:
+                raise WaitConflict
+            lease.require(
+                lease.run_id == self.id
+                and lease.key == self._turn_key
+                and lease.work.scope == self.task.scope
+                and self._turn_task is asyncio.current_task()
+            )
+        elif lease or self._turn_key is not None:
+            raise WaitConflict
         # Worker는 빈 Context로 시작한다. 이 실행의 모델 경로·비용 원장만 연결한다.
         with using(tracker):
             if self.read_loop:
@@ -2843,7 +2859,7 @@ class Run:
                 memory=memory,
                 files=self._file_input,
                 checkpointer=TurnSaver(self.storage.saver, lease)
-                if (lease := active_turn.get()) and lease.pool
+                if lease and lease.pool
                 else self.storage.saver,
                 allow_clarification=True,
                 check_selection=self.check.selection if self.check else None,
@@ -3821,6 +3837,72 @@ async def _restore_proposal(run: Run, checks: "CheckRequests", read_by: float) -
     return True
 
 
+def _initial_turn(value: str) -> str | None:
+    # 최초 접수 키만 UUIDv5이다. 승인·답변을 받은 뒤 만든 UUIDv4는 요청 키가 아니다.
+    try:
+        key = UUID(str(value))
+    except ValueError:
+        return None
+    return str(key) if key.version == 5 else None
+
+
+async def _restore_owners(
+    storage: Storage, items: dict
+) -> tuple[dict[str, tuple[Scope, str]], set[str]]:
+    """예약 전에 같은 요청의 모든 행을 묶는다. 손상된 행도 식별할 수 있으면 포함한다."""
+    keys = {}
+    scopes = {}
+    requests: dict[tuple[Scope, str], set[str]] = {}
+    candidates = []
+    conflicts = set()
+    for row, item in items.items():
+        value = item.value
+        if not isinstance(value, dict) or value.get("check") is not None or "closed_check" in value:
+            continue
+        try:
+            scope = Scope.model_validate(value["task"]["scope"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        first = None
+        if request_id := value.get("request_id"):
+            try:
+                first = str(first_turn_key(UUID(str(request_id))))
+            except ValueError:
+                pass  # 요청 ID가 손상돼도 공개 실행 ID 대조는 계속한다.
+        if first:
+            keys[row] = (scope, first)
+            requests.setdefault(keys[row], set()).add(row)
+        turn = value.get("worker_turn")
+        if turn and (initial := _initial_turn(turn)) and initial != first:
+            # 정산 전에는 공개 실행 ID가 큐에 없다. 원 턴과 요청 ID 양쪽을 보호한다.
+            requests.setdefault((scope, initial), set()).add(row)
+            conflicts.add(row)
+        if isinstance(storage.store, RuntimeStore) and (not first or first != turn):
+            # 요청 ID가 없어도 큐의 결과에 남은 공개 실행 ID로 원 경로를 확인할 수 있다.
+            scopes[row] = scope
+            candidates.append(
+                {
+                    "run_id": row,
+                    "owner": scope.model_dump(mode="json"),
+                    "first_key": first,
+                    "created_at": item.created_at.isoformat(),
+                }
+            )
+
+    if candidates:
+        for row, source_key in await queued_origins(storage.store.conn, candidates):
+            if row in keys and items[row].value.get("worker_turn"):
+                if source_key == keys[row][1] or not _initial_turn(source_key):
+                    continue
+            requests.setdefault((scopes[row], source_key), set()).add(row)
+            conflicts.add(row)
+    for key, rows in requests.items():
+        if len(rows) > 1 or conflicts.intersection(rows):
+            storage.isolate_request(key, rows)
+            conflicts.update(rows)
+    return keys, conflicts
+
+
 async def restore_runs(
     storage: Storage, phone: PhoneService | None, *, checks: "CheckRequests | None" = None
 ) -> dict[UUID, Run]:
@@ -3836,7 +3918,11 @@ async def restore_runs(
             break
         offset += len(page)
 
+    keys, conflicts = await _restore_owners(storage, items)
+
     def isolate(run_id: UUID, value):
+        if (key := keys.get(str(run_id))) and key not in storage.isolated:
+            storage.isolate_request(key, {str(run_id)})
         if checks and isinstance(value, dict) and ("check" in value or "closed_check" in value):
             checks.quarantine(run_id, value)
         RunLog(run_id, run_id).event("checkpoint", "stopped")
@@ -3850,7 +3936,12 @@ async def restore_runs(
             if str(run_id) != item.key:
                 raise ValueError
         except (ValueError, TypeError, AttributeError):
+            if (key := keys.get(item.key)) and key not in storage.isolated:
+                storage.isolate_request(key, {item.key})
             logger.warning("실행 ID 형식 오류로 복원에서 제외했습니다.")
+            continue
+        if item.key in conflicts:
+            isolate(run_id, item.value)
             continue
         try:
             record = decode_run_entry(item.key, item.value, item.updated_at)
@@ -3873,12 +3964,9 @@ async def restore_runs(
             continue
         try:
             run = Run.from_record(record, None if record.check else phone, storage)
-            if (
-                run.queued
-                and not run.waiting
-                and storage.turns
-                and isinstance(storage.store, RuntimeStore)
-            ):
+            if run.queued and not (storage.turns and isinstance(storage.store, RuntimeStore)):
+                raise ValueError("원래 7a 대기열을 사용할 수 없습니다.")
+            if run.queued and not run.waiting:
                 match = record.resume_input and await recover_turn(
                     storage.store.conn, record.task.scope, item.value
                 )

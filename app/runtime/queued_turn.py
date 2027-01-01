@@ -9,8 +9,9 @@ import logging
 from collections.abc import Awaitable, Callable
 from contextvars import Context
 from dataclasses import dataclass, field
-from uuid import UUID, uuid4
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
+from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
 
 from app.contracts import Scope
@@ -41,6 +42,38 @@ _NAME = "playground.turn"
 _VERSION = 1
 _KEY = f"{_NAME}@{_VERSION}"
 _FULL = {"USER_LIMIT", "QUEUE_FULL"}
+
+
+def first_turn_key(request_id: UUID) -> UUID:
+    if is_read_key(request_id):
+        return request_id
+    return uuid5(NAMESPACE_URL, f"hearts.playground.turn.v1/{request_id}")
+
+
+async def queued_origins(
+    pool: AsyncConnectionPool, candidates: list[dict]
+) -> list[tuple[str, str]]:
+    """기동 시 직접 실행으로 보이는 행 중 원래 7a였던 실행을 한 번에 확인한다."""
+    if not candidates:
+        return []
+    async with pool.connection() as conn:
+        # 7a를 사용한 적이 없는 DB에는 큐 테이블을 만들지 않는다.
+        table = await conn.execute("SELECT to_regclass('runtime.rt_task') AS name")
+        if (await table.fetchone())["name"] is None:
+            return []
+        # 최초 턴 정산 전이면 공개 ID가 없다. 종료된 다른 실행의 키 재사용은 구분한다.
+        rows = await conn.execute(
+            """SELECT c.run_id, t.source_key FROM jsonb_to_recordset(%s)
+                   AS c(run_id text, owner jsonb, first_key text, created_at timestamptz)
+               JOIN runtime.rt_task t ON t.owner=c.owner
+               JOIN runtime.rt_run r USING(task_id)
+               WHERE t.producer='direct' AND t.handler=%s
+                 AND (r.result_id::text=c.run_id OR
+                      (t.source_key=c.first_key AND
+                       (r.state<>'ended' OR t.created_at>=c.created_at)))""",
+            (Jsonb(candidates), _KEY),
+        )
+        return [(row["run_id"], row["source_key"]) for row in await rows.fetchall()]
 
 
 class QueueUnavailable(RuntimeError):

@@ -105,7 +105,7 @@ from .dashboard import DashboardFilter, Review, aggregate, review_record
 from .file_tools import NO_TEXT
 from .queue.commands import Rejected
 from .queue.receipts import Intake, Status
-from .queued_turn import QueueFull, QueueUnavailable, TurnQueue
+from .queued_turn import QueueFull, QueueUnavailable, TurnQueue, first_turn_key
 from .read_intake import ReadAdmission, is_read_key
 from .run_records import RecordConsent, RecordFilter, RunRecords
 from .runs import AnswerSaveError, Mode, Run, RunView, restore_runs, run_capacity
@@ -800,10 +800,24 @@ async def begin_run(
     if checks and len(runs) + checks.pending_count >= MAX_RUNS:
         await checks.expire_decisions()
 
+    storage = request.state.storage
+    key = (request.state.scope, str(first_turn_key(body.request_id))) if body.request_id else None
+    if key in storage.isolated:
+        try:
+            released = await storage.release_deleted(key)
+        except (DatabaseError, PoolTimeout, TimeoutError):
+            raise HTTPException(503, "원 실행 경로를 확인할 수 없습니다.") from None
+        # 원 행이 사라진 격리 건만 정리한다. 일반 만료·완료 응답은 기존 정책을 따른다.
+        for run_id, run in list(runs.items()):
+            if str(run_id) in released and run.expired and run.task.scope == request.state.scope:
+                runs.pop(run_id)
+
     def accepted_before() -> Run | None:
         """같은 요청으로 이미 접수한 실행. 재전송은 실행 자리를 추가로 쓰지 않는다."""
         if body.request_id is None:
             return None
+        if key in storage.isolated:
+            raise HTTPException(503, "원 실행 경로를 확인할 수 없습니다.")
         if read_admission and (
             request.state.storage.turns.reads.entries.get(body.request_id) is not read_admission
             or not read_admission.current(
@@ -812,7 +826,7 @@ async def begin_run(
         ):
             raise HTTPException(409, "원래 발급한 요청을 확인할 수 없습니다.")
         # 저장 응답과 직후 조회를 모두 잃으면 실행 객체가 없어도 첫 선택은 유지한다.
-        pending = request.state.storage.unconfirmed.get((request.state.scope, body.request_id))
+        pending = storage.unconfirmed.get((request.state.scope, body.request_id))
         if pending:
             identity = (
                 queue_identity(
@@ -904,7 +918,6 @@ async def begin_run(
     if run is not None:
         return await accepted_view(await get_run(request, run.id))
     # 위의 마지막 조회부터 등록까지 양보하지 않는다.
-    storage = request.state.storage
     gateway_routes = None
     if llm_gateway is not None:
         # 기존 실행을 찾은 뒤 새 접수에만 현재 설정을 적용한다. 실패해도 실행 자리를 쓰지 않는다.

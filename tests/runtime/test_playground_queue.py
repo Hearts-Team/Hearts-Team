@@ -74,6 +74,10 @@ def request(message="월요일 일정", **options):
     }
 
 
+def direct(body):
+    return {k: value for k, value in body.items() if k != "runtime"}
+
+
 def begin(client, body):
     reply = client.post(QUEUE, json=body)
     assert reply.status_code == 202
@@ -1079,6 +1083,65 @@ def test_android_queue_reuses_the_original_run_and_sse_after_config_change(
 
 
 @pytest.mark.runtime_db
+def test_android_rollback_keeps_both_original_waits_and_routes_new_requests(
+    postgres, proxy, engine, monkeypatch, gateway_api, budget_path
+):
+    sent, replies = gateway_api
+    bank = Bank()
+    monkeypatch.setattr(runs.Run, "_tools", lambda self: ([bank.spec()], []))
+    replies.extend(
+        [
+            response(model_call("ask_user", question="어느 요일인가요?", options=[])),
+            response(model_call("pay", amount=3)),
+            response(message("화요일입니다.")),
+            response(message("처리 완료")),
+            response(message("새 요청")),
+        ]
+    )
+    original, queued = android_request(), android_request(message="가상 이체")
+    with shared_client(proxy) as client:
+        auth = ANDROID | {"X-API-Key": issue(client)["api_key"]}
+        first = client.post("/api/runs", headers=auth, json=original).raise_for_status().json()
+        first_path = "/api/runs/" + first["run_id"]
+        question = wait_for_run(client, first_path, "waiting_clarification", headers=auth)
+        assert "runtime" not in question
+
+    monkeypatch.setenv(ANDROID_USER, str(scope_for("api", "dev1").user_id))
+    with shared_client(proxy) as client:
+        second = client.post("/api/runs", headers=auth, json=queued).raise_for_status().json()
+        second_path = "/api/runs/" + second["run_id"]
+        approval = wait_for_run(client, second_path, "waiting_approval", headers=auth, timeout=10)
+        assert approval["runtime"] == "7a" and not bank.sent
+
+    monkeypatch.delenv(ANDROID_USER)
+    with shared_client(proxy) as client:
+        for body, waiting, field in (
+            (original, question, "clarification"),
+            (queued, approval, "approval"),
+        ):
+            retry = client.post("/api/runs", headers=auth, json=body).raise_for_status().json()
+            assert retry["run_id"] == waiting["run_id"] and retry[field] == waiting[field]
+            assert retry.get("runtime") == waiting.get("runtime")
+        answer = {"question_id": question["clarification"]["question_id"], "text": "화요일"}
+        assert client.post(first_path + "/answer", headers=auth, json=answer).status_code == 200
+        assert "runtime" not in wait_for_run(client, first_path, "completed", headers=auth)
+        decision = {"approval_id": approval["approval"]["approval_id"], "approve": True}
+        assert (
+            client.post(second_path + "/decision", headers=auth, json=decision).status_code == 200
+        )
+        final = wait_for_run(client, second_path, "completed", headers=auth, timeout=10)
+        assert final["runtime"] == "7a" and len(bank.sent) == 1
+        new = (
+            client.post("/api/runs", headers=auth, json=android_request()).raise_for_status().json()
+        )
+        assert "runtime" not in new
+        wait_for_run(client, "/api/runs/" + new["run_id"], "completed", headers=auth)
+    assert len(sent) == 5 and len(bank.sent) == 1
+    assert_completed_turns(postgres, queued, 2)
+    assert {row["result_id"] for row in turns(postgres)} == {UUID(second["run_id"])}
+
+
+@pytest.mark.runtime_db
 def test_enabling_android_queue_does_not_move_a_restored_direct_followup(
     postgres, proxy, engine, monkeypatch, gateway_api, budget_path
 ):
@@ -1396,7 +1459,8 @@ def test_queue_keeps_7c_hybrid_model_and_usage(postgres, gateway_api, budget_pat
 
 
 @pytest.mark.runtime_db
-def test_interrupted_worker_is_not_replayed_on_restart(postgres, monkeypatch):
+@pytest.mark.parametrize("damage", [None, "missing_turn", "changed_request"])
+def test_interrupted_worker_is_not_replayed_on_restart(postgres, monkeypatch, damage):
     entered = Event()
     calls = []
 
@@ -1406,12 +1470,33 @@ def test_interrupted_worker_is_not_replayed_on_restart(postgres, monkeypatch):
         await asyncio.wait_for(asyncio.Future(), timeout=10)
 
     monkeypatch.setattr(DemoModel, "ainvoke", block)
+    body = request()
+    changed = request(body["message"])
     with local_client() as client:
-        path = begin(client, request())
+        path = begin(client, body)
         assert entered.wait(5)
+        run_id = path.split("/")[-1]
+        if damage:
+            value = resume_snapshot(postgres, run_id)["value"]
+            if damage == "missing_turn":
+                del value["worker_turn"]
+            else:
+                value["request_id"] = changed["request_id"]
+            client.portal.call(client.app_state["storage"].store.aput, RUNS, run_id, value)
     with local_client() as client:
-        failed = wait_for_run(client, path, "failed")
-        assert failed["runtime"] == "7a" and "다시 실행하지 않았습니다" in failed["message"]
+        if damage:
+            assert turns(postgres)[0]["result_id"] is None
+            assert UUID(run_id) not in client.app_state["runs"]
+            assert client.post("/runs", json=direct(body)).status_code == 503
+            assert client.post(QUEUE, json=body).status_code == 503
+            if damage == "changed_request":
+                assert client.post("/runs", json=direct(changed)).status_code == 503
+                assert client.post(QUEUE, json=changed).status_code == 503
+            client.portal.call(client.app_state["storage"].store.adelete, RUNS, run_id)
+            client.portal.call(client.app_state["storage"].saver.adelete_thread, run_id)
+        else:
+            failed = wait_for_run(client, path, "failed")
+            assert failed["runtime"] == "7a" and "다시 실행하지 않았습니다" in failed["message"]
     assert calls == [1]
     assert len(turns(postgres)) == 1
 
@@ -1446,6 +1531,79 @@ def test_cancel_waiting_turn_before_dispatch(postgres, monkeypatch):
         assert client.post(path + "/cancel").raise_for_status().json()["status"] == "cancelled"
     (ended,) = turns(postgres)
     assert ended["state"] == "ended" and ended["entry_id"] is None
+
+
+@pytest.mark.runtime_db
+@pytest.mark.parametrize("winner", ["direct", "7a"])
+def test_competing_starts_and_duplicate_approval_have_one_owner(postgres, monkeypatch, winner):
+    body = request("가상 이체")
+    bank = Bank()
+    model = script([call(amount=3)], "처리 완료")
+    use(monkeypatch, model, bank.spec())
+    paused, release = Event(), Event()
+    entries = []
+    drive = runs.Run._drive
+
+    async def observe(run, *args):
+        lease = active_turn.get()
+        entries.append((run.id, lease.work.ticket.claim_id if lease else None))
+        return await drive(run, *args)
+
+    monkeypatch.setattr(runs.Run, "_drive", observe)
+    with local_client() as client:
+        # 큐 준비 중 직접 실행이 등록되거나, 7a 등록 직후 첫 저장이 지연되는 순서.
+        if winner == "direct":
+            prepare = queued_turn.TurnQueue.prepare
+
+            async def pause(queue, scope):
+                await prepare(queue, scope)
+                paused.set()
+                await until(release.is_set)
+
+            monkeypatch.setattr(queued_turn.TurnQueue, "prepare", pause)
+        else:
+            store = type(client.app_state["storage"].store)
+            put = store.aput
+
+            async def pause_write(self, namespace, key, value, **kwargs):
+                if namespace == RUNS and value.get("request_id") == body["request_id"]:
+                    paused.set()
+                    await until(release.is_set)
+                return await put(self, namespace, key, value, **kwargs)
+
+            monkeypatch.setattr(store, "aput", pause_write)
+
+        with ThreadPoolExecutor(2) as pool:
+            pending = pool.submit(client.post, QUEUE, json=body)
+            try:
+                assert paused.wait(10)
+                normal = client.post("/runs", json=direct(body))
+            finally:
+                release.set()
+            queued = pending.result()
+            accepted, refused = (normal, queued) if winner == "direct" else (queued, normal)
+            assert accepted.status_code == 202 and refused.status_code == 409
+            run_id = accepted.json()["run_id"]
+            path = "/runs/" + run_id
+            waiting = wait_for_run(client, path, "waiting_approval", timeout=10)
+            assert waiting.get("runtime") == (None if winner == "direct" else "7a")
+            data = {"approval_id": waiting["approval"]["approval_id"], "approve": True}
+            decisions = [pool.submit(client.post, path + "/decision", json=data) for _ in range(2)]
+            assert sorted(job.result().status_code for job in decisions) == [200, 409]
+        wait_for_run(client, path, "completed", timeout=10)
+        replay = (
+            client.post("/runs", json=direct(body))
+            if winner == "direct"
+            else client.post(QUEUE, json=body)
+        )
+        assert replay.json()["run_id"] == run_id
+    assert len(bank.sent) == 1 and model.ainvoke.await_count == 2
+    assert [entry[0] for entry in entries] == [UUID(run_id)] * 2
+    if winner == "direct":
+        assert all(ticket is None for _, ticket in entries) and not turns(postgres)
+    else:
+        assert len({ticket for _, ticket in entries if ticket}) == 2
+        assert_completed_turns(postgres, body, 2)
 
 
 @pytest.mark.runtime_db
@@ -1643,6 +1801,80 @@ def resume_snapshot(postgres, run_id):
 
 
 @pytest.mark.runtime_db
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "duplicate",
+        "missing_turn",
+        "invalid_turn",
+        "missing_request",
+        "missing_both",
+        "missing_source",
+    ],
+)
+def test_restore_isolates_ambiguous_paths_before_approval_or_resubmission(
+    postgres, monkeypatch, damage
+):
+    body = request("가상 이체")
+    bank = Bank()
+    drafts = [[call(amount=3)]]
+    if damage == "duplicate":
+        drafts.append([call(amount=4)])
+    model = script(*drafts, "다른 요청", "정리 후 새 요청")
+    use(monkeypatch, model, bank.spec())
+    held = {}
+    with local_client() as client:
+        if damage == "duplicate":
+            normal = client.post("/runs", json=direct(body)).raise_for_status().json()
+            original = "/runs/" + normal["run_id"]
+            held[original] = wait_for_run(client, original, "waiting_approval")["approval"]
+        queued = request(body["message"]) if damage == "duplicate" else body
+        path = begin(client, queued)
+        held[path] = wait_for_run(client, path, "waiting_approval", timeout=10)["approval"]
+        run_id = path.rsplit("/", 1)[1]
+        run = client.app_state["runs"][UUID(run_id)]
+        client.portal.call(until, lambda: run.worker.done())
+        value = resume_snapshot(postgres, run_id)["value"]
+        if damage == "duplicate":
+            value["request_id"] = body["request_id"]
+        elif damage == "invalid_turn":
+            value["worker_turn"] = "broken"
+        if damage in ("missing_turn", "missing_both"):
+            del value["worker_turn"]
+        if damage in ("missing_request", "missing_both"):
+            del value["request_id"]
+        if damage == "missing_source":
+            del value["task"]["source"]
+        client.portal.call(client.app_state["storage"].store.aput, RUNS, run_id, value)
+    assert_completed_turns(postgres, body, 1)
+    before = {url.split("/")[-1]: resume_snapshot(postgres, url.split("/")[-1]) for url in held}
+    with local_client() as client:
+        for url, approval in held.items():
+            assert UUID(url.split("/")[-1]) not in client.app_state["runs"]
+            data = {"approval_id": approval["approval_id"], "approve": True}
+            assert client.post(url + "/decision", json=data).status_code == 404
+        assert client.post("/runs", json=direct(body)).status_code == 503
+        assert client.post(QUEUE, json=body).status_code == 503
+        if damage == "duplicate":
+            assert client.post("/runs", json=direct(queued)).status_code == 503
+            assert client.post(QUEUE, json=queued).status_code == 503
+        assert not bank.sent and model.ainvoke.await_count == len(held)
+        assert {key: resume_snapshot(postgres, key) for key in before} == before
+        other = client.post("/runs", json=direct(request())).raise_for_status().json()
+        wait_for_run(client, "/runs/" + other["run_id"], "completed")
+        storage = client.app_state["storage"]
+        for key in before:
+            assert client.post("/runs", json=direct(body)).status_code == 503
+            client.portal.call(storage.store.adelete, RUNS, key)
+            client.portal.call(storage.saver.adelete_thread, key)
+        fresh = client.post("/runs", json=direct(body)).raise_for_status().json()
+        assert fresh["run_id"] not in before
+        wait_for_run(client, "/runs/" + fresh["run_id"], "completed")
+    assert not bank.sent and model.ainvoke.await_count == len(held) + 2
+    assert_completed_turns(postgres, body, 1)
+
+
+@pytest.mark.runtime_db
 def test_queued_question_expires_after_worker_released(postgres, monkeypatch):
     model = script([question()])
     use(monkeypatch, model)
@@ -1696,7 +1928,8 @@ def test_retry_terminal_save_holds_original_worker(postgres, monkeypatch, lost_a
 
 
 @pytest.mark.runtime_db
-def test_dispatcher_loss_does_not_replace_active_run_with_failure(postgres, monkeypatch):
+@pytest.mark.parametrize("evicted", [False, True])
+def test_dispatcher_loss_does_not_replace_active_run_with_failure(postgres, monkeypatch, evicted):
     entered, offline = Event(), Event()
 
     async def block(*args, **kwargs):
@@ -1710,7 +1943,8 @@ def test_dispatcher_loss_does_not_replace_active_run_with_failure(postgres, monk
     monkeypatch.setattr(DemoModel, "ainvoke", block)
     monkeypatch.setattr(queued_turn.TurnQueue, "_wait", unavailable)
     with local_client() as client:
-        path = begin(client, request())
+        body = request()
+        path = begin(client, body)
         run_id = path.rsplit("/", 1)[1]
         run = client.app_state["runs"][UUID(run_id)]
         assert entered.wait(5)
@@ -1718,6 +1952,18 @@ def test_dispatcher_loss_does_not_replace_active_run_with_failure(postgres, monk
         offline.set()
         client.portal.call(until, lambda: run.worker.done())
         assert run.expired and not run.result
+        if evicted:
+            client.app_state["runs"].pop(run.id)
+        assert client.post("/runs", json=direct(body)).status_code == 503
+        assert client.post(QUEUE, json=body).status_code == 503
+        if not evicted:
+            assert resume_snapshot(postgres, run_id) == original
+            client.portal.call(client.app_state["storage"].store.adelete, RUNS, run_id)
+            use(monkeypatch, script("새 요청"))
+            new = client.post("/runs", json=direct(body)).raise_for_status().json()
+            assert new["run_id"] != run_id
+            wait_for_run(client, "/runs/" + new["run_id"], "completed")
+            return
     saved = resume_snapshot(postgres, run_id)
     assert saved and original
     assert all(saved[k] == original[k] for k in ("value", "updated_at", "expires_at", "queue_id"))
