@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
@@ -55,7 +56,7 @@ from app.core.config import (
     OpenAIConfigError,
     bedrock_preset,
 )
-from app.core.logging import RunLog
+from app.core.logging import PhaseResult, RunLog
 from app.core.quota import QuotaSubject
 from app.core.throttling import failure_code
 from app.core.usage import UsageTracker, active_usage, using
@@ -1040,7 +1041,7 @@ class Run:
             await self._stop()
         return False
 
-    async def _can_resume(self) -> bool:
+    async def _can_resume(self, deadline: asyncio.Timeout | None = None) -> bool:
         # 복원 목록에 담은 뒤 실행 자리를 기다리던 사이에도 만료될 수 있다.
         # 저장부터 하면 보관 기한이 연장되므로 먼저 유효성을 확인한다.
         while (valid := await self.retained()) is None:
@@ -1053,12 +1054,19 @@ class Run:
                 self._saved.set_result(False)
             self._release(self._slot)
             await asyncio.sleep(ANSWER_RECHECK_SECONDS)
-            await self._reacquire()
+            await self._reacquire(deadline)
         return valid
 
-    async def _reacquire(self) -> None:
+    def _slot_wait(self, slot: asyncio.Event, result: PhaseResult):
+        # 이미 배정된 자리와 실행 시작 전의 대기는 재확보 지연 표본에서 제외한다.
+        if slot.is_set() or self.trace is None:
+            return nullcontext()
+        return self.trace.log.phase("slot_reacquire_wait", result=result)
+
+    async def _reacquire(self, deadline: asyncio.Timeout | None = None) -> None:
         self._slot = run_capacity().reserve()
-        await self._slot.wait()
+        with self._slot_wait(self._slot, PhaseResult(deadline=deadline)):
+            await self._slot.wait()
 
     async def _wait_for_result(self, signal: Awaitable[bool]) -> bool:
         """외부 결과를 기다리는 동안 활성 실행 자리를 반납한다."""
@@ -1085,10 +1093,14 @@ class Run:
         slot = self._slot = run_capacity().reserve()
         acquired = False
         try:
-            async with asyncio.timeout_at(deadline):
-                await slot.wait()
-            acquired = loop.time() < deadline and self.now() < until
-            return acquired
+            result = PhaseResult()
+            with self._slot_wait(slot, result):
+                async with asyncio.timeout_at(deadline):
+                    await slot.wait()
+                acquired = loop.time() < deadline and self.now() < until
+                if not acquired:
+                    result.status, result.error_code = "failed", "TIMEOUT"
+                return acquired
         except TimeoutError:
             return False
         finally:
@@ -2065,9 +2077,9 @@ class Run:
         """승인 전의 자리 대기와 재확인도 원래 확인 기한 안에서만 허용한다."""
         if self._slot is None and self.now() < until:
             try:
-                async with asyncio.timeout((until - self.now()).total_seconds()):
-                    await self._reacquire()
-                    if not await self._can_resume():
+                async with asyncio.timeout((until - self.now()).total_seconds()) as deadline:
+                    await self._reacquire(deadline)
+                    if not await self._can_resume(deadline):
                         return False
             except TimeoutError:
                 await self.expire_unsent()

@@ -590,7 +590,7 @@ def assert_phone_event(client, path, expected, report):
     ],
 )
 def test_finished_call_and_business_outcome_are_independent(
-    client, monkeypatch, fake, reported, expected
+    client, monkeypatch, fake, reported, expected, run_logs
 ):
     model, path, call, (headers, report) = approved_run(client, monkeypatch)
     report["outcome"] = reported
@@ -603,6 +603,8 @@ def test_finished_call_and_business_outcome_are_independent(
     assert result["data"]["summary"] == report["summary"]
     assert client.get(call).json()["result"] == report
     assert_phone_event(client, path, expected, report)
+    # 업무 결과가 UNKNOWN이어도 최종 보고를 받았다면 추가 대기는 없다.
+    assert not any(e["stage"] == "phone_result_wait" for e in run_logs())
 
 
 @pytest.mark.parametrize(
@@ -871,6 +873,17 @@ def test_phone_without_report_is_not_success(
     else:
         assert call["error"] is None
     assert model.ainvoke.await_count == 2 and len(fake.dials) == 1
+
+
+def test_no_result_wait_without_callback(client, monkeypatch, fake, run_logs):
+    monkeypatch.setattr(client.app.state.phone.client, "settings", KatSettings("fake"))
+    model, path, approval = start_phone_run(client, monkeypatch)
+    fake.state = "COMPLETED"
+    decide_run(client, path, approval, True).raise_for_status()
+    wait_run(client, path, "partial_failed")
+    assert phone_result(model)["outcome"] == "unknown"
+    assert len(fake.dials) == 1 and not fake.tools
+    assert not any(e["stage"] == "phone_result_wait" for e in run_logs())
 
 
 def test_late_report_survives_capacity_and_restart(client, monkeypatch, fake):
@@ -1293,7 +1306,7 @@ def wait_for_report(client, path):
     pytest.fail("보고 대기 상태에 진입하지 않았습니다.")
 
 
-def test_late_phone_report_resumes_original_task(client, monkeypatch, fake):
+def test_late_phone_report_resumes_original_task(client, monkeypatch, fake, run_logs):
     monkeypatch.setattr(phone, "RESULT_GRACE_SECONDS", 0)
     model, path, call, (headers, report) = approved_run(client, monkeypatch)
     fake.state = "COMPLETED"
@@ -1305,3 +1318,10 @@ def test_late_phone_report_resumes_original_task(client, monkeypatch, fake):
     assert phone_result(model)["outcome"] == "succeeded"
     assert model.ainvoke.await_count == 2 and len(fake.dials) == 1
     assert [row["outcome"] for row in view["result_preview"]["fields"]] == ["succeeded"]
+    records = [e for e in run_logs() if e["run_id"] == view["run_id"]]
+    begin, end = [e for e in records if e["stage"] == "phone_result_wait"]
+    assert (begin["status"], end["status"]) == ("started", "completed")
+    assert begin["call_id"] == end["call_id"]
+    assert end["duration_ms"] >= 0
+    tools = [e for e in records if e["stage"] == "tool" and e.get("tool_name") == "make_phone_call"]
+    assert tools[1]["sequence"] < begin["sequence"] < end["sequence"] < tools[2]["sequence"]

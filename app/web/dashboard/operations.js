@@ -220,7 +220,7 @@ function performance(report) {
         ]),
     ) +
       note(
-        "자체 시간은 하위 호출을 뺀 시간입니다. 지연 시간은 정상 처리된 호출 기준이며 실패만 기록하는 단계의 전체 호출 수는 알 수 없습니다.",
+        "자체 시간은 하위 호출을 뺀 시간입니다. 전화 결과 대기와 기기 응답 대기는 실행 시간에 포함하고 별도 단계로 집계합니다. 지연 시간은 정상 처리된 호출 기준이며 실패만 기록하는 단계의 전체 호출 수는 알 수 없습니다.",
       ),
   );
   const details = steps
@@ -335,7 +335,10 @@ function tools(report) {
   const blocks = [
     [
       "웹 탐색과 외부 작업",
-      (s) => ["plan", "action", "verify", "phone_dial", "speech", "public_select"].includes(s.step),
+      (s) =>
+        ["plan", "action", "verify", "phone_dial", "phone_result_wait", "device_response_wait",
+          "search_api_wait", "public_api_wait", "calendar_api_wait", "slot_reacquire_wait",
+          "speech", "public_select"].includes(s.step),
     ],
     ["기억과 선제 알림", (s) => ["Memory", "Proactivity"].includes(s.area) || s.step === "collect"],
   ];
@@ -644,11 +647,11 @@ const noSteps = note("선택한 기간에 기록된 서버 단계가 없습니�
 
 // Group measured steps only. The ledger has no task IDs for distinct counts per group.
 function workArea({ step, area }) {
-  if (/^llm\.(shopping|mobile_.*)$/.test(step)) return "기기 조작·상품 비교";
-  if (["plan", "action", "verify", "tool.browser_use", "tool.web_search", "llm.browser_plan"].includes(step))
+  if (step === "device_response_wait" || /^llm\.(shopping|mobile_.*)$/.test(step)) return "기기 조작·상품 비교";
+  if (["plan", "action", "verify", "tool.browser_use", "tool.web_search", "search_api_wait", "llm.browser_plan"].includes(step))
     return "웹 탐색·검색";
   if (
-    ["phone_dial", "speech", "llm.phone_draft", "tool.make_phone_call"].includes(step) ||
+    ["phone_dial", "phone_result_wait", "speech", "llm.phone_draft", "tool.make_phone_call"].includes(step) ||
     /booking|venue/.test(step)
   )
     return "전화·예약";

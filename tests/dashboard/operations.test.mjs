@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { diagnosticList } from "../../app/web/dashboard/cloud.js";
-import { modelCatalog, workMatrix } from "../../app/web/dashboard/operations.js";
+import { diagnosticLabel } from "../../app/web/dashboard/trace.js";
+import { modelCatalog, operations, workMatrix } from "../../app/web/dashboard/operations.js";
 
 const interval = { start_date: "2026-12-31", end_date: "2027-01-02", persistent: true };
 function step(name, extra = {}) {
@@ -43,6 +44,33 @@ function role(name, cost, extra = {}) {
 }
 const report = (...steps) => ({ ...interval, steps });
 const text = (html) => html.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ");
+
+test("external waits have separate timings, diagnostic labels and work areas", () => {
+  const phone = step("phone_result_wait", { label: "전화 결과 대기", self_total_ms: 300000 });
+  const device = step("device_response_wait", { label: "기기 응답 대기", self_total_ms: 900 });
+  const search = step("search_api_wait", { label: "웹 검색 API 응답 대기", area: "Interaction", self_total_ms: 400 });
+  const lookup = step("public_api_wait", { label: "공공데이터 API 응답 대기", area: "Integration", self_total_ms: 300 });
+  const calendar = step("calendar_api_wait", { label: "캘린더 API 응답 대기", area: "Integration", self_total_ms: 200 });
+  const slot = step("slot_reacquire_wait", { label: "실행 슬롯 재확보 대기", self_total_ms: 100 });
+  const data = report(phone, device, search, lookup, calendar, slot);
+  const times = text(operations("performance", data));
+  assert.match(times, /전화 결과 대기 .*5분 .*기기 응답 대기 .*900ms/);
+  for (const [row, area, other] of [
+    [phone, "전화·예약", device],
+    [device, "기기 조작·상품 비교", phone],
+    [search, "웹 탐색·검색", lookup],
+    [lookup, "연동·조회", search],
+    [calendar, "연동·조회", slot],
+    [slot, "기타 실행 단계", calendar],
+  ]) {
+    assert.ok(times.includes(row.label));
+    assert.ok(text(operations("tools", data)).includes(row.label));
+    assert.equal(diagnosticLabel({ stage: row.step }), row.label);
+    const matrix = workMatrix(data, area);
+    assert.ok(matrix.includes(row.step));
+    assert.ok(!matrix.includes(other.step));
+  }
+});
 
 test("KST calendar keeps missing days and distinguishes unrecorded values from measured zero", () => {
   const html = workMatrix(
