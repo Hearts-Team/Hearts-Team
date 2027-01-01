@@ -669,6 +669,7 @@ iPhone의 [화면 이미지 전송](mobile-use.md#iphone-화면-이미지)은 �
 | `GET /runs/{run_id}` | status, 최종 message, 요약 summary, 가상 일정 입출력 lookups를 반환합니다. 추가 질문은 `waiting_clarification`과 `clarification`에서 확인합니다. 답변 저장 중에는 503을 반환하므로 조회만 재시도합니다. 일반 도구의 승인 대기 중에는 `status`가 `waiting_approval`이고 `approval`에 승인안이 있습니다. [테스트용 예약 승인 표시](notification-contracts.md#앱에-선택지를-표시할-때)는 별도 필드를 사용합니다. |
 | `GET /runs/{run_id}/events` | SSE로 AgentEvent, 공개 검색 진행 상황, 추가 질문 알림, 승인 요청, 요청한 음성 출력을 보내고 마지막에 `result`로 조회 응답을 보냅니다. |
 | `POST /runs/{run_id}/answer` | [추가 질문](#추가-질문)에 답합니다. 실행 소유자가 현재 질문 ID와 답변을 하나만 보냅니다. 답변과 재개 상태의 저장을 확인하면 200, 확인하지 못하면 503을 반환합니다. |
+| `POST /runs/{run_id}/location` | [서버가 요청한 현재 위치](#주변-장소-찾기)를 한 번 보냅니다. 204를 반환합니다. |
 | `POST /runs/{run_id}/decision` | 일반 도구는 `{"approval_id":"…","approve":true}`로 승인하거나 `false`로 거절합니다. 승인 시 도구가 허용한 변경만 `edits`에 담을 수 있습니다. [테스트용 예약 결정](notification-contracts.md#앱에-선택지를-표시할-때)은 승인 시 `option_id`가 필요하며 `edits`를 받지 않습니다. 결정을 [실행 저장소](development.md#실행-상태-저장)에 저장하면 200을 반환합니다. 도구 실행 결과는 별도로 확인합니다. 유효하지 않은 수정이나 선택은 422, 이미 처리했거나 만료된 승인안은 409, 저장을 확인할 수 없으면 503을 반환합니다. 응답이 끊기거나 503을 받으면 실행 상태를 먼저 조회하세요. |
 | `POST /runs/{run_id}/cancel` | 종료 저장을 확인한 뒤 200과 확정된 결과를 반환합니다. 정상 완료가 앞섰다면 기존 결과를 반환합니다. 저장 여부가 불명확하면 503입니다. 같은 실행을 조회하고 필요하면 취소를 다시 요청하세요. 재시작 후 404만으로 취소 성공을 판단할 수 없습니다. |
 | `POST /runs/files`, `DELETE /runs/files/{file_id}` | [채팅에 첨부할 파일](#채팅-첨부)을 올리거나 지웁니다. |
@@ -1027,6 +1028,32 @@ ElevenLabs에 보내는 텍스트는 최종 답변의 문장으로 한정합니�
 ### 공공데이터 조회
 
 [공공 API 도구](public-api-catalog.md)는 활용 승인을 받고 서버가 허용한 서비스 중에서 선택합니다. 페이지를 지원하는 조회는 선택 인자 `page`로 한 페이지씩 요청합니다.
+
+### 주변 장소 찾기
+
+서버에 `KAKAO_REST_API_KEY`가 있으면 `GET /config`의 `location_requests`가 true이고 `tools`에 `find_nearby_places`와 `show_on_map`이 있습니다. 모델은 정해진 낱말이 아니라 사용자가 갈 곳을 고르거나 위치를 알아야 하는 상황인지를 보고 두 도구를 고릅니다. `find_nearby_places`는 거리순으로 이름, 주소, 직선거리와 카카오맵 링크를 찾습니다. 1km 안에 없으면 3km, 10km로 넓혀 찾고, 사용자가 거리를 말했으면 그 안에서만 찾습니다. `show_on_map`은 이름을 아는 장소를 지도에 보여 주며 기기 위치를 요청하지 않습니다. 이름이 같은 다른 곳이 있으면 그 주소를, 일부만 조회하지 못했으면 그 이름을 모델에 알립니다. 평점과 영업시간은 없습니다. 규격은 [LocationRequest, LocationReply와 NearbyMap](../app/contracts/location.py)입니다.
+
+1. 사용자가 앱에서 현재 위치 사용을 허용했으면 `POST /runs`에 `"location": true`를 넣습니다. 좌표는 넣지 않습니다. `location_requests`가 없는 서버는 이 필드를 422로 거절하므로 먼저 확인합니다.
+   지도를 그릴 수 있는 앱은 `"can_show_map": true`도 함께 넣습니다. 이 값이 없으면 `show_on_map`과 `nearby_map` 없이 장소의 이름, 주소와 링크로 답합니다. iOS와 웹은 아직 보내지 않습니다.
+2. 사용자가 “강남역 근처 카페”처럼 장소를 말하면 기기 위치를 요청하지 않습니다. 장소가 없고 위치 사용을 허용했으면 SSE로 `location_request`를 보내고 실행 조회에도 같은 `request_id`와 `expires_at`을 표시합니다. 실행 상태는 `running`입니다.
+3. 앱은 20초 안에 `POST /runs/{run_id}/location`으로 답합니다. 거부했거나 읽지 못했으면 `request_id`만 보냅니다.
+4. 완료된 실행의 결과에 `nearby_map`이 있으면 앱이 지도를 그립니다. 답변에 이름이 나온 장소를 가까운 순서로 최대 5곳 보냅니다. 이름이 하나도 없으면 가까운 5곳입니다. `show_on_map`으로 고른 장소는 모두 보내고 `distance_m`은 null입니다. `show_on_map`을 다시 부르면 나중에 고른 장소만 보냅니다.
+
+```json
+{"request_id":"4b8d3c1e-6a53-4a0e-9b0c-2f6f1f3f7a10","latitude":37.123456,"longitude":127.654321}
+```
+
+```json
+{"nearby_map":{"center":null,"places":[{"name":"가상 카페","latitude":37.124,"longitude":127.654,"address":"가상시 가상로 1","distance_m":60,"url":"https://place.map.kakao.com/1"}]}}
+```
+
+- 위치를 받지 못하거나 허용하지 않은 기기이면 모델이 [추가 질문](#추가-질문)으로 지역을 묻습니다.
+- 한 번에 여러 곳을 찾아도 위치는 한 번만 요청합니다. 추가 질문에 답해 재개했거나 서버가 재시작했으면 다시 요청할 수 있습니다.
+- 이미 받았거나 만료된 요청은 409, 형식 오류는 422입니다. 다시 받은 과거 이벤트에 답해도 409이며 실행에는 영향이 없습니다.
+- `center`는 사용자가 말한 기준 장소입니다. 현재 위치로 찾았으면 null이며 앱이 자기가 보낸 위치를 표시합니다. 서버는 받은 위치를 돌려주지 않습니다.
+- `url`은 카카오맵 장소 페이지입니다. 리뷰, 사진, 길찾기는 이 링크로 엽니다.
+- `nearby_map`은 서버 메모리에만 있습니다. 서버가 재시작하면 글 답변만 남습니다.
+- 현재 위치 좌표는 저장하지 않습니다. 카카오에는 약 100m로 줄여 보내고 거리는 서버가 원래 좌표로 계산합니다. [외부 전송 범위](privacy.md#외부로-보내는-정보)
 
 ### 공용 웹 탐색
 

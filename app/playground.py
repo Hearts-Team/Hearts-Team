@@ -61,10 +61,19 @@ from app.core.server_logging import protect_server_logs
 from app.developer_openapi import SCHEMA_PATH, developer_schema
 from app.developer_openapi import Config as ServerConfig
 from app.integration import gmail_connection, gmail_mail, google_login, social_login
-from app.integration.connectors import schedule
+from app.integration.connectors import kakao_local, schedule
 from app.integration.connectors import search as search_provider
 from app.integration.connectors.kat import RESULT_PATH, KatClient, KatSettings
-from app.interaction import account, agenda, answer_reports, booking, inbox, phone, web_search
+from app.interaction import (
+    account,
+    agenda,
+    answer_reports,
+    booking,
+    inbox,
+    nearby,
+    phone,
+    web_search,
+)
 from app.interaction.booking_partner import Partner
 from app.interaction.computer_use import transport
 from app.interaction.computer_use.agent import WEB_DESCRIPTION
@@ -538,6 +547,9 @@ def install_playground(
         ]
         if search_provider.provider() is not None:
             tools.append({"name": "web_search", "description": web_search.DESCRIPTION})
+        if kakao_local.enabled():
+            tools.append({"name": "find_nearby_places", "description": nearby.DESCRIPTION})
+            tools.append({"name": "show_on_map", "description": nearby.MAP_DESCRIPTION})
         if transport.enabled():
             tools.append({"name": "browser_use", "description": WEB_DESCRIPTION})
         for tool in (ask_user, planner.plan_task):
@@ -565,6 +577,7 @@ def install_playground(
             "runtime_7a": queue_available,
             "runtime_read_receipts": queue_available,
             "continues_runs": True,
+            "location_requests": kakao_local.enabled(),
             "user_id": request.state.scope.user_id,
             "shared": shared,
             "web_session": request.state.web_session,

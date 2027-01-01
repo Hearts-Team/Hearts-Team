@@ -33,6 +33,7 @@ from app.contracts import (
     BookingApprovalView,
     BookingDecision,
     ClarificationAnswer,
+    LocationReply,
     ProposalCheck,
     Scope,
 )
@@ -330,6 +331,18 @@ class StartRun(BaseModel):
         default=None,
         description="사용자가 바로 앞의 답에 이어 말할 때 그 실행의 run_id입니다. "
         "끝난 지 30분이 지났거나 이어 갈 수 없는 실행이면 오류 없이 새 대화로 시작합니다.",
+    )
+    location: bool = Field(
+        default=False,
+        strict=True,
+        description="사용자가 이 기기에서 현재 위치 사용을 허용했으면 true입니다. 좌표는 넣지 않습니다. "
+        "필요할 때만 location_request로 요청합니다.",
+    )
+    can_show_map: bool = Field(
+        default=False,
+        strict=True,
+        description="앱이 결과의 nearby_map을 지도로 그릴 수 있으면 true입니다. "
+        "보내지 않으면 장소를 글과 링크로만 안내합니다.",
     )
     mode: Mode = Field(
         default_factory=default_mode,
@@ -1030,6 +1043,8 @@ async def begin_run(
         previous_run_id=body.previous_run_id,
         previous_visit=previous_visit,
         chat_round=chat_round,
+        location=body.location,
+        can_show_map=body.can_show_map,
     )
     if chat_round and body.request_id and chat_reply_hash is not None:
         # 제안 수락 기록을 저장하기 전에 연결이 끊겨도 재전송을 새 질문에 적용하지 않는다.
@@ -1531,7 +1546,7 @@ async def get_status(
             "headers": BOOKING_HEADERS,
             "description": (
                 "실행 이벤트와 최종 result를 전송합니다. 공개 검색 시 search를, "
-                "추가 질문에는 clarification을, 승인이 필요하면 approval을, "
+                "현재 위치가 필요하면 location_request를, 추가 질문에는 clarification을, 승인이 필요하면 approval을, "
                 "voice 요청 시 sentence, audio, audio_end, audio_error를 추가로 전송합니다."
             ),
             "content": {"text/event-stream": {"schema": {"type": "string"}}},
@@ -1684,6 +1699,22 @@ async def answer_run(
     except AnswerSaveError:
         raise HTTPException(503, ANSWER_UNCONFIRMED) from None
     return run.view(booking_v2=v2)
+
+
+@router.post(
+    "/{run_id}/location",
+    status_code=204,
+    summary="요청받은 현재 위치 한 번 보내기",
+    description=(
+        "실행 조회나 이벤트의 location_request에 있는 request_id로 한 번만 보냅니다. "
+        "거부했거나 읽지 못했으면 위도와 경도를 모두 생략합니다. 좌표는 저장하지 않습니다."
+    ),
+    responses={**NOT_FOUND, 409: {"description": "이미 받았거나 만료된 위치 요청"}},
+)
+async def send_location(body: LocationReply, run: ConversationRun) -> Response:
+    if not run.submit_location(body):
+        raise HTTPException(409, "현재 기다리는 위치 요청이 아닙니다.")
+    return Response(status_code=204)
 
 
 @router.post(
