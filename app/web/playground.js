@@ -1099,8 +1099,6 @@ function confirmEnd(run, result) {
 
 function finish(run, result, applied) {
   if (current !== run || !busy) return;
-  if (result.run_id) forgetRun(result.run_id);
-  if (result.status === "completed" && run.loop === "default") answered = run.id;
   clearTimeout(run.refreshTimer);
   clearTimeout(run.endTimer);
   if (run.stopHint) transportNotice.textContent = "";
@@ -1108,11 +1106,9 @@ function finish(run, result, applied) {
     if (run.pendingCard) run.pendingCard.inert = false;
     transportNotice.textContent = applied ? "" : "최종 결과를 표시했습니다. 마지막 실행 기록은 일부 누락될 수 있습니다.";
   }
-  run.result = result;
   run.closePreview?.();
   run.closePreview = null;
   run.search?.remove();
-  busy = false;
   showPreviews(run, result);
   run.answer.textContent = result.message;
   run.answer.classList.add(result.status);
@@ -1129,6 +1125,11 @@ function finish(run, result, applied) {
     $("#lookups").hidden = false;
     $("#lookups pre").textContent = JSON.stringify(result.lookups, null, 2);
   }
+  // 화면을 완성하기 전에는 진행 중인 실행을 유지해 수신 오류 시 복구할 수 있게 한다.
+  if (result.run_id) forgetRun(result.run_id);
+  if (result.status === "completed" && run.loop === "default") answered = run.id;
+  run.result = result;
+  busy = false;
   $("#json").disabled = !run.path;
   updateControls();
   showHint();
@@ -1235,13 +1236,42 @@ function subscribeWebSocket(run) {
     }
   }
 
+  // 카드 ID를 기억하거나 결과를 표시하기 전에 화면에서 순회할 중첩 데이터부터 확인한다.
+  function displayable(view) {
+    const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
+    const rows = items => Array.isArray(items) && items.every(object);
+    const {summary, approval, clarification} = view;
+    if (!rows(view.sources ?? []) || !rows(view.lookups ?? [])) return false;
+    if (summary != null && (!object(summary) || !rows(summary.budget_alerts ?? []))) return false;
+    const usage = summary?.bedrock;
+    if (usage != null && (!Number.isSafeInteger(usage.total_requests) || !rows(usage.models))) return false;
+    const previews = [view.task_preview, view.progress_preview, view.result_preview,
+      approval?.preview, clarification?.preview];
+    if (previews.some(card => card != null && (!object(card) || !rows(card.fields ?? [])))) return false;
+    if (approval != null) {
+      if (!approval.approval_id || !approval.action?.tool_name || !object(approval.action.arguments)) return false;
+      if (approval.recovery_reason && approval.preview && !rows(approval.preview.fields)) return false;
+      const inputs = approval.preview?.inputs ?? [];
+      if (!rows(inputs) || inputs.some(field => !field.key || !Number.isInteger(field.max_length) ||
+          field.max_length < 1 || field.max_length > 4000)) return false;
+    }
+    if (clarification != null) {
+      const card = clarification.preview;
+      if (!clarification.question_id || !card || (card.notice != null && typeof card.notice !== "string")) return false;
+      if (card.kind === "single_choice") {
+        if (!rows(card.options) || card.options.length < 2 ||
+            card.options.some(option => !option.id || !option.label)) return false;
+      } else if (card.kind !== "text") return false;
+    }
+    return true;
+  }
+
   function matchesDetails(frame, view) {
+    if (!displayable(view)) return false;
     const terminal = !activeStatuses.includes(view.status);
     if (terminal !== ended || (terminal && typeof view.message !== "string")) return false;
     if (view.summary?.run_id != null && view.summary.run_id !== run.id) return false;
-    if (view.status === "waiting_clarification") {
-      if (!view.clarification?.question_id || !view.clarification.preview) return false;
-    } else if (view.clarification) return false;
+    if ((view.status === "waiting_clarification") !== !!view.clarification) return false;
     if (view.status === "waiting_approval") {
       if (!view.approval?.approval_id || view.approval.status !== "pending") return false;
     } else if (!terminal && view.approval?.status === "pending") return false;

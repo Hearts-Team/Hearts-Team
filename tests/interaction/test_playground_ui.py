@@ -654,6 +654,8 @@ def test_websocket_command_fallback_never_posts_the_command(websocket, cause, de
         "gap",
         "revision",
         "result_status",
+        "bad_sources",
+        "bad_usage",
     ],
 )
 def test_websocket_details_reject_invalid_frame_before_display_and_resume_sse(websocket, fault):
@@ -686,6 +688,10 @@ def test_websocket_details_reject_invalid_frame_before_display_and_resume_sse(we
             frame["revision"] = 2
         elif fault == "result_status":
             frame["data"]["status"] = "cancelled"
+        elif fault == "bad_sources":
+            final["sources"] = {}
+        elif fault == "bad_usage":
+            final["summary"] = {"bedrock": {}}
     sent = page.evaluate("socket.sent")
     page.evaluate("frame => socket.receive(frame)", frame)
     expect(page.locator("#sseTransport")).to_be_checked()
@@ -697,6 +703,77 @@ def test_websocket_details_reject_invalid_frame_before_display_and_resume_sse(we
     emit(page, "result", {**view, "status": "completed", "message": "이어진 답변"})
     expect(page.locator(".answer")).to_have_text(["이어진 답변"])
     assert requests == [("POST", "/runs")]
+
+
+def test_websocket_details_stalled_after_answer_resumes_without_resubmitting(websocket):
+    from playwright.sync_api import expect
+
+    page, view, _, _, requests = websocket
+    page.clock.install()
+    start_socket(page, details=True)
+    sub = socket_hello(page, details=True)
+    view.update(
+        status="waiting_clarification",
+        clarification={
+            "question_id": "q1",
+            "expires_at": "2030-04-08T12:00:00Z",
+            "preview": {"title": "어느 요일인가요?", "kind": "text", "submit_label": "답변"},
+        },
+    )
+    apply_frame(page, sub, view, events=[])
+    card = page.locator(".clarification-preview")
+    card.get_by_label("추가 질문 답변").fill("월요일")
+    card.get_by_role("button", name="답변").click()
+    answer = sent_command(page, sub, "answer", {"question_id": "q1", "text": "월요일"})
+    page.evaluate("ids => socket.receive({...ids,type:'ack',status:'accepted'})", answer)
+    page.clock.fast_forward(5000)
+    assert requests == [("POST", "/runs")]
+    assert page.evaluate("subscriptions") == []
+    view.update(status="completed", clarification=None, message="이어진 결과")
+    page.clock.fast_forward(6000)
+    expect(page.locator("#sseTransport")).to_be_checked()
+    assert page.evaluate("subscriptions") == ["/runs/r1/events"]
+    emit(page, "result", view)
+    expect(page.locator(".answer")).to_have_text("이어진 결과")
+    assert page.evaluate("socket.sent.filter(f => f.type === 'command').length") == 1
+    assert [path for method, path in requests if method == "POST"] == ["/runs"]
+
+
+@pytest.mark.parametrize("kind", ["approval", "clarification"])
+def test_websocket_details_invalid_card_recovers_same_target_over_sse(websocket, kind):
+    from playwright.sync_api import expect
+
+    page, view, _, _, requests = websocket
+    start_socket(page, details=True)
+    sub = socket_hello(page, details=True)
+    if kind == "approval":
+        card = {"approval_id": "a1", "status": "pending"}
+        missing = {"action": {"tool_name": "move_room", "arguments": {"room": "회의실 1"}}}
+    else:
+        card = {"question_id": "q1", "preview": {"kind": "single_choice", "title": "요일"}}
+        missing = {
+            "preview": {
+                **card["preview"],
+                "submit_label": "답변",
+                "options": [{"id": "mon", "label": "월요일"}, {"id": "tue", "label": "화요일"}],
+            }
+        }
+    card["expires_at"] = "2030-04-08T12:00:00Z"
+    view.update({"status": "waiting_" + kind, kind: card})
+    frame = socket_frame(sub, view, events=[])
+    page.evaluate("frame => socket.receive(frame)", frame)
+    expect(page.locator("#sseTransport")).to_be_checked()
+    selector = page.locator(f".{kind}-preview")
+    expect(selector).to_have_count(0)
+    assert page.evaluate("socket.sent.every(f => f.type !== 'applied')")
+    card.update(missing)
+    emit(page, kind, {"run_id": "r1"})
+    expect(selector).to_have_count(1)
+    if kind == "approval":
+        expect(selector.get_by_role("button", name="거절")).to_be_enabled()
+    else:
+        expect(selector.get_by_role("radio", name="월요일")).to_be_enabled()
+    assert requests == [("POST", "/runs"), ("GET", "/runs/r1")]
 
 
 @pytest.mark.parametrize("cause", ["unknown", "no_response", "stalled_lookup"])
