@@ -135,7 +135,7 @@ def test_pick_plan_with_31_locked_candidates(reopen, record_property):
                     row = await one(
                         cur,
                         "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + PICK,
-                        ("user", queue.registry.keys()),
+                        ("user", queue.registry.keys(), []),
                     )
                     report = row["QUERY PLAN"][0]
                 start = perf_counter()

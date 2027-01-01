@@ -30,6 +30,7 @@ class Intake:
 
     queue: "store.Commands"
     authorize: Authorize
+    new_key: Callable[[], UUID] = uuid4
 
     def require(self, scope, kind, evidence, target, payload=None):
         if self.authorize(scope, kind, evidence, target, payload) is not True:
@@ -59,7 +60,7 @@ class Intake:
                    SELECT %s,%s,%s,%s,%s,'issued',now,LEAST(%s,now+interval '2 hours')
                    FROM (SELECT clock_timestamp() AS now) t WHERE now<%s
                    ON CONFLICT(owner,kind,evidence_id) DO NOTHING""",
-                (*identity, run_id, uuid4(), expires_at, expires_at),
+                (*identity, run_id, self.new_key(), expires_at, expires_at),
             )
             row = await store.one(
                 cur,
