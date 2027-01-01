@@ -21,7 +21,7 @@ from app.contracts import (
     ToolResult,
 )
 from app.contracts.interfaces import StepDriver
-from app.core.logging import RunLog
+from app.core.logging import MOBILE_FAILURE_CODES, RunLog
 from app.core.throttling import failure_code
 from app.core.usage import UsageTracker
 
@@ -199,6 +199,10 @@ class RunTrace:
         elapsed = round((monotonic() - started) * 1000, 3) if started is not None else None
         stage, status = event_type.value.split("_", 1)
         index = fields.get("call_index")
+        # 공개 AgentEvent의 failure_code는 그대로 두고 최종 실패 로그에만 종료 사유를 쓴다.
+        error_code = fields.get("failure_code")
+        if event_type == AgentEventType.TASK_FAILED and self.termination:
+            error_code = MOBILE_FAILURE_CODES.get(self.termination, error_code)
         self.log.event(
             stage,
             status,
@@ -207,7 +211,7 @@ class RunTrace:
             duration_ms=elapsed,
             tool_name=fields.get("tool_name"),
             tool_outcome=fields.get("tool_outcome"),
-            error_code=fields.get("failure_code"),
+            error_code=error_code,
         )
         if self.on_event is None:
             return

@@ -26,7 +26,24 @@ observers: list[Callable[[dict[str, Any], str | None], None]] = []
 SCHEMA = "hearts.run.v1"
 _TOOLS = {"get_schedule", "web_search", "browser_use", "make_phone_call", "update_calendar_event"}
 _MODELS = {OPENAI_MODEL_ID, LUNA_MODEL_ID, *BEDROCK_PRESETS.values(), "apac.amazon.nova-lite-v1:0"}
+# 기기 화면이나 모델 안내 문구를 읽지 않고 서버가 확정한 종료 사유만 분류한다.
+MOBILE_FAILURE_CODES = {
+    ("model", "handoff"): "model_handoff",
+    ("device", "receipt_unknown"): "device_receipt_unknown",
+    ("device", "empty_screen"): "device_empty_screen",
+    ("server", "sensitive_screen"): "server_sensitive_screen",
+    ("server", "unknown_target"): "server_unknown_target",
+    ("server", "wrong_action"): "server_wrong_action",
+    ("server", "repeated_action"): "server_repeated_action",
+    ("server", "validation_failed"): "server_validation_failed",
+    ("server", "handoff"): "server_handoff",
+    ("system", "model_error"): "system_model_error",
+    ("system", "no_decision"): "system_no_decision",
+    ("system", "command_limit"): "system_command_limit",
+    ("system", "time_limit"): "system_time_limit",
+}
 _CODES = {
+    *MOBILE_FAILURE_CODES.values(),
     "BUDGET_EXCEEDED",
     "QUEUE_TIMEOUT",
     "RETRY_EXHAUSTED",

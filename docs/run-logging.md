@@ -149,7 +149,9 @@ Android의 `decision_policy=7c`는 배정을 나타냅니다. 같은 실행의 A
 
 `llm` 로그의 `attempt`는 같은 모델 판단 안의 전송 순번입니다. 예를 들어 첫 전송이 일시적인 429로 끝나면 `attempt=1`, `status=throttled`와 `OPENAI_THROTTLED` 또는 `BEDROCK_THROTTLED`가 남습니다. 상위 대화와 기억 판단은 이 요청을 자동으로 다시 보내지 않습니다. OpenAI의 결제 한도는 `OPENAI_QUOTA`로 구분합니다. 두 경우 모두 조각의 임시 사용량이나 0원을 기록하지 않고 토큰과 비용을 미확인으로 둡니다.
 
-503은 `MODEL_UNAVAILABLE`입니다. [메일·예약 알림](development.md#모델-장애-후-메일-처리)과 [브라우저 행동 계획·미리보기](development.md#브라우저-실행과-진단)에서는 같은 판단의 다음 `attempt`가 없습니다. 새 화면에서 계획하면 별도 `call_id`를 씁니다. [공통 분류](../app/core/throttling.py)에 대응하는 코드가 없는 실패는 `unknown`으로 기록합니다. 제공자의 오류 원문은 저장하지 않습니다.
+503은 `MODEL_UNAVAILABLE`입니다. [메일·예약 알림](development.md#모델-장애-후-메일-처리)과 [브라우저 행동 계획·미리보기](development.md#브라우저-실행과-진단)에서는 같은 판단의 다음 `attempt`가 없습니다. 새 화면에서 계획하면 별도 `call_id`를 씁니다. 제공자의 오류 원문은 저장하지 않습니다.
+
+모바일 탐색의 `task.failed`는 [등록한 종료 주체와 사유](../app/core/logging.py)를 `error_code`로 표시합니다. 예를 들어 `model_handoff`는 모델이 사용자에게 확인을 넘겼다는 뜻입니다. 이 코드만으로 직전 조작의 성공 여부를 판단할 수 없습니다. `device_receipt_unknown`은 기기가 직전 명령의 결과를 미확인으로 보고한 경우이고 `system_time_limit`은 탐색 시간 초과입니다. 등록한 종료 사유가 없으면 기존 [모델 오류 코드](../app/core/throttling.py)를 쓰고 둘 다 없으면 `unknown`을 유지합니다. 새 오류 코드를 허용하는 [호스트 전송기](development.md#공용-서버의-진단-로그-전송)를 API보다 먼저 설치해야 해당 행이 CloudWatch에 전달됩니다.
 
 종료 후 그래프나 종료 표시 삭제에 실패하면 `stage=cleanup`, `status=failed`, `error_code=CLEANUP_FAILED`가 남습니다. 예를 들어 `task.completed → cleanup.failed`는 답변이 완료됐지만 저장소 정리가 남았다는 뜻입니다. 다음 기동 때 종료 표시가 남아 있으면 정리만 다시 시도합니다. 이때도 실패하면 새 `segment_id`로 기록합니다. 종료 표시에는 업무 ID가 없어 재기동 후 정리 로그는 `task_id`에도 `run_id`를 사용합니다. 원래 실행은 `run_id`로 찾으세요.
 
