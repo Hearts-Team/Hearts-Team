@@ -13,6 +13,7 @@ const defaultLoop = $("#defaultLoop");
 const sseTransport = $("#sseTransport");
 const wsTransport = $("#wsTransport");
 const commandTransport = $("#commandTransport");
+const detailTransport = $("#detailTransport");
 const transportNotice = $("#transportNotice");
 const originalPlaceholder = input.placeholder;
 const intro = $("#welcome p");
@@ -177,7 +178,7 @@ function updateControls() {
     phoneActive || !input.value.trim() || (toolsLoop.checked && !!unavailable);
   $("#modeNote").textContent = mode.value === "mock" ? "오프라인" : selectedModel() || "설정 필요";
   $("#openaiKey").hidden = !config || config.shared || mode.value !== "openai";
-  commandTransport.disabled = wsTransport.disabled;
+  commandTransport.disabled = detailTransport.disabled = wsTransport.disabled;
   if (busy && current?.commands && !current.commandsReady) send.disabled = true;
   $("#openaiKey").disabled = busy;
   $("#openaiKey").textContent = config?.openai_model ? "OpenAI 키 변경" : "OpenAI 키 입력";
@@ -578,7 +579,7 @@ const previousRun = storedId(savedRun) || storedId(savedRun, true);
 function rememberRun(run, waiting = false) {
   try {
     sessionStorage.setItem(savedRun, run.id);
-    if (run.webSocket) sessionStorage.setItem(savedTransport, run.commands ? "7b-commands" : "7b");
+    if (run.webSocket) sessionStorage.setItem(savedTransport, run.transport);
     else sessionStorage.removeItem(savedTransport);
     if (waiting) localStorage.setItem(savedRun, run.id);
   } catch { /* 저장소를 사용할 수 없어도 이미 접수한 실행을 계속 구독한다. */ }
@@ -747,8 +748,9 @@ function showQuestion(run, view) {
     note.textContent = "답변을 보내고 있어요…";
     try {
       if (run.commands) {
-        await run.stream.command("answer", body);
-        return check();
+        await run.stream.command("answer", body, () => run.question?.card === card);
+        if (!run.details) await check();
+        return;
       }
       received(await api(run.path + "/answer", {
         method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body),
@@ -870,8 +872,9 @@ function showApproval(run, approval) {
         const intent = edit ? "approve_with_edits" : approved ? "approve" : "reject";
         await run.stream.command("decision", {
           approval_id:body.approval_id, intent, edits:edit ? body.edits : undefined,
-        });
-        return checkDecision();
+        }, active);
+        if (!run.details) await checkDecision();
+        return;
       }
       const next = await api(run.path + "/decision", {
         method:"POST", headers:{"Content-Type":"application/json"},
@@ -1096,8 +1099,6 @@ function confirmEnd(run, result) {
 
 function finish(run, result, applied) {
   if (current !== run || !busy) return;
-  if (result.run_id) forgetRun(result.run_id);
-  if (result.status === "completed" && run.loop === "default") answered = run.id;
   clearTimeout(run.refreshTimer);
   clearTimeout(run.endTimer);
   if (run.stopHint) transportNotice.textContent = "";
@@ -1105,11 +1106,9 @@ function finish(run, result, applied) {
     if (run.pendingCard) run.pendingCard.inert = false;
     transportNotice.textContent = applied ? "" : "최종 결과를 표시했습니다. 마지막 실행 기록은 일부 누락될 수 있습니다.";
   }
-  run.result = result;
   run.closePreview?.();
   run.closePreview = null;
   run.search?.remove();
-  busy = false;
   showPreviews(run, result);
   run.answer.textContent = result.message;
   run.answer.classList.add(result.status);
@@ -1126,6 +1125,11 @@ function finish(run, result, applied) {
     $("#lookups").hidden = false;
     $("#lookups pre").textContent = JSON.stringify(result.lookups, null, 2);
   }
+  // 화면을 완성하기 전에는 진행 중인 실행을 유지해 수신 오류 시 복구할 수 있게 한다.
+  if (result.run_id) forgetRun(result.run_id);
+  if (result.status === "completed" && run.loop === "default") answered = run.id;
+  run.result = result;
+  busy = false;
   $("#json").disabled = !run.path;
   updateControls();
   showHint();
@@ -1143,8 +1147,11 @@ function showLiveView(run, view) {
 commandTransport.onchange = () => {
   transportNotice.textContent = "실행은 HTTP로 시작하고 답변·승인·거절·취소는 WebSocket으로 보냅니다.";
 };
+detailTransport.onchange = () => {
+  transportNotice.textContent = "실행은 HTTP로 시작합니다. 하나의 WebSocket으로 명령을 보내고 상태·실행 추적·결과를 받습니다.";
+};
 
-// 구독 알림과 명령 접수에는 본문이 없다. 카드와 추적은 같은 실행의 공개 화면에서 읽는다.
+// 기본 구독은 알림 뒤 HTTP로 공개 화면을 읽고, 상세 수신은 같은 화면을 알림에서 읽는다.
 function subscribeWebSocket(run) {
   const protocol = "hearts.v1";
   const scheme = location.protocol === "https:" ? "wss://" : "ws://";
@@ -1153,6 +1160,7 @@ function subscribeWebSocket(run) {
   let socket, timer, subscription;
   let sequence = -1, revision = 0, loading = false, ended = false;
   let negotiating = false, appliedRevision = 0;
+  const features = run.details ? ["playground.commands", "playground.details"] : ["playground.commands"];
   const pending = new Map();
   const stream = {
     command,
@@ -1160,7 +1168,7 @@ function subscribeWebSocket(run) {
     close() {
       clearTimeout(timer);
       controller.abort();
-      for (const receipt of pending.values()) receipt("unknown_outcome");
+      for (const request of pending.values()) request.done("unknown_outcome");
       socket?.close();
     },
   };
@@ -1173,6 +1181,7 @@ function subscribeWebSocket(run) {
     const connecting = run.commands && !run.commandsReady;
     run.webSocket = false;
     run.commands = false;
+    run.details = false;
     sseTransport.checked = true;
     if (connecting) updateControls();
     rememberRun(run);
@@ -1183,11 +1192,11 @@ function subscribeWebSocket(run) {
   const validStatus = status => typeof status === "string" && status !== "idle" && Object.hasOwn(statusText, status);
 
   // 접수 결과를 잃어도 같은 명령을 다시 보내지 않는다. 본문 없이 한 번만 확인한다.
-  function command(action, data) {
+  function command(action, data, waiting) {
     return new Promise((resolve, reject) => {
       const command_id = crypto.randomUUID?.() ?? randomUuidFallback();
       let deadline;
-      const receipt = code => {
+      const done = code => {
         clearTimeout(deadline);
         pending.delete(command_id);
         if (!code) return resolve();
@@ -1195,8 +1204,15 @@ function subscribeWebSocket(run) {
         const message = status === 429 ? "실행이 많습니다. 잠시 후 다시 시도하세요." : "입력 내용을 확인해 주세요.";
         reject(Object.assign(new Error(message), {status}));
       };
-      if (!active() || !appliedRevision || ended) return receipt("unknown_outcome");
-      pending.set(command_id, receipt);
+      const receipt = code => {
+        if (code || !run.details || !waiting()) return done(code);
+        // 접수 뒤에는 해당 카드가 바뀔 때까지 기다린다. 중지는 종료 화면만 확정으로 본다.
+        clearTimeout(deadline);
+        deadline = setTimeout(fallback, action === "cancel" ? 3000 : 10000);
+        pending.set(command_id, {done, waiting});
+      };
+      if (!active() || !appliedRevision || ended) return done("unknown_outcome");
+      pending.set(command_id, {done, receipt});
       deadline = setTimeout(() => {
         try {
           sendFrame({type:"command.status", command_id});
@@ -1213,27 +1229,97 @@ function subscribeWebSocket(run) {
     });
   }
 
+  function applied(seq) {
+    sendFrame({type:"applied", seq});
+    for (const {done, waiting} of pending.values()) {
+      if (waiting && (!busy || !waiting())) done();
+    }
+  }
+
+  // 카드 ID를 기억하거나 결과를 표시하기 전에 화면에서 순회할 중첩 데이터부터 확인한다.
+  function displayable(view) {
+    const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
+    const rows = items => Array.isArray(items) && items.every(object);
+    const {summary, approval, clarification} = view;
+    if (!rows(view.sources ?? []) || !rows(view.lookups ?? [])) return false;
+    if (summary != null && (!object(summary) || !rows(summary.budget_alerts ?? []))) return false;
+    const usage = summary?.bedrock;
+    if (usage != null && (!Number.isSafeInteger(usage.total_requests) || !rows(usage.models))) return false;
+    const previews = [view.task_preview, view.progress_preview, view.result_preview,
+      approval?.preview, clarification?.preview];
+    if (previews.some(card => card != null && (!object(card) || !rows(card.fields ?? [])))) return false;
+    if (approval != null) {
+      if (!approval.approval_id || !approval.action?.tool_name || !object(approval.action.arguments)) return false;
+      if (approval.recovery_reason && approval.preview && !rows(approval.preview.fields)) return false;
+      const inputs = approval.preview?.inputs ?? [];
+      if (!rows(inputs) || inputs.some(field => !field.key || !Number.isInteger(field.max_length) ||
+          field.max_length < 1 || field.max_length > 4000)) return false;
+    }
+    if (clarification != null) {
+      const card = clarification.preview;
+      if (!clarification.question_id || !card || (card.notice != null && typeof card.notice !== "string")) return false;
+      if (card.kind === "single_choice") {
+        if (!rows(card.options) || card.options.length < 2 ||
+            card.options.some(option => !option.id || !option.label)) return false;
+      } else if (card.kind !== "text") return false;
+    }
+    return true;
+  }
+
+  function matchesDetails(frame, view) {
+    if (!displayable(view)) return false;
+    const terminal = !activeStatuses.includes(view.status);
+    if (terminal !== ended || (terminal && typeof view.message !== "string")) return false;
+    if (view.summary?.run_id != null && view.summary.run_id !== run.id) return false;
+    if ((view.status === "waiting_clarification") !== !!view.clarification) return false;
+    if (view.status === "waiting_approval") {
+      if (!view.approval?.approval_id || view.approval.status !== "pending") return false;
+    } else if (!terminal && view.approval?.status === "pending") return false;
+    if (frame.type === "sync") return frame.view.status === view.status;
+    const {kind, data} = frame;
+    if (kind === "result") {
+      return data.status === view.status && data.result_id === run.id &&
+        data.result_status === "available" && data.result_version === 1;
+    }
+    if (kind === "clarification") {
+      return view.status === "waiting_clarification" && data.question_id === view.clarification.question_id;
+    }
+    if (kind === "approval") {
+      return view.status === "waiting_approval" && data.approval_id === view.approval.approval_id;
+    }
+    return view.status === "running" && (kind === "search" || data.status === view.status);
+  }
+
   // WS 순번은 적용 확인에만 쓴다. 추적 번호는 별도이며 한 번의 조회로 여러 알림을 처리할 수 있다.
-  async function refresh() {
+  async function refresh(frame) {
     loading = true;
     try {
       while (active()) {
         const seq = sequence;
         const displayedRevision = revision;
         const version = run.viewVersion;
-        const after = lastSequence(run);
-        timer = setTimeout(fallback, 10000);
-        const {view, events} = await api(run.path + "/timeline?after=" + after, {signal, cache:"no-store"});
-        clearTimeout(timer);
-        if (!active()) return;
-        if (view.run_id !== run.id || !validStatus(view.status) || !Array.isArray(events)) return fallback();
-        for (const event of events) {
-          if ((event.run_id && event.run_id !== run.id) || typeof event.event_type !== "string" ||
-              !Number.isSafeInteger(event.sequence) || event.sequence <= lastSequence(run)) return fallback();
-          record(run, event);
+        let timeline;
+        if (run.details) {
+          timeline = frame.timeline;
+        } else {
+          timer = setTimeout(fallback, 10000);
+          timeline = await api(run.path + "/timeline?after=" + lastSequence(run), {signal, cache:"no-store"});
+          clearTimeout(timer);
+          if (!active()) return;
         }
+        const {view, events} = timeline;
+        if (view.run_id !== run.id || !validStatus(view.status) || !Array.isArray(events)) return fallback();
+        if (run.details && !matchesDetails(frame, view)) return fallback();
+        let previous = lastSequence(run);
+        for (const event of events) {
+          if (((run.details || event.run_id) && event.run_id !== run.id) ||
+              typeof event.event_type !== "string" || !event.event_type ||
+              !Number.isSafeInteger(event.sequence) || event.sequence <= previous) return fallback();
+          previous = event.sequence;
+        }
+        for (const event of events) record(run, event);
         if (!activeStatuses.includes(view.status)) {
-          return finish(run, run.confirmed ?? view, () => sendFrame({type:"applied", seq:sequence}));
+          return finish(run, run.confirmed ?? view, () => applied(sequence));
         }
         if (ended && seq === sequence) return fallback();
         // 답변이나 승인 응답이 먼저 도착한 경우 오래된 화면으로 되돌리지 않는다.
@@ -1243,7 +1329,7 @@ function subscribeWebSocket(run) {
           setStatus(view.status);
           showLiveView(run, view);
         }
-        sendFrame({type:"applied", seq});
+        applied(seq);
         appliedRevision = displayedRevision;
         if (run.commands && !run.commandsReady) {
           run.commandsReady = true;
@@ -1270,25 +1356,32 @@ function subscribeWebSocket(run) {
           if (frame.feature_negotiation !== true || !Array.isArray(frame.features) ||
               !frame.features.includes("playground.timeline")) return fallback();
           negotiating = true;
-          return socket.send(JSON.stringify({type:"client.features", features:["playground.commands"]}));
+          return socket.send(JSON.stringify({type:"client.features", features}));
         }
         return sendFrame({type:"subscribe"});
       }
       if (negotiating) {
         if (frame.type !== "features.accepted" || !Array.isArray(frame.features) ||
-            !frame.features.includes("playground.commands") ||
             typeof frame.features_id !== "string" || !frame.features_id.trim()) return fallback();
+        if (run.details) {
+          if (frame.features.length !== features.length || features.some((feature, i) => frame.features[i] !== feature)) {
+            return fallback();
+          }
+        } else if (!frame.features.includes("playground.commands")) return fallback();
         negotiating = false;
         return sendFrame({type:"subscribe", features_id:frame.features_id});
       }
       if (frame.run_id !== run.id || frame.sub_id !== subscription.sub_id) return fallback();
       if (run.commands && (frame.type === "ack" || frame.type === "error")) {
         if (typeof frame.command_id !== "string" || !frame.command_id || sequence < 0) return fallback();
-        const receipt = pending.get(frame.command_id);
+        const receipt = pending.get(frame.command_id)?.receipt;
         // 상태 조회와 원 응답이 교차하면 처음 받은 결과만 처리한다.
         if (!receipt) return;
         if (frame.type === "ack" && ["accepted", "already_ended"].includes(frame.status)) return receipt();
-        if (frame.type === "error" && frame.retryable === false && frame.code) return receipt(frame.code);
+        if (frame.type === "error" && frame.retryable === false && frame.code) {
+          if (run.details && !["invalid_input", "busy"].includes(frame.code)) return fallback();
+          return receipt(frame.code);
+        }
         return fallback();
       }
       if (ended || !Number.isSafeInteger(frame.revision) || frame.revision < 1 ||
@@ -1308,7 +1401,7 @@ function subscribeWebSocket(run) {
       }
       sequence++;
       revision = frame.revision;
-      if (!loading) refresh();
+      if (!loading) refresh(frame);
     } catch {
       fallback();
     }
@@ -1450,12 +1543,13 @@ function beginRun(message) {
   answer.classList.toggle("read-loop", readLoop.checked);
   answer.classList.toggle("tools-loop", toolsLoop.checked);
   const run = {
-    loop:$("input[name=loop]:checked").value, webSocket:wsTransport.checked,
+    loop:$("input[name=loop]:checked").value, transport:$("input[name=transport]:checked").value,
     overview, viewVersion:0, waitVersion:0, answered:new Set(),
     answer, mode:mode.value, rows:new Map(), events:[], retries:0, approvals:new Set(), calls:new Set(),
   };
-  run.commands = commandTransport.checked;
-  run.webSocket ||= run.commands;
+  run.details = detailTransport.checked;
+  run.commands = commandTransport.checked || run.details;
+  run.webSocket = wsTransport.checked || run.commands;
   current = run;
   input.value = "";
   input.style.height = "";
@@ -1545,8 +1639,8 @@ form.onsubmit = async event => {
   try {
     let result;
     if (commandStream) {
-      await commandStream.command("cancel", {});
-      if (current !== run || !busy || run.confirmed) return;
+      await commandStream.command("cancel", {}, () => busy);
+      if (current !== run || !busy || run.confirmed || run.details) return;
       // 접수 응답을 받은 뒤에도 결과 조회가 멈추면 수동 중지를 다시 열어 둔다.
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 3000);
@@ -2713,6 +2807,7 @@ async function restoreRun(id) {
     const transport = storedId(savedTransport);
     if (transport === "7b") wsTransport.checked = true;
     if (transport === "7b-commands") commandTransport.checked = true;
+    if (transport === "7b-details") detailTransport.checked = true;
   }
   showLoop();
   attachRun(beginRun(), state);
