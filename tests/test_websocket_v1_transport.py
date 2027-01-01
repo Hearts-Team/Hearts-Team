@@ -183,6 +183,49 @@ async def test_send_revalidates_before_writing():
     await transport.close()
 
 
+async def test_queued_send_rechecks_access_after_the_preceding_write():
+    peer = Peer()
+    transport = await peer.connect()
+    peer.release.clear()
+    first = asyncio.create_task(transport.send(ACK))
+    await peer.writing.wait()
+    permitted = True
+
+    async def check():
+        if not permitted:
+            raise PermissionError
+
+    queued = asyncio.create_task(transport.send(ACK, before_write=check))
+    await asyncio.sleep(0)
+    permitted = False
+    peer.release.set()
+    await first
+    with pytest.raises(PermissionError):
+        await queued
+    assert peer.writes == [{"type": "websocket.send", "text": encode_message(ACK, sender="server")}]
+    await transport.close()
+
+
+async def test_check_absorbing_cancellation_cannot_allow_a_late_write():
+    peer = Peer()
+    transport = await peer.connect(write_timeout=0.02)
+    cancelled = asyncio.Event()
+
+    async def late_check():
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+
+    with pytest.raises(TimeoutError):
+        await transport.send(ACK, before_write=late_check)
+    await cancelled.wait()
+    assert not peer.writes
+    await transport.send(ACK)
+    assert len(peer.writes) == 1
+    await transport.close()
+
+
 async def test_slow_send_allows_reads_but_serializes_writes():
     peer = Peer()
     transport = await peer.connect()

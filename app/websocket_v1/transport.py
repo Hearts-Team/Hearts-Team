@@ -2,7 +2,7 @@
 
 import asyncio
 import math
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine
 from typing import Any, Protocol, cast
 
 from starlette.websockets import WebSocket, WebSocketDisconnect
@@ -10,6 +10,8 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 from . import InvalidMessage, encode_message, validate_message
 from .common import Record
 from .messages import AppMessage, ServerMessage
+
+type BeforeWrite = Callable[[], Coroutine[Any, Any, None]]
 
 
 class TransportClosed(ConnectionError):
@@ -20,7 +22,9 @@ class MessageTransport(Protocol):
     """업무 처리부에는 원시 소켓 대신 이 세 연산만 전달한다."""
 
     async def receive(self) -> AppMessage: ...
-    async def send(self, message: ServerMessage) -> None: ...
+    async def send(
+        self, message: ServerMessage, *, before_write: BeforeWrite | None = None
+    ) -> None: ...
     async def close(self) -> None: ...
 
 
@@ -98,7 +102,9 @@ class WebSocketTransport:
             raise InvalidMessage("invalid_size")
         return cast(AppMessage, validate_message(text, sender="app"))
 
-    async def send(self, message: ServerMessage) -> None:
+    async def send(
+        self, message: ServerMessage, *, before_write: BeforeWrite | None = None
+    ) -> None:
         """대기 전에 형식을 검증하고 전송할 텍스트를 고정한다. 재시도하지 않는다."""
         self._ensure_open()
         if not isinstance(message, Record):
@@ -113,6 +119,10 @@ class WebSocketTransport:
         try:
             async with self._write_lock:
                 self._ensure_open()
+                if before_write is not None:
+                    # 앞선 쓰기가 끝날 때까지 기다리는 사이에 공개 자격이 바뀔 수 있다.
+                    await self._check_write(before_write)
+                    self._ensure_open()
                 try:
                     async with asyncio.timeout(self._write_timeout):
                         await self._io(self._socket.send_text(text), writing=True)
@@ -123,6 +133,26 @@ class WebSocketTransport:
                 raise TransportClosed("write_timeout")
         finally:
             self._pending_bytes -= size
+
+    async def _check_write(self, check: BeforeWrite) -> None:
+        # 검사 쪽에서 취소를 흡수해도 이미 만료된 송신을 허용하지 않는다.
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._write_timeout
+        task = asyncio.create_task(check())
+        waiter = asyncio.shield(task)
+        self._active[task] = waiter
+        try:
+            async with asyncio.timeout_at(deadline):
+                await waiter
+            if loop.time() >= deadline:
+                raise TimeoutError
+        except asyncio.CancelledError:
+            self._ensure_open()
+            raise
+        finally:
+            del self._active[task]
+            if not task.done():
+                _cancel_io(task)
 
     async def _io[T](self, operation: Coroutine[Any, Any, T], *, writing: bool = False) -> T:
         # 소켓이 취소 요청을 무시해도 호출자의 대기와 시간 제한은 독립적으로 끝낸다.

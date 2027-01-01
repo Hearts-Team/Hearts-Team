@@ -30,7 +30,7 @@ PR 작성자의 GitHub 계정 ID를 확인합니다. 다른 팀원의 머지 절
 자동 머지를 보류하려면 PR을 초안으로 열어 두세요. 준비가 끝나면 **Ready for review**로 전환합니다.
 
 - `Backend CI` 또는 `PR body`가 성공하면 두 워크플로의 최신 실행을 대조합니다.
-  같은 PR과 커밋의 `CI plan`, [여섯 검사](#테스트), `Door`가 모두 성공해야 합니다.
+  같은 PR과 커밋의 `CI plan`, [상시 공통 검사](#테스트), `Door`가 모두 성공해야 합니다.
   CI에서 검사한 임시 머지 커밋의 두 부모가 현재 `dev`와 PR 브랜치 끝에 일치해야 합니다.
 - PR 본문과 `One-way` 상태가 둘 다 `two-way`이고, 전체 검사와 저장소 머지 조건을 충족해야 합니다.
   리뷰 요청, 변경 요청, 미해결 리뷰 대화가 있으면 보류합니다. 분류와 상태 갱신은 약 11분까지 기다립니다.
@@ -41,11 +41,11 @@ PR 작성자의 GitHub 계정 ID를 확인합니다. 다른 팀원의 머지 절
 
 이 토큰으로 머지하면 `push` 워크플로가 시작되지 않으므로 `Backend CI`를 `dev`에서 직접 호출합니다.
 `auto_merge_sha`와 실행 커밋이 다르면 중단합니다. 일치하면 [CI plan](../tools/ci_reuse.py)으로
-같은 트리를 검사한 PR의 여섯 공통 검사 결과와 검증된 Docker 이미지를 재사용해
+같은 트리를 검사한 PR의 상시 공통 검사 결과와 검증된 Docker 이미지를 재사용해
 [개발 서버에 배포](#개발-서버-배포)합니다. PR에서 `Booking Phone DB`를 건너뛰었거나 같은 실행 회차의
 성공 기록이 없으면 `Booking Phone DB`를 실행해 통과한 뒤 배포합니다. PR에서 검사한 두 부모
 커밋(`[base, head]`)과 실제 머지 커밋의 부모가 정확히 같지 않으면 `Gitleaks`를 다시 실행하고,
-`auto_merge_sha`가 비어 있는 수동 실행은 `Booking Phone DB`를 포함한 일곱 검사를 모두 다시
+`auto_merge_sha`가 비어 있는 수동 실행은 `Booking Phone DB`를 포함한 전체 검사를 모두 다시
 실행합니다. 별도의 의존성 캐시 갱신은 다음 일반 푸시 때 실행됩니다.
 
 자동 머지 작업의 성공만으로 배포가 끝났다고 판단하지 않습니다. 머지 커밋의 `Backend CI`에서
@@ -93,26 +93,29 @@ uv run --locked python -m tools.memory_lab db test --workers 4 -- -m "memory_db 
 
 | CI 작업 | 검사 범위 |
 | --- | --- |
-| `check` | Ruff, 일반 pytest(메모리 저장소와 SQLite 포함), 백업과 격리 복원 |
+| `Check core`, `Check runtime`, `check` | `Check core`(Ruff, `tests/runtime` 제외 일반 pytest, 백업과 격리 복원)와 `Check runtime`(`tests/runtime` 비-DB pytest)을 병렬 실행하고, 필수 검사 `check`가 두 잡의 성공을 함께 검증 |
 | `Memory DB` | PostgreSQL에서 기억 재생·대화 복구(`memory_db`)와 Proactivity 큐·저장소(`proactivity_db`) 검사 |
-| `Runtime DB` | PostgreSQL에서 실행 승인·큐·알림·복구(`runtime_db and not booking_phone_db`) 검사 |
+| `Runtime DB` | PostgreSQL에서 실행 승인·알림 제안·복구(`runtime_db and not booking_phone_db`, `queue` 제외) 검사 |
+| `Runtime Queue DB` | PostgreSQL에서 7a 큐·워커(`tests/runtime/queue`, `test_playground_queue.py`) 검사 |
 | `Booking Phone DB` | PostgreSQL에서 예약·전화 7개 통합 시험(`runtime_db and booking_phone_db`) 검사 |
-| `Playground UI` | 실제 Chromium에서 [Playground 화면](../tests/interaction/test_playground_ui.py), 브라우저 도구와 가상 쇼핑몰 주문(`chromium`) 검사 |
+| `Playground UI` | 실제 Chromium에서 [Playground 화면](../tests/interaction/test_playground_ui.py)과 소켓(`chromium`, `computer_use`·`tests/integration` 제외) 검사 |
+| `Browser Agent UI` | 실제 Chromium에서 `tests/interaction/computer_use`(`chromium`) 검사 |
+| `Browser Orders UI` | 실제 Chromium에서 가상 쇼핑몰 주문 `tests/integration`(`chromium`) 검사 |
 | `Gitleaks`, `Docker` | 커밋 내 비밀값, 이미지 빌드, 서비스 기동과 OpenAPI |
 
 일반 CI에서는 위 PostgreSQL(`memory_db`, `proactivity_db`, `runtime_db`)과 Chromium 표시가 있는 사례를 제외합니다. DB와 Chromium 검사는 필수 묶음의 실행 건수가 0이거나 건너뛴 사례가 있으면 실패합니다.
 
-Ubuntu 러너에서 AppArmor가 사용자 네임스페이스 생성을 제한하면 `Playground UI` 작업은 [Chromium 안내](https://chromium.googlesource.com/chromium/src/+/main/docs/security/apparmor-userns-restrictions.md)에 따라 설치한 Headless Shell 실행 파일 하나에만 생성 권한을 부여합니다. 워커는 Linux 샌드박스를 켠 채로 실행합니다.
+Ubuntu 러너에서 AppArmor가 사용자 네임스페이스 생성을 제한하면 Chromium 작업(`Playground UI`, `Browser Agent UI`, `Browser Orders UI`)은 [Chromium 안내](https://chromium.googlesource.com/chromium/src/+/main/docs/security/apparmor-userns-restrictions.md)에 따라 설치한 Headless Shell 실행 파일 하나에만 생성 권한을 부여합니다. 워커는 Linux 샌드박스를 켠 채로 실행합니다.
 
-PR에서는 `check`, `Memory DB`, `Runtime DB`, `Playground UI`, `Gitleaks`, `Docker` 여섯 검사를 항상 실행하고,
+PR에서는 `check`(`Check core`·`Check runtime` 집계), `Memory DB`, `Runtime DB`, `Runtime Queue DB`, `Playground UI`, `Browser Agent UI`, `Browser Orders UI`, `Gitleaks`, `Docker` 상시 공통 검사를 항상 실행하고,
 [경로 판별기](../tools/ci_booking_phone.py)가 예약·전화 또는 공통 Runtime·인프라 경로 변경을 감지하거나 변경 범위를 확인할 수 없을 때만 `Booking Phone DB`를 함께 실행합니다.
-`auto_merge_sha`를 비운 수동 실행(`workflow_dispatch`)과 `dev`·`main` 푸시에서는 예약·전화 검사를 포함한 일곱 검사를 모두 대상으로 둡니다.
+`auto_merge_sha`를 비운 수동 실행(`workflow_dispatch`)과 `dev`·`main` 푸시에서는 예약·전화 검사를 포함한 전체 검사를 모두 대상으로 둡니다.
 `dev`·`main`에 머지하거나 `dev`에서 [개인 PR 자동 머지](#개인-pr-자동-머지)로 호출되면 [CI plan](../tools/ci_reuse.py)이
-같은 저장소의 해당 PR에서 마지막으로 실행한 Backend CI를 확인합니다. 여섯 공통 검사가 모두 성공했고
+같은 저장소의 해당 PR에서 마지막으로 실행한 Backend CI를 확인합니다. 상시 공통 검사가 모두 성공했고
 PR에서 검사한 임시 머지 커밋과 실제 머지 커밋의 Git 트리가 같으면 해당 결과를 재사용합니다.
 커밋 SHA가 달라도 전체 파일 내용과 경로, 파일 모드가 같으면 됩니다. 재사용한 실행은 작업 요약에서 확인할 수 있습니다.
 
-- 트리가 다르거나 성공 기록을 확인할 수 없으면 일곱 검사를 모두 다시 실행합니다. 직접 푸시와 포크 PR도 이 경로를 따릅니다.
+- 트리가 다르거나 성공 기록을 확인할 수 없으면 전체 검사를 모두 다시 실행합니다. 직접 푸시와 포크 PR도 이 경로를 따릅니다.
 - PR에서 `Booking Phone DB`를 건너뛰었거나 같은 실행 회차의 성공 기록이 없으면, 머지 후 실행(`push` 및 `auto_merge_sha`가 있는 `workflow_dispatch`)에서는 나머지 재사용 결과와 별개로 `Booking Phone DB`를 반드시 실행한 뒤 배포합니다.
 - 트리가 같아도 스쿼시 머지나 부모 커밋 불일치 등으로 커밋 범위가 달라지면 `Gitleaks`는 다시 실행합니다.
 - `dev` 배포용 이미지를 가져오거나 검증할 수 없으면 [Docker 검사](#개발-서버-배포)만 다시 실행합니다.
@@ -332,7 +335,7 @@ sudo systemctl is-active hearts-diagnostics.service
 
 ### Runtime 승인·복구 시험
 
-CI의 `Runtime DB`와 `Booking Phone DB`를 합친 것과 같은 전체 로컬 명령입니다. Memory와 같은 시험 도구를 쓰며 실행할 때마다 독립된 PostgreSQL 컨테이너와 볼륨을 만들고 종료 시 정리합니다. 기존 DB와 `.env`는 변경하지 않습니다.
+CI의 `Runtime DB`, `Runtime Queue DB`, `Booking Phone DB`를 합친 것과 같은 전체 로컬 명령입니다. Memory와 같은 시험 도구를 쓰며 실행할 때마다 독립된 PostgreSQL 컨테이너와 볼륨을 만들고 종료 시 정리합니다. 기존 DB와 `.env`는 변경하지 않습니다.
 
 ```bash
 uv run --locked python -m tools.memory_lab db test -- -m runtime_db tests/runtime
@@ -752,7 +755,8 @@ AWS_PROFILE=<프로필> BEDROCK_PROJECT_ID=<프로젝트 ID> uv run --locked pyt
 `Dev Docker dependency cache`를 `dev`로 실행합니다.
 
 PR과 격리 재빌드는 `hearts-dev-dependencies`와 기존 `hearts-dev` 캐시를 함께 읽습니다.
-PR에서 만든 캐시는 다른 PR과 공유되지 않습니다. Chromium 설치는 잠금 파일에 맞춰 설치한
+PR에서 만든 캐시는 다른 PR과 공유되지 않으므로 PR 빌드에서는 `cache-to` 내보내기를 생략하고,
+`dev`·`main` 푸시·수동 실행(`workflow_dispatch`) 빌드와 격리 재빌드에서만 `hearts-dev` 캐시를 갱신합니다. Chromium 설치는 잠금 파일에 맞춰 설치한
 Playwright의 드라이버 디렉터리만 읽습니다. Python 버전을 바꾸면 이 경로도 확인하세요.
 후속 PR에서 Docker 로그의 의존성 설치와 Chromium 설치 단계가 각각 `CACHED`인지,
 머지 후에는 ECR에서 해당 레이어가 재사용됐는지 확인합니다.

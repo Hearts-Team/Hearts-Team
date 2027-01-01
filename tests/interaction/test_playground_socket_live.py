@@ -56,11 +56,13 @@ def playground_url(monkeypatch):
 
 
 @pytest.mark.parametrize("start_path", ["/runs", "/runs/read"])
-@pytest.mark.parametrize("commands", [False, True])
-def test_websocket_mock_question_to_result(browser, playground_url, start_path, commands):
+@pytest.mark.parametrize("transport_id", ["wsTransport", "commandTransport", "detailTransport"])
+def test_websocket_mock_question_to_result(browser, playground_url, start_path, transport_id):
     from playwright.sync_api import expect
 
     sockets, sent, received, requests, errors = [], [], [], [], []
+    commands = transport_id != "wsTransport"
+    details = transport_id == "detailTransport"
 
     def observe(ws):
         sockets.append(ws.url)
@@ -78,14 +80,17 @@ def test_websocket_mock_question_to_result(browser, playground_url, start_path, 
         page.locator("#mode").select_option("mock")
         if start_path == "/runs/read":
             page.locator("#readLoop").check()
-        transport = page.locator("#commandTransport" if commands else "#wsTransport")
+        transport = page.locator("#" + transport_id)
         transport.check()
         page.locator("#question").fill("일정 알려줘")
-        with page.expect_response(
-            lambda res: urlsplit(res.url).path.endswith("/timeline")
-        ) as first:
+        if details:
             page.locator("#send").click()
-        assert first.value.ok and urlsplit(first.value.url).query == "after=0"
+        else:
+            with page.expect_response(
+                lambda res: urlsplit(res.url).path.endswith("/timeline")
+            ) as first:
+                page.locator("#send").click()
+            assert first.value.ok and urlsplit(first.value.url).query == "after=0"
         card = page.locator(".clarification-preview")
         card.get_by_role("radio", name="화요일").check()
         expect(page.locator("#status")).to_have_text("답변 대기")
@@ -101,7 +106,11 @@ def test_websocket_mock_question_to_result(browser, playground_url, start_path, 
     assert sockets == [playground_url.replace("http:", "ws:") + "/runs/ws"]
     if commands:
         assert [f["type"] for f in received[:3]] == ["hello", "features.accepted", "sync"]
-        assert sent[0] == {"type": "client.features", "features": ["playground.commands"]}
+        features = (
+            ["playground.commands", "playground.details"] if details else ["playground.commands"]
+        )
+        assert sent[0] == {"type": "client.features", "features": features}
+        assert received[1]["features"] == features
         assert sent[1]["features_id"] == received[1]["features_id"]
         (answer,) = [f for f in sent if f["type"] == "command"]
         assert answer["action"] == "answer" and answer["expected_revision"] == 1
@@ -124,7 +133,27 @@ def test_websocket_mock_question_to_result(browser, playground_url, start_path, 
     )
     posts = [start_path] if commands else [start_path, run + "/answer"]
     assert [path for method, path in requests if method == "POST"] == posts
-    assert requests.count(("GET", run + "/timeline")) >= 2
+    updates = [f for f in received if f["type"] in {"sync", "event"}]
+    if details:
+        assert [(m, p) for m, p in requests if p.startswith("/runs")] == [("POST", start_path)]
+        assert [f["seq"] for f in sent[1:]] == [0, *(f["seq"] for f in updates[1:])]
+        assert all(
+            f["revision"] == 1 and f["timeline"]["view"]["run_id"] == sent[0]["run_id"]
+            for f in updates
+        )
+        assert updates[0]["view"]["status"] == updates[0]["timeline"]["view"]["status"]
+        assert any(f["timeline"]["view"]["status"] == "waiting_clarification" for f in updates)
+        assert updates[-1]["kind"] == "result"
+        result = updates[-1]["timeline"]["view"]
+        assert result["status"] == updates[-1]["data"]["status"] == "completed"
+        assert "오전 10시 팀 회의" in result["message"]
+        events = [event for f in updates for event in f["timeline"]["events"]]
+        sequences = [event["sequence"] for event in events]
+        assert sequences == sorted(set(sequences))
+        assert events[-1]["event_type"] == "task_completed"
+    else:
+        assert all("timeline" not in f for f in updates)
+        assert requests.count(("GET", run + "/timeline")) >= 2
     assert not any(path.endswith("/events") for _, path in requests)
 
 

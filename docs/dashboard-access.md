@@ -21,10 +21,13 @@
 | `HEARTS_DASHBOARD_TEAM` | 팀 이름만 입력 |
 | `HEARTS_DASHBOARD_AUD` | 관리자 애플리케이션의 AUD 한 개 |
 | `HEARTS_DASHBOARD_EMAILS` | 승인된 이메일을 쉼표로 구분한 목록. Access 정책과 동일하게 유지 |
+| `HEARTS_DASHBOARD_INSPECT_OWNER` | 위 목록 중 테스트용 원문 보기 설정을 변경할 한 명의 주소. 미설정·목록 불일치·저장소 없음은 비활성화. 유효한 소유자와 저장소가 있고 저장된 선택이 없으면 처음에 켜짐 |
 
 4. `/etc/nginx/hearts-proxy-key.conf`의 프록시 키가 기존 서버 설정과 맞는지 확인합니다. [전용 설정](../deploy/dashboard.nginx.conf.example)을 `/etc/nginx/conf.d/hearts-dashboard.conf`에 설치하고 `nginx -t`가 성공한 뒤에만 다시 읽습니다. 루프백에서 Host를 `admin.heyiris.xyz`로 보낸 요청은 토큰 없이는 403, 다른 Host는 404여야 합니다. 기존 앱의 상태 확인도 반복합니다.
 5. [전용 터널](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/get-started/create-remote-tunnel/)을 만들고 서버에서 전용 커넥터를 구동합니다. 터널 인증 정보는 서버에 제한된 권한으로 보관하고 Git, 작업 로그, SSM 명령 본문, 채팅에 넣지 않습니다. Access 정책이 적용된 뒤에만 `admin.heyiris.xyz`를 `http://127.0.0.1:8789`로 연결합니다. HTTP Host Header는 포트 없이 `admin.heyiris.xyz`입니다. 원본 IP를 가리키는 공개 DNS 레코드는 만들지 않습니다.
 6. 외부 시크릿 창에서 페이지와 `/admin/runs/dashboard` 모두 인증 전에는 데이터를 반환하지 않는지 확인합니다. 허용한 계정의 PIN 로그인 후에만 화면과 API가 열리고, 미허용 계정은 거절돼야 합니다. 키 관리와 신고 삭제는 허용된 계정에서도 막혀야 합니다. 로그아웃 뒤 재요청도 확인합니다. 실제 PIN, 토큰, 원문은 테스트 보고서에 넣지 않습니다.
+
+테스트 원문 설정을 사용하려면 [관리자 전용 Nginx](../deploy/dashboard.nginx.conf.example)의 정확한 경로 `/admin/runs/dashboard/inspect`도 반영합니다. 대시보드 사용자는 설정을 조회할 수 있고, 서버가 확인한 Access 이메일이 지정한 소유자와 일치하는 경우에만 변경할 수 있습니다. [끄는 방법](dashboard-records.md#테스트-중-실패지연-원문-보기)을 참고하세요.
 
 ## 회수와 복구
 
