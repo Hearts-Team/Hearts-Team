@@ -2577,6 +2577,63 @@ function openGmail() {
   refresh.click();
 }
 
+// 창을 다시 열면 앞서 보낸 변경이 끝난 뒤에 서버의 선택을 읽는다.
+let recordUpdate = Promise.resolve();
+
+function openRecordConsent() {
+  const path = "/runs/record-consent";
+  const root = $("#recordConsent").content.firstElementChild.cloneNode(true);
+  openDialog("개선용 사용 기록").append(root);
+  const status = root.querySelector("[role=status]");
+  const actions = root.querySelector(".consent-actions");
+  const button = (text, click) => { append(actions, "button", text, "outline").onclick = click; };
+
+  async function load(agreed) {
+    const changing = agreed !== undefined;
+    actions.replaceChildren();
+    status.textContent = changing ? "선택을 저장하고 있습니다." : "현재 동의 상태를 확인하고 있습니다.";
+    try {
+      let choice;
+      if (changing) {
+        const saving = api(path, {
+          method:"PUT", headers:{"Content-Type":"application/json"}, body:JSON.stringify({agreed}),
+          signal:AbortSignal.timeout(90000),
+        });
+        recordUpdate = saving.then(() => {}, () => {});
+        choice = await saving;
+      } else {
+        await recordUpdate;
+        if (!root.isConnected) return;
+        choice = await api(path, {cache:"no-store", signal:AbortSignal.timeout(20000)});
+      }
+      if (!root.isConnected) return;
+      if (typeof choice?.agreed !== "boolean" || (changing && choice.agreed !== agreed)) {
+        throw new Error();
+      }
+      if (choice.agreed) {
+        status.textContent = "동의함 · 다음 웹 실행부터 기록합니다.";
+        button("동의 철회", () => {
+          if (confirm("동의를 철회할까요? 이 웹 계정의 기존 개선용 사용 기록도 즉시 삭제하며 되돌릴 수 없습니다.")) load(false);
+        });
+      } else {
+        status.textContent = changing ? "동의를 철회하고 기존 웹 개선용 기록을 삭제했습니다."
+          : choice.decided_at ? "동의하지 않음 · 기록하지 않습니다." : "미선택 · 기록하지 않습니다.";
+        // 다른 탭에서 이미 동의했을 수 있다. 단순히 닫을 때 삭제 요청을 보내지 않는다.
+        button("선택하지 않고 닫기", () => $("dialog").close());
+        button("동의하기", () => load(true));
+      }
+    } catch (error) {
+      if (!root.isConnected) return;
+      status.textContent = error.status === 404 ? "이 서버에서는 개선용 사용 기록을 지원하지 않습니다."
+        : changing ? "저장 결과를 확인하지 못했습니다. 잠시 뒤 현재 상태를 다시 조회해 주세요."
+        : "동의 상태를 불러오지 못했습니다. 잠시 뒤 다시 조회해 주세요.";
+      button("다시 조회", () => load());
+    }
+    if (changing) status.focus();
+  }
+  load();
+}
+
 $("#settings").onclick = () => {
   const panel = openDialog("실행 설정");
   if (!config) return append(panel, "p", "설정을 불러올 수 없습니다. 서버 연결을 확인하세요.");
@@ -2584,6 +2641,7 @@ $("#settings").onclick = () => {
     append(panel, "button", title + " →", "outline keys-link").onclick = () => openUsage(title, path);
   };
   if (config.web_session) {
+    if (!base) append(panel, "button", "개선용 사용 기록 →", "outline keys-link").onclick = openRecordConsent;
     usageButton("내 API 키 사용량", "/runs/usage?days=");
     if (config.team_usage) usageButton("팀 API 키 사용량", "/runs/usage/team?days=");
     append(panel, "button", "Gmail 새 메일 →", "outline keys-link").onclick = openGmail;

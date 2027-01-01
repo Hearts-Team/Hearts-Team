@@ -8,6 +8,7 @@ const { chromium } = require("playwright");
 const root = path.resolve(__dirname, "../../app/web/dashboard");
 const origin = "https://admin.heyiris.xyz";
 const run = "00000000-0000-4000-8000-000000000001";
+const call = "00000000-0000-4000-8000-000000000007";
 const older = "00000000-0000-4000-8000-000000000002";
 const cursor = "c".repeat(32);
 const end = "2027-01-07";
@@ -80,6 +81,7 @@ function diagnostic(query) {
   });
   const tool = event(2, "tool", "failed", {
     tool_name: "web_search",
+    call_id: call,
     error_code: "TIMEOUT",
     duration_ms: 980,
   });
@@ -111,6 +113,12 @@ test("server data, diagnostics, pagination and independent outages with no conse
     const errors = [],
       requests = [];
     const unavailable = new Set();
+    let enabled = true,
+      owner = true,
+      inspected = 0,
+      missing = false;
+    const settings = "/admin/runs/dashboard/inspect";
+    const record = "/admin/runs/records/" + run;
     const assets = new Set([
       "index.html",
       "dashboard.css",
@@ -126,6 +134,11 @@ test("server data, diagnostics, pagination and independent outages with no conse
       const req = route.request(),
         url = new URL(req.url());
       const file = url.pathname.slice(1) || "index.html";
+      if (url.origin === origin && url.pathname === settings) {
+        if (req.method() === "POST" && owner) enabled = req.postDataJSON().enabled;
+        else assert.equal(req.method(), "GET");
+        return route.fulfill({ json: { enabled, can_manage: owner } });
+      }
       if (req.method() === "GET" && url.origin === origin) {
         if (assets.has(file))
           return route.fulfill({
@@ -139,6 +152,33 @@ test("server data, diagnostics, pagination and independent outages with no conse
         if (unavailable.has(url.pathname))
           return route.fulfill({ status: 503, json: { detail: "DO_NOT_EXPOSE" } });
         switch (url.pathname) {
+          case record:
+            assert.equal(url.search, "?inspect=true");
+            inspected++;
+            if (!enabled || missing) return route.fulfill({ status: enabled ? 404 : 403, json: {} });
+            return route.fulfill({
+              json: [
+                {
+                  kind: "request",
+                  data: {
+                    source: "user",
+                    message: "검색 요청 예시",
+                    previous: { messages: [{ role: "assistant", text: "앞 대화 예시" }] },
+                  },
+                },
+                {
+                  kind: "tool",
+                  data: {
+                    call_id: call,
+                    name: "web_search",
+                    args: { query: "<img src=x> 예시" },
+                    result: "요청 시간 초과",
+                    status: "failed",
+                  },
+                },
+                { kind: "end", data: { message: "처리 결과 예시", status: "failed" } },
+              ],
+            });
           case "/admin/runs/dashboard":
             return route.fulfill({ json: emptyRecords });
           case "/admin/runs/metrics":
@@ -186,14 +226,48 @@ test("server data, diagnostics, pagination and independent outages with no conse
     );
     await page.locator('dialog button[data-jump="1"]').click();
     assert.equal(await page.locator("dialog .diag-timeline details[open]").count(), 1);
+    assert.equal(inspected, 0);
+    await page.getByRole("button", { name: "첫 이상 원문" }).click();
+    await visible(".inspect-row.is-match[open]");
+    assert.match(await page.locator(".inspect-row.is-match").innerText(), /<img src=x> 예시/);
+    assert.equal(await page.locator(".inspect-content img").count(), 0);
+    assert.equal(inspected, 1);
+    await page.getByRole("button", { name: "원문 숨기기" }).click();
+    assert.equal(await page.locator(".inspect-content").count(), 0);
+    await page.getByRole("button", { name: "최장 단계 원문" }).click();
+    await visible(".inspect-row.is-match[open]");
+    await page.locator("#inspect-open").click();
+    await visible('.inspect-row[data-kind="request"][open]');
+    assert.match(await page.locator(".inspect-content").textContent(), /앞 대화 예시/);
     for (const width of [390, 1280]) {
       await page.setViewportSize({ width, height: 900 });
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
       assert.ok(await page.locator("dialog").evaluate((el) => el.scrollWidth <= el.clientWidth));
     }
+    missing = true;
+    await page.locator("#inspect-open").click();
+    await page.getByText(/저장된 원문이 없습니다/).waitFor();
+    assert.equal(await page.locator(".inspect-row").count(), 0);
+    assert.equal(await page.locator(".diag-timeline details[open]").count(), 1);
+    missing = false;
     await page.locator("dialog [data-close]").click();
     await page.locator("dialog").waitFor({ state: "hidden" });
 
+    await page.locator("#inspect-settings").click();
+    await page.getByRole("button", { name: "팀 전체 끄기" }).click();
+    await page.getByRole("button", { name: "팀 전체 켜기" }).waitFor();
+    await diagnosticRow(run).click();
+    await visible(".diag-summary");
+    assert.equal(await page.locator("#inspect-open").isVisible(), false);
+    await page.locator("dialog [data-close]").click();
+    await page.getByRole("button", { name: "팀 전체 켜기" }).click();
+    await page.getByRole("button", { name: "팀 전체 끄기" }).waitFor();
+    owner = false;
+    await page.reload();
+    await diagnosticRow(run).click();
+    await visible("#inspect-open");
+    assert.equal(await page.locator("#inspect-settings").isVisible(), false);
+    await page.locator("dialog [data-close]").click();
     await page.locator('button[data-source="consent"]').click();
     await page.getByText(/상세 기록 0건/).waitFor();
     await page.locator('button[data-source="server"]').click();

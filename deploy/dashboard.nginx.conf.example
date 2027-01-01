@@ -54,6 +54,12 @@ server {
         proxy_pass http://127.0.0.1:8000;
     }
 
+    location = /admin/runs/dashboard/inspect {
+        limit_except GET POST { deny all; }
+        rewrite ^/admin(/.*)$ $1 break;
+        proxy_pass http://127.0.0.1:8000;
+    }
+
     location ~ "^/admin/runs/records/(?:search|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}/(?:note|review))$" {
         limit_except POST { deny all; }
         rewrite ^/admin(/.*)$ $1 break;

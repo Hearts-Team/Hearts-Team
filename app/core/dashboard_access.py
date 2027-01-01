@@ -22,6 +22,8 @@ _WRITE = re.compile(rf"/runs/records/(?:search|{_ID}/(?:note|review))")
 def permitted(request: Request) -> bool:
     """Nginx already removed /admin. Even a valid Access session is not a key administrator."""
     path = request.scope["path"]
+    if path == "/runs/dashboard/inspect":
+        return request.method in ("GET", "HEAD", "POST")
     if request.method in ("GET", "HEAD"):
         return bool(_ASSET.fullmatch(path) or _READ.fullmatch(path))
     return bool(request.method == "POST" and _WRITE.fullmatch(path))
@@ -37,6 +39,8 @@ class DashboardAccess:
             for entry in os.getenv("HEARTS_DASHBOARD_EMAILS", "").split(",")
             if re.fullmatch(r"[^@\s*,]+@[^@\s*,]+\.[^@\s*,]+", entry.strip())
         }
+        owner = os.getenv("HEARTS_DASHBOARD_INSPECT_OWNER", "").strip().lower()
+        self.inspect_owner = owner if owner in self.emails else None
         self.keys = None
         if (
             re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", team)
@@ -71,9 +75,9 @@ class DashboardAccess:
             or not 0 < len(headers[0]) <= 16384
         ):
             return None
-        return self.verify(headers[0])
+        return self.verify(headers[0], request=request)
 
-    def verify(self, token: str) -> str | None:
+    def verify(self, token: str, *, request: Request | None = None) -> str | None:
         if self.keys is None:
             return None
         try:
@@ -100,6 +104,9 @@ class DashboardAccess:
                 and isinstance(subject, str)
                 and subject.strip()
             ):
+                # 요청 헤더의 이메일은 사용하지 않는다. 검증한 JWT의 주소도 요청에 남기지 않는다.
+                if request is not None:
+                    request.state.can_manage_inspector = self.inspect_owner == email.lower()
                 return subject
         except (jwt.PyJWTError, OSError, ValueError, TypeError, OverflowError):
             pass
