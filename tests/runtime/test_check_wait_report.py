@@ -78,7 +78,7 @@ def _run(scenario):
     asyncio.run(asyncio.wait_for(scenario(), 12))
 
 
-def test_report_during_the_wait_moves_the_entry_in_the_same_run(monkeypatch):
+def test_report_during_the_wait_moves_the_entry_in_the_same_run(monkeypatch, run_logs):
     case = Waiting(monkeypatch)
     scene = case.scene
     model = prepare()
@@ -110,6 +110,10 @@ def test_report_during_the_wait_moves_the_entry_in_the_same_run(monkeypatch):
             assert closed.execution.phone.reads == 1
             # 기다린 뒤에는 다른 실행과 같은 한도 안에서 이어 가야 한다.
             assert held == [True]
+            assert not any(e["stage"] == "slot_reacquire_wait" for e in run_logs())
+            waits = [e for e in run_logs() if e["stage"] == "phone_result_wait"]
+            assert [e["status"] for e in waits] == ["started", "completed"]
+            assert waits[0]["call_id"] == waits[1]["call_id"]
             assert scene.phone.dial_count == scene.resources.update_calls == 1
             # 확정된 구간은 서버가 대조했다. 모델은 승인안을 만든 뒤로 부르지 않는다.
             assert model.ainvoke.await_count == asked
@@ -117,8 +121,35 @@ def test_report_during_the_wait_moves_the_entry_in_the_same_run(monkeypatch):
     _run(scenario)
 
 
+def test_preapproval_slot_deadline_is_not_a_user_cancellation(monkeypatch, run_logs):
+    case = Waiting(monkeypatch)
+
+    async def scenario():
+        async with case.serve(prepare()) as (client, checks):
+            run = await start(client, checks, case.scene)
+            expired = AsyncMock()
+            monkeypatch.setattr(run, "expire_unsent", expired)
+            capacity = run_capacity()
+            held = [capacity.reserve() for _ in range(MAX_ACTIVE)]
+            try:
+                assert not await run.resume_check_before(run.now() + timedelta(milliseconds=20))
+                expired.assert_awaited_once_with()
+                begin, end = [e for e in run_logs() if e["stage"] == "slot_reacquire_wait"]
+                assert begin["call_id"] == end["call_id"]
+                assert (begin["status"], end["status"]) == ("started", "failed")
+                assert end["error_code"] == "TIMEOUT"
+                case.scene.assert_read_only()
+            finally:
+                if run._slot is not None:
+                    run._release(run._slot)
+                for slot in held:
+                    capacity.release(slot)
+
+    _run(scenario)
+
+
 @pytest.mark.parametrize("when", ["full", "slot-timeout", "calendar-expired", "read-expired"])
-def test_pending_report_has_separate_slot_and_read_deadlines(monkeypatch, when):
+def test_pending_report_has_separate_slot_and_read_deadlines(monkeypatch, when, run_logs):
     case = Waiting(monkeypatch)
     scene = case.scene
     model = prepare([call("update_booking_calendar", "write", **SLOT)])
@@ -150,6 +181,15 @@ def test_pending_report_has_separate_slot_and_read_deadlines(monkeypatch, when):
                 assert run._slot is None and capacity.full
                 # 이미 마감된 실행은 대기열에도 들어가지 않는다.
                 assert reserve.call_count == (0 if when.endswith("-expired") else 1)
+                waits = [e for e in run_logs() if e["stage"] == "slot_reacquire_wait"]
+                if when.endswith("-expired"):
+                    assert not waits
+                else:
+                    begin, end = waits
+                    assert (begin["status"], end["status"]) == ("started", "failed")
+                    assert begin["call_id"] == end["call_id"] and end["error_code"] == "TIMEOUT"
+                    report = [e for e in run_logs() if e["stage"] == "phone_result_wait"]
+                    assert report[-1]["sequence"] < begin["sequence"]
                 next_slot = capacity.reserve()
                 held.append(next_slot)
                 capacity.release(held.pop(0))
@@ -257,8 +297,39 @@ def test_busy_readers_defer_the_original_call_without_spending_an_attempt(monkey
     _run(scenario)
 
 
+@pytest.mark.parametrize("deadline", ["calendar", "read"])
+def test_report_deadline_passed_during_minimum_interval(monkeypatch, deadline, run_logs):
+    case = Waiting(monkeypatch)
+    scene = case.scene
+
+    async def scenario():
+        async with case.serve(prepare("대기 종료")) as (client, checks):
+            run = await start(client, checks, scene)
+
+            async def oversleep(seconds):
+                scene.clock = (
+                    scene.calendar_before
+                    if deadline == "calendar"
+                    else run.check.execution.phone.recheck.available_until
+                )
+
+            monkeypatch.setattr("app.runtime.check_execution.sleep", oversleep)
+            await approve(client, run)
+            closed = await closed_result(checks, run)
+            assert closed.execution.phone.reads == (1 if deadline == "calendar" else 0)
+            assert not case.actions
+            assert scene.phone.dial_count == 1 and scene.resources.update_calls == 0
+            begin, end = [e for e in run_logs() if e["stage"] == "phone_result_wait"]
+            assert begin["call_id"] == end["call_id"]
+            assert (end["status"], end["error_code"]) == ("failed", "TIMEOUT")
+
+    _run(scenario)
+
+
 @pytest.mark.parametrize("ending", ["no-report", "error", "too-long"])
-def test_missing_report_ends_truthfully_and_later_report_never_writes(monkeypatch, ending):
+def test_missing_report_ends_truthfully_and_later_report_never_writes(
+    monkeypatch, ending, run_logs
+):
     case = Waiting(monkeypatch)
     scene = case.scene
     model = prepare("기다렸지만 보고가 없었어요.")
@@ -286,7 +357,11 @@ def test_missing_report_ends_truthfully_and_later_report_never_writes(monkeypatc
             first = await closed_result(checks, run)
             assert first.booking_result.outcome == "UNKNOWN" and first.status == "failed"
             assert first.recheck and not first.recheck.stopped
+            begin, end = [e for e in run_logs() if e["stage"] == "phone_result_wait"]
+            assert begin["call_id"] == end["call_id"]
+            assert end["status"] == ("completed" if ending == "no-report" else "failed")
             if ending == "too-long":
+                assert end["error_code"] == "TIMEOUT"
                 assert scene.phone.dial_count == 1 and scene.resources.update_calls == 0
                 return
             case.publish()
@@ -302,7 +377,7 @@ def test_missing_report_ends_truthfully_and_later_report_never_writes(monkeypatc
 
 
 @pytest.mark.parametrize("ending", ["cancel", "restart", "cancel-queued"])
-def test_stopping_during_the_wait_neither_redials_nor_writes(monkeypatch, ending):
+def test_stopping_during_the_wait_neither_redials_nor_writes(monkeypatch, ending, run_logs):
     case = Waiting(monkeypatch)
     scene, storage = case.scene, checkpoint.memory_storage()
     model = prepare("통화 결과를 기다리고 있어요.")
@@ -322,6 +397,13 @@ def test_stopping_during_the_wait_neither_redials_nor_writes(monkeypatch, ending
                         await until(lambda: run._slot is not None and not run.active)
                     view = (await client.post(f"/api/runs/{run.id}/cancel")).json()
                     assert view["status"] == "cancelled" and run._slot is None
+                    slots = [e for e in run_logs() if e["stage"] == "slot_reacquire_wait"]
+                    if ending == "cancel-queued":
+                        begin, end = slots
+                        assert begin["call_id"] == end["call_id"]
+                        assert (begin["status"], end["status"]) == ("started", "cancelled")
+                    else:
+                        assert not slots
                 finally:
                     for slot in held:
                         capacity.release(slot)
@@ -340,6 +422,11 @@ def test_stopping_during_the_wait_neither_redials_nor_writes(monkeypatch, ending
             assert closed.booking_result.outcome == "CONFIRMED"
             assert closed.booking_result.calendar == "failed"
             assert (closed.status == "cancelled") == ending.startswith("cancel")
+            waits = [e for e in run_logs() if e["stage"] == "phone_result_wait"]
+            assert [e["status"] for e in waits] == [
+                "started",
+                "completed" if ending == "cancel-queued" else "cancelled",
+            ]
             assert scene.phone.dial_count == 1 and scene.resources.update_calls == 0
             if ending == "restart":
                 # 발신을 접수한 서버만 기다린다. 복원한 실행은 같은 통화를 다시 기다리지 않는다.

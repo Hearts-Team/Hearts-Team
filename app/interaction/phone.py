@@ -783,20 +783,22 @@ class PhoneService:
             return False
         if call.inquiry or call.approval.action != action:
             raise ActionConflict("통화 기록이 승인한 작업과 다릅니다.")
-        while True:
-            async with call._lock:
-                await self._require_live(call, check_report=True)
-                if call.finished:
-                    if (
-                        call._result() is not None
-                        or not call.receipt
-                        or call.receipt.status != "COMPLETED"
-                    ):
-                        return True
-            # 콜백이 저장되면 즉시 깨어난다. 기록 ID가 늦게 도착한 경우에도 대조한다.
-            await call.wait_for_change(5)
-            if not call.finished or (call.receipt and not call.receipt.callHistoryId):
-                await self._poll_quietly(call)
+        # 보고를 받을 수 없는 통화와 최종 보고가 이미 포함된 결과는 표본에서 제외한다.
+        with log_phase("phone_result_wait"):
+            while True:
+                async with call._lock:
+                    await self._require_live(call, check_report=True)
+                    if call.finished:
+                        if (
+                            call._result() is not None
+                            or not call.receipt
+                            or call.receipt.status != "COMPLETED"
+                        ):
+                            return True
+                # 콜백이 저장되면 즉시 깨어난다. 기록 ID가 늦게 도착한 경우에도 대조한다.
+                await call.wait_for_change(5)
+                if not call.finished or (call.receipt and not call.receipt.callHistoryId):
+                    await self._poll_quietly(call)
 
     async def wait_for_result(self, call: Call) -> ToolResult:
         """통화가 끝날 때까지 상태를 조회한다. 대기 중에는 잠금을 잡지 않는다."""

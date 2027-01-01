@@ -21,7 +21,9 @@ LABELS = {
         (
             "task model tool llm approval clarification plan action verify checkpoint cleanup "
             "activity settlement budget memory memory_load memory_write public_select speech "
-            "phone_dial scheduler collect mail_classify mail_group mail_compare check_time decision_7c"
+            "phone_dial phone_result_wait device_response_wait "
+            "search_api_wait public_api_wait calendar_api_wait slot_reacquire_wait "
+            "scheduler collect mail_classify mail_group mail_compare check_time decision_7c"
         ).split()
     ),
     "status": frozenset(
@@ -55,6 +57,7 @@ LABELS = {
         (
             "BEDROCK_THROTTLED BUDGET_EXCEEDED MODEL_UNAVAILABLE OPENAI_ACCESS OPENAI_QUOTA "
             "OPENAI_THROTTLED QUEUE_TIMEOUT RETRY_EXHAUSTED SAVE_FAILED CLEANUP_FAILED STEP_STOP "
+            "API_HTTP_ERROR API_NETWORK_ERROR API_RESPONSE_ERROR "
             "TIMEOUT background daily invalid_estimate key_daily ledger_unavailable other "
             "period_changed policy_unavailable reservation_mismatch run unknown "
             "unknown_price_or_limit user_daily "

@@ -11,7 +11,15 @@ from uuid import UUID, uuid4
 
 from langchain_core.messages import AIMessage, ToolMessage
 
-from app.contracts import AgentEvent, AgentEventType, Task, ToolOutcome, ToolResult
+from app.contracts import (
+    AgentEvent,
+    AgentEventType,
+    Approval,
+    Clarification,
+    Task,
+    ToolOutcome,
+    ToolResult,
+)
 from app.contracts.interfaces import StepDriver
 from app.core.logging import MOBILE_FAILURE_CODES, RunLog
 from app.core.throttling import failure_code
@@ -84,6 +92,7 @@ class RunTrace:
         self.recovering = False
         # 복원한 결정을 처음 소비하는 경우에만 새 승인으로 확인한다.
         self.restoring_decision = False
+        self.restored_turn: Approval | Clarification | None = None
         # 취소를 전달받아도 응답을 마저 저장해야 하는 외부 도구가 발송 직전에 검사한다.
         self.stop_requested = asyncio.Event()
         # 서버 종료로 멈춘 실행은 끝난 것이 아니므로 종료 이벤트를 보내지 않는다.

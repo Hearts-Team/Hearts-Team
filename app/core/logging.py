@@ -7,6 +7,7 @@ import os
 from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from time import monotonic
 from typing import Any, Literal
@@ -52,6 +53,9 @@ _CODES = {
     "OPENAI_QUOTA",
     "BEDROCK_THROTTLED",
     "TIMEOUT",
+    "API_HTTP_ERROR",
+    "API_NETWORK_ERROR",
+    "API_RESPONSE_ERROR",
     "STEP_STOP",
     "SAVE_FAILED",
     "CLEANUP_FAILED",
@@ -91,6 +95,12 @@ type Stage = Literal[
     "public_select",
     "speech",
     "phone_dial",
+    "phone_result_wait",
+    "device_response_wait",
+    "search_api_wait",
+    "public_api_wait",
+    "calendar_api_wait",
+    "slot_reacquire_wait",
     "scheduler",
     "collect",
     "mail_classify",
@@ -154,6 +164,15 @@ class _Fields(BaseModel):
     cost_nano_usd: NonNegativeInt | None = None
     wait_ms: NonNegativeFloat | None = None
     sdk_ms: NonNegativeFloat | None = None
+
+
+@dataclass
+class PhaseResult:
+    """바깥 기한의 만료와 사용자 중단을 구분해 기록한다."""
+
+    status: Status = "completed"
+    error_code: str | None = None
+    deadline: asyncio.Timeout | None = None
 
 
 class RunLog:
@@ -253,7 +272,7 @@ class RunLog:
             return
 
     @contextmanager
-    def phase(self, stage: Stage, *, step: int | None = None):
+    def phase(self, stage: Stage, *, step: int | None = None, result: PhaseResult | None = None):
         """시작과 종료를 짝짓고, 본문의 호출을 이 단계의 하위로 기록한다."""
         started = monotonic()
         call_id = uuid4()
@@ -263,9 +282,14 @@ class RunLog:
         try:
             with self.parent(call_id):
                 yield call_id
-            status = "completed"
+            status = result.status if result else "completed"
+            error_code = result.error_code if result else None
         except asyncio.CancelledError:
-            status = "cancelled"
+            # 바깥 timeout 블록이 예외를 변환하기 전에 안쪽 대기가 먼저 닫힌다.
+            if result and result.deadline and result.deadline.expired():
+                status, error_code = "failed", "TIMEOUT"
+            else:
+                status = "cancelled"
             raise
         except StepStop:
             status, error_code = "stopped", "STEP_STOP"
@@ -275,6 +299,7 @@ class RunLog:
             raise
         except Exception:
             status = "failed"
+            error_code = result.error_code if result else None
             raise
         finally:
             self.event(
