@@ -495,11 +495,16 @@ def test_real_single_container_worker_isolation_settings_and_proactivity(monkeyp
             leaked = conn.execute(
                 """
                 SELECT datname FROM pg_database
-                WHERE (datname LIKE 'hearts_memory_lab_%' OR datname LIKE 'hearts_proactivity_lab_%')
+                WHERE (datname LIKE %s OR datname LIKE %s)
                   AND datname NOT IN (%s, %s)
                   AND has_database_privilege(current_user, datname, 'CONNECT')
                 """,
-                (lab.database, expected_pro),
+                (
+                    f"{db.DATABASE}_%",
+                    f"{db.PROACTIVITY_DATABASE}_%",
+                    lab.database,
+                    expected_pro,
+                ),
             ).fetchall()
             assert leaked == []
 
