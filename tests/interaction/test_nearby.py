@@ -359,6 +359,7 @@ def test_location_is_requested_once_and_leaves_no_trace(client, send, monkeypatc
         tool("find_nearby_places", query="카페"),
         AIMessage(content="가상 카페가 있어요."),
         location=True,
+        can_show_map=True,
     )
     request = wait_for_request(client, path)
     body = {"request_id": request["request_id"], "latitude": HERE[0], "longitude": HERE[1]}
@@ -438,11 +439,28 @@ def test_shown_place_and_the_search_around_it_share_one_run(client, send, monkey
         tool("find_nearby_places", query="약국", near="가상궁"),
         AIMessage(content="가상궁에서 110m 거리에 가상약국이 있어요."),
         location=True,
+        can_show_map=True,
     )
     result = wait_for_run(client, path, "completed")
     assert result["nearby_map"]["center"]["name"] == "가상궁"
     assert [p["name"] for p in result["nearby_map"]["places"]] == ["가상약국"]
     assert "event: location_request\n" not in client.get(path + "/events").text
+
+
+def test_app_without_a_map_gets_places_as_text(client, send, monkeypatch):
+    # iOS와 웹, 이전 Android 앱은 지도를 그리지 못한다. 없는 지도를 보라고 답하지 않는다.
+    send.side_effect = [found(place("가상역", *HERE)), found(place("가상 카페", 37.2, 127.7))]
+    model, path = begin(
+        client,
+        monkeypatch,
+        tool("find_nearby_places", query="카페", near="가상역"),
+        AIMessage(content="가상 카페가 있어요."),
+    )
+    result = wait_for_run(client, path, "completed")
+    assert result["message"] == "가상 카페가 있어요." and "nearby_map" not in result
+    asked = str(model.calls)
+    assert nearby.TEXT_RULES in asked and nearby.RULES in asked
+    assert nearby.MAP_RULES not in asked and nearby.SHOW_RULES not in asked
 
 
 def test_kakao_categories_are_known_codes():

@@ -355,6 +355,7 @@ class RunRecord(BaseModel):
     received_at: datetime | None = None
     # 기기의 위치 사용 허용 여부만 저장한다. 받은 좌표는 저장하지 않는다.
     location: bool = Field(default=False, strict=True, exclude_if=lambda v: not v)
+    can_show_map: bool = Field(default=False, strict=True, exclude_if=lambda v: not v)
     search: web_search.SearchPreview | None = None
     # 기존 승인 대기 기록에는 표시 정보가 없다.
     previews: RunPreviews = Field(default_factory=RunPreviews)
@@ -614,6 +615,7 @@ class Run:
         previous_visit: tuple[UUID, str] | None = None,
         chat_round: UUID | None = None,
         location: bool = False,
+        can_show_map: bool = False,
     ):
         task = (
             tool_read.task
@@ -630,6 +632,7 @@ class Run:
         self.decision_7c = decision_7c
         self.request_id = request_id
         self.location = location
+        self.can_show_map = can_show_map
         self.files = list(files)
         self.file_revisions = dict(file_revisions or {})
         self.file_tools_pending = bool(files or any(previous_files))
@@ -750,6 +753,7 @@ class Run:
         self.venue_follow_up = False
         self.received_at: datetime | None = None
         self.location = False
+        self.can_show_map = False
         self.location_request: LocationRequest | None = None
         self._location: asyncio.Future[LocationReply] | None = None
         # 지도는 답변과 함께 한 번 보여 준다. 장소 좌표를 실행 기록에 저장하지 않는다.
@@ -895,6 +899,7 @@ class Run:
         run.approval = record.approval
         run.clarification = record.clarification
         run.location = record.location
+        run.can_show_map = record.can_show_map
         run.answer = record.answer
         run.waiting = record.waiting
         run.memory_note = conversation.safe_note(record.memory_note)
@@ -1169,7 +1174,9 @@ class Run:
         self.nearby = self.nearby.merged(found) if self.nearby else found
 
     def _nearby_map(self) -> NearbyMap | None:
-        if not self.nearby or not self.result or self.result.status != TaskStatus.COMPLETED:
+        if not (self.can_show_map and self.nearby and self.result):
+            return None
+        if self.result.status != TaskStatus.COMPLETED:
             return None
         return self.nearby.shown(self.result.message)
 
@@ -1586,6 +1593,7 @@ class Run:
             last_sse_id=self.events.last_sse_id,
             lookups=self.lookups,
             location=self.location,
+            can_show_map=self.can_show_map,
             search=self.search,
             trace=self.trace.snapshot() if self.trace else None,
             log_key_id=self.log_key_id,
@@ -2129,7 +2137,8 @@ class Run:
             tools.append(ToolSpec(tool=tool, needs_approval=False, display_name="웹 검색"))
         if self.mode != "mock" and self.task.scope.account_id is None and kakao_local.enabled():
             here = nearby.HERE_RULES if self.location else nearby.ASK_RULES
-            rules.append(nearby.MAP_RULES + nearby.SHOW_RULES + nearby.RULES + here)
+            maps = nearby.MAP_RULES + nearby.SHOW_RULES if self.can_show_map else nearby.TEXT_RULES
+            rules.append(maps + nearby.RULES + here)
             tools.append(
                 ToolSpec(
                     tool=nearby.nearby_tool(
@@ -2139,13 +2148,14 @@ class Run:
                     display_name="주변 장소 찾기",
                 )
             )
-            tools.append(
-                ToolSpec(
-                    tool=nearby.map_tool(self._nearby_found),
-                    needs_approval=False,
-                    display_name="지도에 보여 주기",
+            if self.can_show_map:
+                tools.append(
+                    ToolSpec(
+                        tool=nearby.map_tool(self._nearby_found),
+                        needs_approval=False,
+                        display_name="지도에 보여 주기",
+                    )
                 )
-            )
         if self.mode != "mock" and transport.enabled():
             rules.append(web_search.BROWSER_RULES if search else WEB_RULES)
             tools.append(
