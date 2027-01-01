@@ -1,4 +1,4 @@
-"""The server owns the sideband. Audio and playback stay between the iPhone and Live."""
+"""The server owns the sideband. Audio and playback stay between the phone and Live."""
 
 import asyncio
 import time
@@ -13,6 +13,30 @@ from app.memory.match import blocked, compose, focus, opening, script
 from app.memory.match_store import Match, MatchStore
 
 from .live_voice import Conversation, _line, _receive
+
+
+def initial_input(state: Match) -> list[dict]:
+    # Give Live the first turn before the media clock starts. Keep user quotes out
+    # of developer instructions, including on a reconnect after a text conversation.
+    history = [
+        {"role": "user", "content": [{"type": "input_text", "text": fact.quote}]}
+        for fact in state.draft.facts[-8:]
+    ]
+    greeting = opening(state.agent, state.language)
+    if history or (state.assistant and state.assistant != greeting):
+        prompt = (
+            "Speak now in English. Resume the conversation without introducing yourself. "
+            "Ask one short follow-up about an unanswered topic, then pause and listen."
+            if state.language == "en"
+            else "지금 바로 한국어로 대화를 이어 가세요. 인사를 반복하지 말고 아직 답하지 않은 "
+            "주제 하나만 짧게 물은 뒤 멈추고 들어 주세요."
+        )
+    elif state.language == "en":
+        prompt = f"Greet the caller now in English. Say “{greeting}” Then pause and listen."
+    else:
+        prompt = f"지금 먼저 한국어로 “{greeting}”라고 인사한 뒤 멈추고 답을 들어 주세요."
+    history.append({"role": "developer", "content": [{"type": "input_text", "text": prompt}]})
+    return history
 
 
 class Interview:
@@ -126,10 +150,6 @@ class Interview:
             if kind == "session.started" and not started:
                 started = True
                 yield _line(type="ready")
-                await socket.session.commentary.append(
-                    delegation_id=None,
-                    content=state.assistant or opening(state.agent, state.language),
-                )
             if not started:
                 continue
             if kind == "session.delegation.created":
@@ -182,16 +202,11 @@ class Interview:
             async with AsyncOpenAI(
                 api_key=key, base_url="https://api.openai.com/v1", max_retries=0, timeout=12
             ) as client:
-                history = []
-                for fact in state.draft.facts[-8:]:
-                    history.append(
-                        {"role": "user", "content": [{"type": "input_text", "text": fact.quote}]}
-                    )
                 result = await client.live.create(
                     session=dict(
                         model="gpt-live-1.2",
                         store=False,
-                        input=history,
+                        input=initial_input(state),
                         instructions=script(
                             state.agent, state.language, state.remaining(time.time())
                         ),
