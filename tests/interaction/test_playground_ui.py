@@ -705,7 +705,8 @@ def test_websocket_details_reject_invalid_frame_before_display_and_resume_sse(we
     assert requests == [("POST", "/runs")]
 
 
-def test_websocket_details_stalled_after_answer_resumes_without_resubmitting(websocket):
+@pytest.mark.parametrize("completion", ["sse", "lookup"])
+def test_websocket_details_stalled_after_answer_resumes_without_resubmitting(websocket, completion):
     from playwright.sync_api import expect
 
     page, view, _, _, requests = websocket
@@ -729,12 +730,19 @@ def test_websocket_details_stalled_after_answer_resumes_without_resubmitting(web
     page.clock.fast_forward(5000)
     assert requests == [("POST", "/runs")]
     assert page.evaluate("subscriptions") == []
-    view.update(status="completed", clarification=None, message="이어진 결과")
+    # 복구 시 상태 조회와 SSE가 동시에 시작된다. 먼저 끝낼 경로에만 최종 답변을 준다.
+    result = {**view, "status": "completed", "clarification": None, "message": "이어진 결과"}
+    if completion == "lookup":
+        view.update(result)
+    else:
+        view.update(status="running", clarification=None)
     page.clock.fast_forward(6000)
     expect(page.locator("#sseTransport")).to_be_checked()
     assert page.evaluate("subscriptions") == ["/runs/r1/events"]
-    emit(page, "result", view)
+    if completion == "sse":
+        emit(page, "result", result)
     expect(page.locator(".answer")).to_have_text("이어진 결과")
+    assert page.evaluate("window.stream === null")
     assert page.evaluate("socket.sent.filter(f => f.type === 'command').length") == 1
     assert [path for method, path in requests if method == "POST"] == ["/runs"]
 
