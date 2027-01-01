@@ -183,6 +183,29 @@ async def test_send_revalidates_before_writing():
     await transport.close()
 
 
+async def test_queued_send_rechecks_access_after_the_preceding_write():
+    peer = Peer()
+    transport = await peer.connect()
+    peer.release.clear()
+    first = asyncio.create_task(transport.send(ACK))
+    await peer.writing.wait()
+    permitted = True
+
+    async def check():
+        if not permitted:
+            raise PermissionError
+
+    queued = asyncio.create_task(transport.send(ACK, before_write=check))
+    await asyncio.sleep(0)
+    permitted = False
+    peer.release.set()
+    await first
+    with pytest.raises(PermissionError):
+        await queued
+    assert peer.writes == [{"type": "websocket.send", "text": encode_message(ACK, sender="server")}]
+    await transport.close()
+
+
 async def test_slow_send_allows_reads_but_serializes_writes():
     peer = Peer()
     transport = await peer.connect()

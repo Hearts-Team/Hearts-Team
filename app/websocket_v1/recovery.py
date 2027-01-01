@@ -115,7 +115,7 @@ async def recover(
             size = sum(len(encode_message(f, sender="server").encode("utf-8")) for f in frames)
         except ValueError:
             return None
-        if supports is not None and not all(supports(f) for f in frames):
+        if supports is not None and not all(supports(f.model_copy(deep=True)) for f in frames):
             return None
         candidate = (state, frames)
         return size
@@ -153,12 +153,17 @@ async def send_recovery(
     assert isinstance(sync, Sync)
     wait = sync.view.approval or sync.view.clarification
     expires = datetime.fromisoformat(wait.expires_at) if wait and wait.expires_at else None
+
+    async def check_access() -> None:
+        if not await allowed(sync.model_copy(deep=True)) or (
+            expires and datetime.now(UTC) >= expires
+        ):
+            raise Rejected(403, "FORBIDDEN")
+        if sync.mode == "replay" and monotonic() >= deadline:
+            raise TimeoutError
+
     remaining = deadline - monotonic() if sync.mode == "replay" else None
     async with asyncio.timeout(remaining):
         for frame in frames:
-            if not await allowed(sync) or (expires and datetime.now(UTC) >= expires):
-                raise Rejected(403, "FORBIDDEN")
-            if sync.mode == "replay" and monotonic() >= deadline:
-                raise TimeoutError
-            await transport.send(frame)
+            await transport.send(frame, before_write=check_access)
     return sync

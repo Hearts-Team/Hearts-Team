@@ -13,7 +13,7 @@ from app.runtime.queue.commands import Rejected
 from app.websocket_v1 import InvalidMessage, encode_message, validate_message
 from app.websocket_v1.messages import Cursor, Subscribe
 from app.websocket_v1.recovery import recover, send_recovery
-from app.websocket_v1.transport import MessageTransport, TransportClosed
+from app.websocket_v1.transport import TransportClosed
 
 pytestmark = pytest.mark.anyio
 
@@ -79,6 +79,15 @@ def agent(seq):
     return views.Position(seq=seq, revision=5, kind="agent", status="running")
 
 
+class Transport:
+    def __init__(self):
+        self.write = AsyncMock()
+
+    async def send(self, message, *, before_write):
+        await before_write()
+        await self.write(message)
+
+
 async def test_full_window_does_not_hold_back_sync_or_reuse_an_old_action(subscription):
     wait = uuid4()
     expires = datetime.now(UTC) + timedelta(minutes=3)
@@ -89,14 +98,13 @@ async def test_full_window_does_not_hold_back_sync_or_reuse_an_old_action(subscr
         wait_id=wait,
         expires_at=expires,
     )
-    transport = AsyncMock(spec=MessageTransport)
+    transport = Transport()
     allowed = AsyncMock(return_value=True)
     sync = await send_recovery(
         transport, source, source.scope, subscription, allowed=allowed, **source.options
     )
-    sent = [call.args[0] for call in transport.send.await_args_list]
+    sent = [call.args[0] for call in transport.write.await_args_list]
     assert len(sent) == allowed.await_count == 65
-    transport.receive.assert_not_called()
     assert [event.seq for event in sent[:-1]] == list(range(9, 73))
     assert {event.revision for event in sent[:-1]} == {5}
     assert sent[-1] == sync and sync.mode == "replay" and sync.through == 72
@@ -143,7 +151,7 @@ async def test_fallback_never_sends_a_prefix_or_creates_a_legacy_wait(subscripti
         source.options["deadline"] = monotonic()
     elif reason == "first":
         subscription.after = None
-    transport = AsyncMock(spec=MessageTransport)
+    transport = Transport()
     sync = await send_recovery(
         transport,
         source,
@@ -152,7 +160,7 @@ async def test_fallback_never_sends_a_prefix_or_creates_a_legacy_wait(subscripti
         allowed=AsyncMock(return_value=True),
         **source.options,
     )
-    transport.send.assert_awaited_once_with(sync)
+    transport.write.assert_awaited_once_with(sync)
     assert sync.mode == "snapshot" and sync.through == 0
     assert sync.view_id == str(source.snapshot.view_id)
     assert sync.view.model_dump(exclude_unset=True) == {"status": "waiting_approval"}
@@ -169,13 +177,13 @@ async def test_stops_before_confirming_a_partial_replay(subscription, reason, mo
         expires_at=expires,
     )
     source.deny = reason == "denied"
-    transport = AsyncMock(spec=MessageTransport)
+    transport = Transport()
     allowed = AsyncMock(return_value=True)
     error = Rejected
     if reason == "revoked":
         allowed.side_effect = [True, False]
     elif reason == "closed":
-        transport.send.side_effect = TransportClosed("closed")
+        transport.write.side_effect = TransportClosed("closed")
         error = TransportClosed
     elif reason == "timeout":
 
@@ -184,14 +192,59 @@ async def test_stops_before_confirming_a_partial_replay(subscription, reason, mo
                 "app.websocket_v1.recovery.monotonic", lambda: source.options["deadline"]
             )
 
-        transport.send.side_effect = slow_send
+        transport.write.side_effect = slow_send
         error = TimeoutError
     with pytest.raises(error):
         await send_recovery(
             transport, source, source.scope, subscription, allowed=allowed, **source.options
         )
-    sent = [call.args[0] for call in transport.send.await_args_list]
+    sent = [call.args[0] for call in transport.write.await_args_list]
     assert [frame.seq for frame in sent] == ([] if reason in {"denied", "expired"} else [9])
+
+
+async def test_deadline_passed_after_runtime_selected_replay_blocks_first_write(
+    subscription, monkeypatch
+):
+    source = Source(subscription, [agent(9)])
+    transport = Transport()
+    # Runtime 대역은 실제 단조 시계로 판정한다. 복구 모듈로 돌아올 때는 기한이 지났다.
+    monkeypatch.setattr("app.websocket_v1.recovery.monotonic", lambda: source.options["deadline"])
+    with pytest.raises(TimeoutError):
+        await send_recovery(
+            transport,
+            source,
+            source.scope,
+            subscription,
+            allowed=AsyncMock(return_value=True),
+            **source.options,
+        )
+    transport.write.assert_not_called()
+
+
+async def test_callbacks_cannot_change_the_size_checked_messages(subscription):
+    source = Source(subscription, [agent(9)])
+    transport = Transport()
+
+    def supports(frame):
+        if frame.type == "event":
+            frame.data.message = "검사기에서 추가한 본문"
+        return True
+
+    async def allowed(sync):
+        sync.view.message = "권한 확인 중 추가한 본문"
+        return True
+
+    await send_recovery(
+        transport,
+        source,
+        source.scope,
+        subscription,
+        allowed=allowed,
+        supports=supports,
+        **source.options,
+    )
+    event, sync = [call.args[0] for call in transport.write.await_args_list]
+    assert event.data.message is None and sync.view.message is None
 
 
 @pytest.mark.parametrize(
