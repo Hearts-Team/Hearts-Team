@@ -43,6 +43,7 @@ from app.contracts.interfaces import ActionConflict, Arguments, ToolSpec
 from app.contracts.operations import BlockReason, RecheckPolicy
 from app.core.config import RUNTIME_RETENTION_MINUTES
 from app.core.usage import log_phase
+from app.core.worker import active_turn
 from app.integration.connectors.kat import (
     MAX_SECONDS,
     OUTCOMES,
@@ -609,6 +610,16 @@ class PhoneService:
                 call.agent = agent
                 # 재시작 후 발신을 요청했을 가능성이 있는지 구분할 수 있게 먼저 저장한다.
                 await self._save(call)
+                lease = active_turn.get()
+                if lease:
+                    try:
+                        await lease.check()
+                    except Exception:
+                        # 별도로 실행 중인 발신 태스크에는 Worker의 취소가 전파되지 않는다.
+                        call.agent = None
+                        call.error = "실행 권한을 확인할 수 없어 발신하지 않았습니다."
+                        await self._save(call)
+                        return
                 if call._stopped and call._stopped.is_set():
                     # 준비·저장 중에 취소되었으면 여기서 끝낸다. 발신 후에는 영수증을 보존한다.
                     call.agent = None

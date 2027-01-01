@@ -63,6 +63,7 @@ from app.core.config import (
 )
 from app.core.throttling import failure_code
 from app.core.usage import active_usage
+from app.core.worker import active_turn
 from app.memory.evidence import MemoryChanged, MemoryInput
 
 from . import chat_decision, planner
@@ -1988,8 +1989,11 @@ class AgentRuntime:
         trace.raise_if_stopped()
         if self.memory:
             await self.memory.require_original()
+        lease = active_turn.get()
+        if lease and not check:
+            await lease.change(action)
         try:
-            return await trace.invoke_tool(
+            result = await trace.invoke_tool(
                 action.tool_name,
                 self._run_approved(spec, action.model_copy(deep=True), check),
                 action.arguments,
@@ -2000,6 +2004,9 @@ class AgentRuntime:
         except Exception:
             # 실행 오류는 추적에 남기되 원본 예외나 잘못된 작업의 결과는 전달하지 않는다.
             return self._unknown_result(action)
+        if lease and result.outcome != ToolOutcome.UNKNOWN:
+            await lease.change(action, result.outcome)
+        return result
 
     @staticmethod
     async def _run_approved(spec: ToolSpec, action: Action, recovering: bool) -> ToolResult:

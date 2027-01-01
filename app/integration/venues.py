@@ -15,6 +15,7 @@ from app.contracts import Scope
 from app.contracts._base import Contract
 from app.contracts.agenda import AgendaEntry
 from app.core.config import CLARIFICATION_TTL
+from app.core.worker import active_turn
 from app.integration.agenda import Agenda
 from app.integration.notice_times import SEOUL
 from app.integration.widget_store import owner_key
@@ -371,6 +372,11 @@ class Book:
 
     async def _save(self, ledger: Ledger, *, agenda: Agenda | None = None) -> None:
         store = self.storage.store
+        if agenda is None and isinstance(store, RuntimeStore) and active_turn.get():
+            # 응답에 붙일 일정 초안·후속 링크도 예약과 같은 실행권 검사 안에서 쓴다.
+            async with Agenda.edit(store, self.scope) as edit:
+                await self._save(ledger, agenda=edit)
+            return
         value = ledger.model_dump(mode="json")
         if agenda is not None and isinstance(store, RuntimeStore):
             # 확인한 장부만 갱신한다. 만료된 행을 다시 만들거나 읽기만으로 기한을 늘리지 않는다.

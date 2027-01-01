@@ -19,6 +19,7 @@ from pydantic import AwareDatetime, BaseModel, Field, ValidationError, model_val
 from pydantic_core import from_json
 
 from app.contracts import Memory, Scope
+from app.core.worker import guard_commit
 
 # 저장소는 개수 제한 없이 읽는 방법을 제공하지 않는다.
 NO_LIMIT = 2**31 - 1
@@ -217,7 +218,7 @@ class MemoryPostgresStore(AsyncPostgresStore):
     async def _write_memory(self, namespace, key, value):
         prefix = ".".join(namespace)
         marker = ".".join(_forgotten(namespace))
-        async with self.conn.connection() as conn, conn.transaction():
+        async with self.conn.connection() as conn, conn.transaction(), guard_commit(conn):
             await _lock_key(conn, prefix, key)
             if value is None:
                 await _mark_forgotten(conn, marker, key)
@@ -343,7 +344,7 @@ class MemoryStore:
                     if item.namespace == self.namespace and item.key.startswith(SENSITIVE):
                         self.store.delete(self.namespace, item.key)
             return decided
-        async with pool.connection() as conn, conn.transaction():
+        async with pool.connection() as conn, conn.transaction(), guard_commit(conn):
             # 첫 선택에는 잠글 행이 없으므로 먼저 만든다. 동시에 온 다른 첫 선택은 여기서 기다린다.
             await conn.execute(
                 "INSERT INTO store (prefix, key, value) VALUES (%s, %s, %s) "
@@ -390,7 +391,7 @@ class MemoryStore:
                 self.store.get(self.received_namespace, started).created_at = said_at
         else:
             prefix = ".".join(self.received_namespace)
-            async with pool.connection() as conn, conn.transaction():
+            async with pool.connection() as conn, conn.transaction(), guard_commit(conn):
                 await conn.execute(
                     "INSERT INTO store (prefix, key, value, created_at) "
                     "SELECT %s, %s, '{}'::jsonb, %s "
@@ -464,7 +465,7 @@ class MemoryStore:
                 # 메모리 저장소는 저장한 시각만 남기므로 저장한 항목의 시각을 바꾼다.
                 self.store.get(put.namespace, put.key).created_at = said_at
             return Saved(saved, refused)
-        async with pool.connection() as conn, conn.transaction():
+        async with pool.connection() as conn, conn.transaction(), guard_commit(conn):
             # 같은 말을 동시에 저장하는 요청끼리 서로 기다리지 않도록 같은 순서로 잠근다.
             for key in sorted(rows | private):
                 await _lock_key(conn, ".".join(self.namespace), key)
@@ -524,7 +525,7 @@ class MemoryStore:
             self.store.delete(self.namespace, key)
             return new
         prefix, marker = ".".join(self.namespace), ".".join(forgotten)
-        async with pool.connection() as conn, conn.transaction():
+        async with pool.connection() as conn, conn.transaction(), guard_commit(conn):
             await _lock_key(conn, prefix, key)
             if sensitive:
                 # FOR SHARE는 저장이 끝날 때까지 철회를 기다리게 한다.
