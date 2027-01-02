@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import os
 import re
 import time
 import traceback
@@ -518,6 +519,26 @@ def test_s3_requests_are_encrypted_and_errors_hide_the_name(s3):
             with pytest.raises(BlobError) as caught:
                 await call
             assert name not in "".join(traceback.format_exception(caught.value))
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX 파일 권한")
+def test_local_store_creates_private_files_and_preserves_existing_folder(tmp_path):
+    folder = tmp_path / "files"
+    assert LocalBlobs(folder).folder.stat().st_mode & 0o077 == 0
+    folder.chmod(0o750)
+    blobs = LocalBlobs(folder)
+    name = "a" * 32
+
+    async def scenario():
+        await blobs.put(name, b"first")
+        assert (folder / name).stat().st_mode & 0o077 == 0
+        assert folder.stat().st_mode & 0o777 == 0o750
+        await blobs.put(name, b"next")
+        assert await blobs.get(name) == b"next"
+        await blobs.delete(name)
+        assert await blobs.get(name) is None
 
     asyncio.run(scenario())
 
