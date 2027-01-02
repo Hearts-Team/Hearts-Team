@@ -5,7 +5,7 @@ import json
 import tempfile
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from langchain_core.messages import AIMessage
@@ -18,6 +18,106 @@ from .test_preview import Script, tool
 pytestmark = pytest.mark.chromium
 
 ORIGIN = "https://shop.example.invalid"
+
+
+def test_session_receipt_fences_steps_and_cleanup_precedes_next_context(monkeypatch):
+    from playwright.async_api import Browser, BrowserContext
+
+    from app.interaction.computer_use import worker
+
+    original = BrowserContext.new_page
+    create = Browser.new_context
+    contexts = []
+
+    async def new_context(browser, **options):
+        context = await create(browser, **options)
+        contexts.append(context)
+        return context
+
+    async def new_page(context):
+        async def fixture(route):
+            await route.fulfill(content_type="text/html", body="<title>Public</title><p>test</p>")
+
+        await context.route("**/*", fixture)
+        return await original(context)
+
+    async def timeout(*args):
+        raise TimeoutError
+
+    monkeypatch.setattr(Browser, "new_context", new_context)
+    monkeypatch.setattr(BrowserContext, "new_page", new_page)
+
+    async def run(directory):
+        server = asyncio.create_task(worker.serve(directory))
+        path = directory / "worker.sock"
+
+        async def connect():
+            reader, writer = await asyncio.open_unix_connection(path, limit=1024 * 1024)
+            session = str(uuid4())
+            writer.write(json.dumps({"session": session, "version": 1}).encode() + b"\n")
+            await writer.drain()
+            return reader, writer, session
+
+        try:
+            async with asyncio.timeout(30):
+                while not path.exists():
+                    if server.done():
+                        await server
+                    await asyncio.sleep(0.01)
+                r1, w1, a = await connect()
+                assert json.loads(await r1.readline()) == {"ready": a}
+                rc, wc, cancelled = await connect()
+                assert json.loads(await rc.readline()) == {"queue": "waiting"}
+                wc.write(json.dumps({"close": cancelled}).encode() + b"\n")
+                closed = json.loads(await asyncio.wait_for(rc.readline(), 3))
+                assert closed["cleaned"] == cancelled and UUID(closed["proof"])
+                assert len(contexts) == 1
+                wc.close()
+                r2, w2, b = await connect()
+                assert json.loads(await r2.readline()) == {"queue": "waiting"}
+                action = {
+                    "session": a,
+                    "seq": 1,
+                    "command": {"action": "open", "url": ORIGIN + "/"},
+                }
+                w1.write(json.dumps(action).encode() + b"\n")
+                frame = json.loads(await r1.readline())
+                assert frame["session"] == a and frame["seq"] == 1
+                assert frame["observation"]["title"] == "Public"
+                w1.write(json.dumps({"close": a}).encode() + b"\n")
+                closed = json.loads(await r1.readline())
+                assert closed["cleaned"] == a and UUID(closed["proof"])
+                assert not contexts[0].pages
+                assert json.loads(await r2.readline()) == {"queue": "acquired"}
+                assert json.loads(await r2.readline()) == {"ready": b}
+                # 이전 연결의 같은 순번을 다음 세션에 보내도 탐색하지 않는다.
+                w2.write(json.dumps(action).encode() + b"\n")
+                closed = json.loads(await r2.readline())
+                assert closed["error"] == "invalid_action"
+                assert closed["cleaned"] == b and UUID(closed["proof"])
+                assert len(contexts) == 2 and contexts[0] is not contexts[1]
+                assert not contexts[1].pages
+                w1.close()
+                w2.close()
+
+                monkeypatch.setattr(worker.Browser, "step", timeout)
+                r3, w3, c = await connect()
+                assert json.loads(await r3.readline()) == {"ready": c}
+                w3.write(json.dumps(action | {"session": c}).encode() + b"\n")
+                failed = json.loads(await r3.readline())
+                assert failed["session"] == c and failed["seq"] == 1
+                assert failed["observation"]["error"] == "navigation_timeout"
+                w3.write(json.dumps({"close": c}).encode() + b"\n")
+                closed = json.loads(await r3.readline())
+                assert closed["cleaned"] == c and UUID(closed["proof"])
+                assert len(contexts) == 3 and not contexts[2].pages
+                w3.close()
+        finally:
+            server.cancel()
+            await asyncio.gather(server, return_exceptions=True)
+
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+        asyncio.run(run(Path(tmp)))
 
 
 def test_real_worker_recovers_from_a_broken_link_once(monkeypatch):

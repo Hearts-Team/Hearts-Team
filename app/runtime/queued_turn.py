@@ -18,6 +18,7 @@ from app.contracts import Scope
 from app.core.config import RUNTIME_RETENTION_MINUTES
 from app.runtime.resume_turn import ResumeWrite, WaitConflict, recover_turn, resume_ref
 
+from .browser_session import Binding, BrowserService
 from .queue.commands import (
     Access,
     Decision,
@@ -97,6 +98,7 @@ class _Turn:
     task: asyncio.Task | None = None
     error: BaseException | None = None
     closed: bool = False
+    browsers: dict[UUID, Binding] = field(default_factory=dict)
 
 
 class _Jobs(JobQueue):
@@ -145,6 +147,11 @@ class _Jobs(JobQueue):
                     JOIN runtime.rt_run r USING(task_id)
                     WHERE t.handler=%s AND r.state='ended'
                       AND r.ended_at<clock_timestamp() - make_interval(mins => %s)
+                      AND NOT EXISTS (
+                          SELECT FROM runtime.rt_feature f JOIN runtime.rt_feature_reply p USING(command_id)
+                          WHERE f.run_id=r.run_id AND p.started_at IS NOT NULL
+                            AND f.stopped_by IS NULL AND p.result IS NULL
+                      )
                       AND NOT EXISTS (SELECT FROM runtime.rt_ticket h
                                       WHERE h.run_id=r.run_id AND NOT h.released)
                     ORDER BY r.ended_at LIMIT 100 FOR UPDATE OF r SKIP LOCKED
@@ -239,13 +246,19 @@ class TurnQueue:
                 "options": "-c search_path=runtime -c statement_timeout=5000",
             },
         )
+        self._turns: dict[UUID, _Turn] = {}
+        self.browser = BrowserService.for_turns(self._turns)
         handler = Handler(
-            _NAME, _VERSION, frozenset({Producer.DIRECT}), self._execute, self._authorize
+            _NAME,
+            _VERSION,
+            frozenset({Producer.DIRECT}),
+            self._execute,
+            self._authorize,
+            browser=self.browser,
         )
         self._jobs = _Jobs(self._pool, Registry(handler))
         self.reads = ReadIntake(self._jobs)
         self._workers = WorkerPool(self._jobs)
-        self._turns: dict[UUID, _Turn] = {}
         self._lock = asyncio.Lock()
         self._driver: asyncio.Task | None = None
         self._closed = False

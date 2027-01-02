@@ -220,6 +220,7 @@ class Handler:
     # 새 최종안의 소유 범위와 원 카드·버전 연결을 담당 기능에서 대조한다.
     authorize_edit: Callable[[Scope, UUID, UUID, UUID], bool] | None = None
     feature_read: "Service | None" = None
+    browser: "Service | None" = None
 
     def __post_init__(self):
         if not self.producers or self.version < 1 or not self.tools <= set(Tool):
