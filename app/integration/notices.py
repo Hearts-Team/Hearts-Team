@@ -44,9 +44,8 @@ class Unread(StrEnum):
     NO_TIME = (
         "no_time"  # 무슨 일인지, 언제인지 적혀 있지 않다. 이미 아는 일정을 알리는 글일 수는 있다.
     )
-    IGNORED = (
-        "ignored"  # 광고, 인증 값, 취소, 답을 정해 주려는 글, 해석하지 못한 글. 일정에 잇지 않는다.
-    )
+    CANCELLED = "cancelled"  # 그 일이 취소됐다고 모델이 읽었다. 일정에 잇지 않는다.
+    IGNORED = "ignored"  # 광고, 인증 값, 답을 정해 주려는 글, 해석하지 못한 글. 일정에 잇지 않는다.
 
 
 # 앱이 응답을 기다리는 동안 답을 받아야 한다. 재서 정한 값이 아니다.
@@ -122,8 +121,10 @@ async def read_notice(
             raise UnconfirmedRead
         logger.info("알림을 해석하지 못함: %s", reading)
         return Unread.IGNORED
-    if reading.steering or reading.cancelled:
+    if reading.steering:
         return Unread.IGNORED
+    if reading.cancelled:
+        return Unread.CANCELLED
     subject = _name(reading.subject or "")
     starts = confirm(reading.starts, reading.starts_words, sent, received)
     deadline = confirm(reading.deadline, reading.deadline_words, sent, received, deadline=True)
