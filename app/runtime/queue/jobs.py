@@ -4,6 +4,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from uuid import UUID, uuid4
 
+from psycopg import Rollback
 from psycopg.types.json import Jsonb
 
 from app.contracts.interfaces import ActionConflict
@@ -159,6 +160,7 @@ class JobQueue(Commands):
         *,
         reconcile=False,
         eligible: list[UUID] | None = None,
+        stopping: Callable[[], bool] | None = None,
     ) -> Ticket | None:
         async with self.transaction() as cur:
             state = await policy(cur)
@@ -184,7 +186,8 @@ class JobQueue(Commands):
                 (instance, worker),
             ):
                 raise Rejected(409, "WORKER_OCCUPIED")
-            if reconcile:
+            # 잠금을 기다리는 중 종료돼도 이미 커밋된 티켓은 위에서 대조한다.
+            if reconcile or (stopping is not None and stopping()):
                 return None
             supported = list(set(node["handlers"]).intersection(self.registry.keys()))
             blocked = list(self.unconfirmed)
@@ -265,7 +268,11 @@ class JobQueue(Commands):
                 (turn,),
             )
             await emit(cur, run_id, "assigned")
-        return ticket
+            # 쓰기 도중 종료되면 티켓, 도구 예약, 배정 차례와 이벤트를 함께 되돌린다.
+            if stopping is not None and stopping():
+                raise Rollback()
+            return ticket
+        return None
 
     async def sweep(self):
         await self.recover()
