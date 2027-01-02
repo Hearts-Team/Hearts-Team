@@ -31,6 +31,8 @@ class Appointment:
     def candidate(self, now: datetime) -> WidgetCandidate:
         upcoming = not self.all_day and self.start > now
         label = "종일" if self.all_day else f"{self.start:%H:%M}–{self.end:%H:%M}"
+        if not self.all_day and self.start.date() != self.end.date():
+            label = f"{self.start:%m/%d %H:%M}–{self.end:%m/%d %H:%M}"
         return WidgetCandidate(
             id=self.id,
             kind="schedule",
