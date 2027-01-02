@@ -94,14 +94,14 @@ def test_load_supports_legacy_db_json_and_rejects_tampered_role_or_database(tmp_
             db._load(tmp_path)
 
 
-def _fake_docker_env(monkeypatch, *, fail_restart=False, fail_worker_sql=False, fail_down=False):
-    """단일 컨테이너 기동·재기동·SQL·정리 호출을 기록하는 가짜 Docker 환경."""
+def _fake_docker_env(monkeypatch, *, fail_up=False, fail_worker_sql=False, fail_down=False):
+    """단일 컨테이너 기동·SQL·정리 호출을 기록하는 가짜 Docker 환경."""
     state = {
         "project": None,
         "running": False,
         "port": "49152",
         "up_calls": 0,
-        "restart_calls": 0,
+        "db_command": None,
         "down_calls": 0,
         "admin_scripts": [],
         "opened_urls": [],
@@ -133,14 +133,14 @@ def _fake_docker_env(monkeypatch, *, fail_restart=False, fail_worker_sql=False, 
                 state["up_calls"] += 1
                 state["project"] = project
                 state["running"] = True
+                if input:
+                    assert args[-5:] == ("-f", "-", "up", "-d", "db")
+                    state["db_command"] = json.loads(input)["services"]["db"]["command"]
+                if fail_up:
+                    raise db.LabError("up 실패")
                 return ""
             if "restart" in args:
-                if fail_restart:
-                    raise db.LabError("restart 실패")
-                state["restart_calls"] += 1
-                # 임시 포트가 재기동 후 바뀌는 실제 Docker 동작을 모사한다.
-                state["port"] = "49200"
-                return ""
+                pytest.fail("일회용 DB를 다시 시작했습니다.")
             if "down" in args:
                 if fail_down:
                     raise db.LabError("down 실패")
@@ -175,6 +175,14 @@ def _fake_docker_env(monkeypatch, *, fail_restart=False, fail_worker_sql=False, 
     return state
 
 
+def test_persistent_lab_keeps_postgres_durability_defaults(monkeypatch, tmp_path):
+    fake = _fake_docker_env(monkeypatch)
+    db.start(tmp_path)
+    assert fake["up_calls"] == 1
+    assert fake["db_command"] is None
+    assert "ALTER SYSTEM" not in "\n".join(fake["admin_scripts"])
+
+
 def test_run_tests_workers_starts_single_container_and_provisions_isolated_dbs(monkeypatch):
     fake = _fake_docker_env(monkeypatch)
     seen = {}
@@ -198,27 +206,34 @@ def test_run_tests_workers_starts_single_container_and_provisions_isolated_dbs(m
     assert db.run_tests(["tests/sample.py"], workers=4) == 0
 
     assert fake["up_calls"] == 1
-    assert fake["restart_calls"] == 1
+    assert fake["db_command"] == [
+        "postgres",
+        "-c",
+        "fsync=off",
+        "-c",
+        "synchronous_commit=off",
+        "-c",
+        "full_page_writes=off",
+        "-c",
+        "max_connections=200",
+    ]
     assert fake["down_calls"] == 1
     assert not seen["root"].exists()
 
-    # 재기동 후 바뀐 포트(49200)가 모든 워커 URL에 반영되고 역할·DB·비밀번호·표식이 모두 다르다.
+    # 할당받은 포트가 모든 워커 URL에 반영되고 역할·DB·비밀번호·표식이 모두 다르다.
     assert len(seen["labs"]) == 4
     urls = [url for url, _ in seen["labs"]]
-    assert all("@127.0.0.1:49200/" in url for url in urls)
+    assert all("@127.0.0.1:49152/" in url for url in urls)
     assert [url.rsplit("/", 1)[1] for url in urls] == [f"hearts_memory_lab_{i}" for i in range(4)]
     assert len({rec["password"] for rec in seen["worker_records"]}) == 4
     assert len({rec["marker"] for rec in seen["worker_records"]}) == 4
     assert len({rec["project"] for rec in seen["worker_records"]}) == 1
     assert seen["worker_modes"] == [{0o600}] * 4
 
-    # xdist 옵션과 일회용 PG 설정(max_connections 포함), 워커 권한 격리, 종료 시 전체 역할 감시 확인.
+    # xdist 옵션과 워커 권한 격리, 종료 시 전체 역할 감시 확인.
     assert ["-n", "4", "--dist", "worksteal", "--max-worker-restart=0"] == seen["command"][7:12]
     all_sql = "\n".join(fake["admin_scripts"])
-    assert "ALTER SYSTEM SET fsync = off;" in all_sql
-    assert "ALTER SYSTEM SET synchronous_commit = off;" in all_sql
-    assert "ALTER SYSTEM SET full_page_writes = off;" in all_sql
-    assert "ALTER SYSTEM SET max_connections = 200;" in all_sql
+    assert "ALTER SYSTEM" not in all_sql
     for i in range(4):
         assert f"REVOKE ALL ON DATABASE hearts_memory_lab_{i} FROM PUBLIC;" in all_sql
         assert (
@@ -233,7 +248,7 @@ def test_run_tests_workers_starts_single_container_and_provisions_isolated_dbs(m
 
 @pytest.mark.parametrize(
     ("failure_flag", "match"),
-    [("fail_restart", "restart 실패"), ("fail_worker_sql", "worker SQL 실패")],
+    [("fail_up", "up 실패"), ("fail_worker_sql", "worker SQL 실패")],
 )
 def test_partial_worker_provisioning_failure_cleans_up_container_and_dirs(
     monkeypatch, failure_flag, match
