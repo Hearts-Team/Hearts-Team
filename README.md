@@ -223,11 +223,11 @@ API 서버의 `.env`에서 `WEB_SEARCH_PROVIDER`로 대화 모델의 `web_search
 
 주변 장소 찾기는 `KAKAO_REST_API_KEY`를 넣으면 켜집니다. [카카오 디벨로퍼스](https://developers.kakao.com)에서 앱의 **카카오맵 > 사용 설정**을 켜고 REST API 키를 사용합니다. 무료 사용량은 개발자 계정에서 처음 활성화한 앱에만 제공됩니다. [앱과 주고받는 규격](docs/interfaces.md#주변-장소-찾기)
 
-공용 서버에서는 주변 장소 찾기를 꺼 두었습니다. `docker-compose.yml`이 이 키를 API에 전달하지 않으므로 서버의 `.env`에 값이 있어도 켜지지 않습니다. 켜려면 아래 순서를 따릅니다.
+공용 서버에서는 `/opt/hearts/.env`에 이 키가 있으면 켜지고, 키를 지우고 다시 배포하면 꺼집니다. 켤 때는 아래 순서를 따릅니다.
 
-1. [남은 결정과 확인할 설정](docs/privacy.md#남은-결정과-확인할-설정)에서 카카오 로컬 API의 처리 조건과 현재 위치 항목을 팀과 정합니다.
-2. 호스트의 [진단 로그 전송기](docs/development.md#공용-서버의-진단-로그-전송)를 먼저 갱신합니다. 이전 전송기는 새 도구 이름을 모릅니다.
-3. `/opt/hearts/.env`에 키를 넣고, `docker-compose.yml`의 `api` 환경에 `KAKAO_REST_API_KEY: "${KAKAO_REST_API_KEY:-}"`를 더해 배포합니다. [설정 전달 검사](tests/deploy/test_compose_settings.py)의 `NOT_PASSED`에서도 이름을 지웁니다.
+1. 호스트의 [진단 로그 전송기](docs/development.md#공용-서버의-진단-로그-전송)를 먼저 갱신합니다. 이전 전송기는 새 도구 이름을 모릅니다.
+2. `/opt/hearts/.env`에 키를 넣고 최신 `dev`를 다시 배포합니다.
+3. `GET /config`의 `location_requests`가 true인지 확인합니다.
 
 OpenAI 또는 Bedrock 모드에서 `browser_use`가 실행 설정에 보이면 “https://playwright.dev/python/ 에서 Get started 링크를 열고 설치 방법을 알려줘”처럼 요청합니다. 일반 질문과 가상 일정 조회에는 브라우저가 필요 없습니다. Mock은 기존 일정 도구만 사용합니다.
 
