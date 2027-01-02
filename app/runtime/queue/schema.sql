@@ -131,6 +131,14 @@ CREATE TABLE IF NOT EXISTS runtime.rt_resource (
     operation_id uuid UNIQUE,
     closed_at timestamptz
 );
+-- 모의 회선만 서버 시계로 끝난다. 실전화의 종료 증거를 시간으로 추정하지 않는다.
+CREATE TABLE IF NOT EXISTS runtime.rt_mock_line (
+    call_id uuid PRIMARY KEY REFERENCES runtime.rt_resource ON DELETE CASCADE,
+    receipt_id uuid UNIQUE NOT NULL,
+    report_at timestamptz NOT NULL,
+    end_at timestamptz NOT NULL,
+    cancelled boolean NOT NULL DEFAULT false
+);
 CREATE INDEX IF NOT EXISTS rt_tools ON runtime.rt_resource(tool) WHERE closed_at IS NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS rt_proof ON runtime.rt_resource(proof_id) WHERE proof_id IS NOT NULL;
 

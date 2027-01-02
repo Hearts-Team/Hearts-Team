@@ -34,6 +34,7 @@ from .queue.commands import (
 from .queue.jobs import JobQueue
 from .queue.pool import WorkerPool
 from .queue.receipts import Intake
+from .queue.resources import finish_mock_lines
 from .queue.store import capacity
 from .read_intake import READ_KEY_PATTERN, ReadAdmission, ReadIntake, is_read_key
 from .worker_turn import TurnLease
@@ -125,6 +126,8 @@ class _Jobs(JobQueue):
     async def sweep(self):
         # 이 풀은 원 프로세스에서 발급한 턴만 담당한다. 다른 처리기의 외부 작업,
         # 대기, 회수나 재실행 판정을 대신하지 않는다.
+        async with self.transaction() as cur:
+            await finish_mock_lines(cur)
         now = asyncio.get_running_loop().time()
         if now >= self._next_prune:
             self._next_prune = now + 60
@@ -134,6 +137,12 @@ class _Jobs(JobQueue):
     async def prune_turns(self):
         # 종료된 자체 턴과 그 영수증만 정리한다. 실행권 반납이 불명인 행은 남긴다.
         async with self.transaction() as cur:
+            await cur.execute(
+                """DELETE FROM runtime.rt_resource r USING runtime.rt_mock_line m
+                   WHERE r.call_id=m.call_id AND r.claim_id IS NULL
+                     AND r.closed_at<clock_timestamp()-make_interval(mins => %s)""",
+                (RUNTIME_RETENTION_MINUTES,),
+            )
             await cur.execute(
                 """DELETE FROM runtime.rt_receipt
                    WHERE kind='request' AND state='issued' AND expires_at<=clock_timestamp()
@@ -199,6 +208,14 @@ async def erase_turns(conn, scope: Scope) -> bool:
     )
     if await pending.fetchone():
         return False
+    if await (
+        await conn.execute("SELECT 1 WHERE to_regclass('runtime.rt_mock_line') IS NOT NULL")
+    ).fetchone():
+        await conn.execute(
+            """DELETE FROM runtime.rt_resource r USING runtime.rt_mock_line m
+               WHERE r.call_id=m.call_id AND r.owner->>'user_id'=%s AND r.owner->>'assistant_id'=%s""",
+            pair[1:],
+        )
     await conn.execute(
         """DELETE FROM runtime.rt_receipt WHERE kind='request' AND state='issued'
            AND key_id::text LIKE %s
@@ -257,6 +274,9 @@ class TurnQueue:
             browser=self.browser,
         )
         self._jobs = _Jobs(self._pool, Registry(handler))
+        from .mock_phone import MockPhones
+
+        self.mock_phones = MockPhones(self._jobs)
         self.reads = ReadIntake(self._jobs)
         self._workers = WorkerPool(self._jobs)
         self._lock = asyncio.Lock()

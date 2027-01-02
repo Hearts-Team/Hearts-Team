@@ -622,6 +622,7 @@ class StartQueue(BaseModel):
     runtime: Literal["7a"]
     agent_loop: Literal["7c", "7c-tools"] | None = None
     browser_route: Literal["14-8-1"] | None = None
+    phone_route: Literal["14-8-2"] | None = None
     previous_run_id: UUID | None = None
     llm_gateway: GatewayPolicy | None = None
 
@@ -693,6 +694,16 @@ async def submit_read(body: SubmitRead, request: Request) -> RunView:
 
 
 async def start_queue(body: StartQueue, request: Request) -> RunView:
+    if body.phone_route and (
+        request.url.path != "/runs/queue"
+        or body.agent_loop is not None
+        or body.mode == "mock"
+        or request.state.scope.account_id is not None
+    ):
+        raise HTTPException(
+            422,
+            "채팅 모의 전화는 Playground의 7a 기존 루프와 OpenAI 또는 Bedrock에서만 지원합니다.",
+        )
     if body.browser_route and (
         request.url.path != "/runs/queue"
         or body.mode == "mock"
@@ -733,6 +744,7 @@ async def _start_selected(body: StartGateway | StartQueue, request: Request) -> 
         llm_gateway=body.llm_gateway,
         queued=isinstance(body, StartQueue),
         browser_route=body.browser_route if isinstance(body, StartQueue) else None,
+        phone_route=body.phone_route if isinstance(body, StartQueue) else None,
     )
 
 
@@ -775,6 +787,7 @@ async def begin_run(
     llm_gateway: GatewayPolicy | None = None,
     queued: bool = False,
     browser_route: Literal["14-8-1"] | None = None,
+    phone_route: Literal["14-8-2"] | None = None,
     read_admission: ReadAdmission | None = None,
     android_chat: bool = False,
     chat_round: UUID | None = None,
@@ -867,6 +880,7 @@ async def begin_run(
                     body.previous_run_id,
                     getattr(request.state, "usage_key_id", None),
                     browser_route,
+                    phone_route,
                 )
                 if queued
                 else None
@@ -889,6 +903,7 @@ async def begin_run(
                 (read_admission is not None and read_admission.run_id != run.id)
                 or run.read_loop != read_loop
                 or run.browser_route != browser_route
+                or run.phone_route != phone_route
                 or (run.tool_read is not None) != real_tools
                 # Android는 큐와 모델 정책을 지정하지 않는다. 재전송에는 최초 배정을 유지한다.
                 or (
@@ -1019,6 +1034,8 @@ async def begin_run(
     previous_visit = None
     # 모델 제공자를 바꾸면 앞에서 주고받은 말을 새 제공자에 보내지 않는다.
     if before and before.task.scope == request.state.scope and before.mode == body.mode:
+        if before.phone_route != phone_route:
+            raise HTTPException(409, "모의 전화 모드를 바꾸면 새 대화로 시작하세요.")
         if before.chat_only and (
             before.usage_key_id != getattr(request.state, "usage_key_id", None)
             or chat_round != before.venues.round_id
@@ -1045,7 +1062,7 @@ async def begin_run(
         request.state.scope,
         voice=body.voice,
         voice_character=body.voice_character,
-        phone=getattr(request.app.state, "phone", None),
+        phone=None if phone_route else getattr(request.app.state, "phone", None),
         storage=storage,
         request_id=body.request_id,
         record_start=started,
@@ -1054,6 +1071,7 @@ async def begin_run(
         tool_read=tool_read,
         queued=queued,
         browser_route=browser_route,
+        phone_route=phone_route,
         decision_7c=android_chat and queued and getattr(request.state, "android_decision", False),
         gateway_routes=gateway_routes,
         log_key_id=getattr(request.state, "log_key_id", None),

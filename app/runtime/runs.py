@@ -274,6 +274,9 @@ class RunView(BaseModel):
     decision_policy: SkipJsonSchema[Literal["7c"] | None] = Field(
         default=None, exclude_if=lambda v: v is None
     )
+    phone_route: SkipJsonSchema[Literal["14-8-2"] | None] = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     browser_route: SkipJsonSchema[Literal["14-8-1"] | None] = Field(
         default=None, exclude_if=lambda v: v is None
     )
@@ -323,6 +326,7 @@ class RunRecord(BaseModel):
     worker_outcome: ToolOutcome | None = Field(default=None, exclude_if=lambda v: v is None)
     resume_input: UUID | None = Field(default=None, exclude_if=lambda v: v is None)
     decision_7c: bool = Field(default=False, strict=True, exclude_if=lambda v: not v)
+    phone_route: Literal["14-8-2"] | None = Field(default=None, exclude_if=lambda v: v is None)
     browser_route: Literal["14-8-1"] | None = Field(default=None, exclude_if=lambda v: v is None)
     queued_previous: UUID | None = Field(default=None, exclude_if=lambda v: v is None)
     venues: VenueTools | None = Field(default=None, exclude_if=lambda v: v is None)
@@ -609,6 +613,7 @@ class Run:
         tool_read: "PlaygroundRead | None" = None,
         queued: bool = False,
         browser_route: Literal["14-8-1"] | None = None,
+        phone_route: Literal["14-8-2"] | None = None,
         decision_7c: bool = False,
         gateway_routes: ModelRoutes | None = None,
         files: Sequence[UUID] = (),
@@ -636,6 +641,7 @@ class Run:
         self.tool_read = tool_read
         self.queued = queued
         self.browser_route = browser_route
+        self.phone_route = phone_route
         self.decision_7c = decision_7c
         self.request_id = request_id
         self.location = location
@@ -655,7 +661,10 @@ class Run:
             tool_read.received_at if tool_read else record_start or conversation.now()
         )
         self._bind_recorder(self.received_at)
-        if not learn:
+        if phone_route:
+            # 모의 통화는 실제 기억을 읽거나 학습하지 않으며 다른 대화로 이어 보내지 않는다.
+            self._sealed = True
+        elif not learn:
             # 서버가 쓴 문장을 사용자의 말로 기억하지 않는다. 기억을 골라 쓰는 일은 그대로 한다.
             self.memory_note = ""
             # 서버가 어떤 기억을 보고 쓴 문장인지 이 실행은 모른다.
@@ -699,6 +708,7 @@ class Run:
         self.recorder: Callable[..., None] | None = None
         self.queued = False
         self.browser_route = None
+        self.phone_route = None
         self.decision_7c = False
         self._turn_key: UUID | None = None
         self._incoming: _Incoming | None = None
@@ -867,6 +877,23 @@ class Run:
             raise ValueError("메모리 전용 조회는 복원할 수 없습니다.")
         if record.resume_input and (not record.worker_turn or record.waiting):
             raise ValueError("잘못된 7a 후속 접수입니다.")
+        if record.phone_route:
+            if (
+                not record.worker_turn
+                or record.mode == "mock"
+                or record.task.scope.account_id is not None
+                or record.decision_7c
+                or record.memory_note is not None
+                or record.memory_plan is not None
+                or record.approval
+                and record.approval.action.tool_name == "make_phone_call"
+            ):
+                raise ValueError("모의 전화 실행의 원 경로가 일치하지 않습니다.")
+            run.phone = None
+            run.phone_route = record.phone_route
+            run._sealed = True
+        elif record.approval and record.approval.action.tool_name == "simulate_phone_call":
+            raise ValueError("모의 전화 경로가 없습니다.")
         if record.browser_route and (
             record.mode == "mock" or record.task.scope.account_id is not None
         ):
@@ -1345,6 +1372,7 @@ class Run:
         return RunView(
             runtime="7a" if self.queued else None,
             browser_route=self.browser_route,
+            phone_route=self.phone_route,
             decision_policy="7c" if self.decision_7c else None,
             llm_gateway=self.routes.llm_gateway if self.routes else None,
             agent_loop="7c-tools" if self.tool_read else "7c" if self.read_loop else None,
@@ -1532,6 +1560,7 @@ class Run:
                                 self._prior_id,
                                 self.usage_key_id,
                                 self.browser_route,
+                                self.phone_route,
                             )
                             if self.queued
                             else None,
@@ -1596,6 +1625,7 @@ class Run:
             worker_turn=self._turn_key,
             decision_7c=self.decision_7c,
             browser_route=self.browser_route,
+            phone_route=self.phone_route,
             queued_previous=self._prior_id if self.queued else None,
             check=self.check,
             view_version=self.view_version,
@@ -2145,7 +2175,14 @@ class Run:
             self.has_file_tools = True
         elif self.files:
             rules.append(file_tools.UNREADABLE_RULES)
-        if self.mode != "mock" and self.phone:
+        if self.phone_route:
+            from .mock_phone import RULES, simulated_tool
+
+            rules.append(RULES)
+            tools.append(
+                simulated_tool(self.storage.turns, self.trace.stop_requested, self.usage_key_id)
+            )
+        elif self.mode != "mock" and self.phone:
             rules.append(PHONE_RULES)
             tools.append(
                 phone_tool(self.phone, stopped=self.trace.stop_requested if self.trace else None)
@@ -2602,6 +2639,8 @@ class Run:
             ToolOutcome.UNKNOWN: "승인한 작업의 처리 결과를 확인할 수 없습니다.",
         }[outcome]
         status = TaskStatus.FAILED if outcome == ToolOutcome.FAILED else TaskStatus.PARTIAL_FAILED
+        if self.phone_route:
+            message = "모의 전화 실행입니다. 실제 발신은 없습니다. " + message
         await self._finish(status, message + " 다시 실행하지 않았습니다.")
 
     async def _lookup_interrupted(self) -> ToolOutcome:
@@ -2848,7 +2887,7 @@ class Run:
                         self.mode != "mock" and conversation.enabled()
                     ):
                         reply, skip_extraction = self._reply_options()
-                    if reply and conversation.enabled():
+                    if reply and not self.phone_route and conversation.enabled():
                         active = await conversation.load_active(
                             self.task, self.storage.store, self.now()
                         )
@@ -2929,6 +2968,7 @@ class Run:
                 self.check is None
                 and self.mode != "mock"
                 and conversation.enabled()
+                and not self.phone_route
                 and self.approval is None
                 and self.clarification is None
             ):

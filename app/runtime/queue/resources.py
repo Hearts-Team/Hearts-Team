@@ -153,35 +153,56 @@ async def start_manual_phone(
     async with queue._request("TOOL_UNCONFIRMED") as cur:
         # Agent 배정과 같은 잠금이다. 수동 통화는 Worker를 사용하지 않는다.
         await policy(cur)
-        if await one(
-            cur,
-            """
-            SELECT 1 FROM runtime.rt_resource WHERE operation_id=%s
-            UNION ALL SELECT 1 FROM runtime.rt_run WHERE operation_id=%s
-            """,
-            (operation_id, operation_id),
-        ):
-            raise Rejected(409, "OPERATION_USED")
-        count = await one(
-            cur,
-            """
-            SELECT count(*) AS total, count(*) FILTER (WHERE owner->>'user_id'=%s) AS mine
-            FROM runtime.rt_resource WHERE tool='phone' AND closed_at IS NULL
-            """,
-            (str(scope.user_id),),
-        )
-        if count["total"] >= 2 or count["mine"]:
-            raise Rejected(503, "PHONE_FULL")
-        await cur.execute(
-            """
-            INSERT INTO runtime.rt_resource(call_id,owner,tool,started,operation_id)
-            SELECT %s,%s,'phone',true,%s WHERE %s > clock_timestamp()
-            """,
-            (operation_id, owner(scope), operation_id, expires_at),
-        )
-        if not cur.rowcount:
-            raise Rejected(409, "TOOL_EXPIRED")
+        await reserve_phone(cur, scope, operation_id, expires_at)
     return operation_id
+
+
+async def reserve_phone(
+    cur, scope: Scope, operation_id: UUID, expires_at: datetime, *, claim_id: UUID | None = None
+):
+    """policy 잠금 아래 승인된 한 작업에 회선을 배정한다. 요청 처리와 같은 거래에서만 호출한다."""
+    if await one(
+        cur,
+        """
+        SELECT 1 FROM runtime.rt_resource WHERE operation_id=%s
+        UNION ALL SELECT 1 FROM runtime.rt_run WHERE operation_id=%s
+        """,
+        (operation_id, operation_id),
+    ):
+        raise Rejected(409, "OPERATION_USED")
+    count = await one(
+        cur,
+        """
+        SELECT count(*) AS total, count(*) FILTER (WHERE owner->>'user_id'=%s) AS mine
+        FROM runtime.rt_resource WHERE tool='phone' AND closed_at IS NULL
+        """,
+        (str(scope.user_id),),
+    )
+    if count["total"] >= 2 or count["mine"]:
+        raise Rejected(503, "PHONE_FULL")
+    await cur.execute(
+        """
+        INSERT INTO runtime.rt_resource(call_id,owner,tool,started,operation_id,claim_id)
+        SELECT %s,%s,'phone',true,%s,%s WHERE %s > clock_timestamp()
+        """,
+        (operation_id, owner(scope), operation_id, claim_id, expires_at),
+    )
+    if not cur.rowcount:
+        raise Rejected(409, "TOOL_EXPIRED")
+
+
+async def finish_mock_lines(cur):
+    """서버가 발급한 모의 타이머만 종료한다. 조회가 없어도 원 회선을 한 번만 반납한다."""
+    await cur.execute(
+        """
+        UPDATE runtime.rt_resource r SET closed_at=m.end_at,proof_id=gen_random_uuid()
+        FROM runtime.rt_mock_line m
+        WHERE r.call_id=m.call_id AND r.tool='phone' AND r.started AND r.closed_at IS NULL
+          AND m.end_at<=clock_timestamp()
+        """
+    )
+    if cur.rowcount:
+        await notify(cur)
 
 
 async def close_tool(
