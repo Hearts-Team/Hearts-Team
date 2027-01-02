@@ -10,7 +10,17 @@ import anyio
 from openai import AsyncOpenAI
 
 from app.core.usage import UsageTracker
-from app.memory.match import blocked, compose, focus, opening, script
+from app.memory.match import (
+    END_QUESTION,
+    WRAP_UP,
+    asks_to_end,
+    blocked,
+    closing_turn,
+    compose,
+    focus,
+    opening,
+    script,
+)
 from app.memory.match_store import Match, MatchStore
 
 from .live_voice import Conversation, _line, _receive
@@ -26,7 +36,11 @@ def initial_input(state: Match) -> list[dict]:
         for fact in state.draft.facts[-8:]
     ]
     greeting = opening(state.agent, state.language)
-    if history or (state.assistant and state.assistant != greeting):
+    if asks_to_end(state.assistant):
+        prompt = f"Repeat only this question, then listen: {END_QUESTION[state.language]}"
+    elif state.remaining(time.time()) <= WRAP_UP:
+        prompt = focus(0)
+    elif history or (state.assistant and state.assistant != greeting):
         prompt = (
             "Speak now in English. Resume the conversation without introducing yourself. "
             "Ask one short follow-up about an unanswered topic, then pause and listen."
@@ -50,6 +64,8 @@ class Interview:
         self.question = state.assistant
         self.answer = ""
         self.speaker = ""
+        self.finishing = False
+        self.confirming = asks_to_end(self.question)
         self.turns: asyncio.Queue[tuple[str, str]] = asyncio.Queue(maxsize=12)
 
     async def update(self, *, finishing=False):
@@ -79,7 +95,12 @@ class Interview:
 
     def flush(self):
         if self.answer.strip():
-            self.turns.put_nowait((self.question, self.answer.strip()))
+            intent = closing_turn(self.question, self.answer)
+            self.confirming = intent == "confirm"
+            if intent == "finish":
+                self.finishing = True
+            elif intent == "continue":
+                self.turns.put_nowait((self.question, self.answer.strip()))
             self.answer = ""
 
     def caption(self, speaker: str, delta: str):
@@ -87,6 +108,8 @@ class Interview:
             self.answer = (self.answer + delta)[-2000:]
         else:
             self.flush()
+            if self.finishing:
+                return
             if self.speaker != "assistant":
                 self.question = ""
             self.question = (self.question + delta)[-400:]
@@ -127,7 +150,8 @@ class Interview:
 
     async def listen(self, socket, worker):
         state = self.state
-        started = warned = False
+        started = False
+        warned = state.remaining(time.time()) <= WRAP_UP
         last = ping = time.monotonic()
         startup = last + 18
         previous = None
@@ -168,26 +192,37 @@ class Interview:
             ):
                 speaker = "user" if kind == "session.input_transcript.delta" else "assistant"
                 self.caption(speaker, delta)
+                if self.finishing:
+                    break
                 last = now
                 yield _line(type=speaker, text=delta)
             if self.answer and now - last > 1.8:
                 self.flush()
-            if left > 60 and focus(left) != topic:
+                if self.finishing:
+                    break
+                if self.confirming:
+                    # Live normally asks directly. Prompt it only if no reply has started.
+                    await socket.session.commentary.append(
+                        delegation_id=None, content=END_QUESTION[state.language]
+                    )
+            if self.confirming or asks_to_end(self.question):
+                continue
+            if left > WRAP_UP and focus(left) != topic:
                 topic = focus(left)
                 await socket.session.instructions.append(
                     delegation_id=None, content=topic + " 앞서 답한 내용은 건너뛰세요."
                 )
-            if left <= 60 and not warned:
+            if left <= WRAP_UP and not warned and not self.answer:
                 warned = True
                 await socket.session.instructions.append(
                     delegation_id=None,
-                    content="이제 마지막 1분입니다. 새 주제를 묻지 말고 사용자가 질문하도록 초대하세요.",
+                    content=focus(left),
                 )
                 await socket.session.commentary.append(
                     delegation_id=None,
-                    content="One minute left. What would you like to ask me?"
+                    content="Before we wrap up, what would you like to ask me?"
                     if state.language == "en"
-                    else "이제 1분 남았어요. 저한테 궁금한 건 없어요?",
+                    else "마치기 전에 저한테 궁금한 게 있나요?",
                 )
                 last = now
             elif now - last > 32 and not warned:
@@ -238,6 +273,8 @@ class Interview:
                         async with aclosing(self.listen(socket, worker)) as lines:
                             async for line in lines:
                                 yield line
+                        # Let the phone keep listening for the verdict after media disconnects.
+                        yield _line(type="clock", seconds_left=0)
                     finally:
                         with anyio.move_on_after(3, shield=True):
                             await Conversation(0)._close(socket)

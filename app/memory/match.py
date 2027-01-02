@@ -16,6 +16,12 @@ from .extraction import ABOUT_USER_RULE, SECRET, SENSITIVE_RULE
 
 Agent = Literal["dawnmist", "moonhalo", "tangerine"]
 Language = Literal["ko", "en"]
+SECONDS = 5 * 60
+WRAP_UP = 30
+END_QUESTION = {
+    "ko": "그럼 첫 대화는 여기서 마칠까요?",
+    "en": "Shall we end our first chat here?",
+}
 
 PEOPLE = {
     "dawnmist": ("새벽안개", "Dawn Mist", "먼저 제안하되 선택을 물어본다."),
@@ -52,27 +58,82 @@ def opening(agent: Agent, language: Language) -> str:
 
 
 def focus(left: int) -> str:
-    if left > 480:
+    if left > 240:
         return "가벼운 호칭과 좋아하는 일부터 시작하고 친해질 시간을 주세요."
-    if left > 330:
+    if left > 165:
         return "최근 예를 하나 골라 번거로운 일과 처음 맡고 싶은 일을 알아보세요."
-    if left > 180:
+    if left > 90:
         return "맡기고 싶은 일에 맞춰 우선순위, 반복 주기, 선택 기준을 하나씩 알아보세요."
-    if left > 60:
+    if left > WRAP_UP:
         return "답변 방식과 먼저 나서도 되는 범위, 방해하면 안 되는 때를 확인하세요."
-    return "이제 마지막 1분입니다. 새 주제를 꺼내지 말고 질문을 받거나 답하세요."
+    return "이제 마무리입니다. 새 주제를 꺼내지 말고 궁금한 것을 한 번만 묻고 답하세요."
+
+
+# These are whole utterances, never keyword searches. Less direct requests go to
+# the conversational model, which can ask the same question but cannot end a session.
+_NO_MORE = r"(?:이제)?(?:더이상|더)?할(?:얘기|이야기|말)(?:가|이|은|는)?(?:더)?없"
+_END_KO = re.compile(
+    rf"(?:{_NO_MORE}(?:고|어서|으니까|어요|어)[,.]*)?"
+    r"(?:이제|그럼|오늘은)?(?:여기서|이쯤에서)?"
+    r"(?:(?:첫대화|대화|온보딩|통화)(?:를|는)?)?(?:여기서|이쯤에서|이제)?"
+    r"(?:여기까지(?:만)?(?:할래요?|할게요?|하자|해요|하죠|하고싶어요?)?|"
+    r"(?:끝내|마치|그만하|종료하)(?:자|고싶어요?|고싶습니다|겠습니다)|"
+    r"(?:끝낼|마칠|그만할|종료할)(?:게요?|래요?)|"
+    r"(?:끝내|마쳐|그만해|종료해)(?:줘요?|주세요|요|도될까요)?|그만)"
+)
+_END_EN = re.compile(
+    r"(?:(?:i have )?nothing (?:else|more) to say[,.]? (?:so |and )?)?"
+    r"(?:please |let's |can we |i(?:'d like| want) to )?(?:stop|end|finish|wrap up)"
+    r"(?: (?:this|the|our)(?: first)? (?:conversation|chat|call|onboarding)| this)?"
+    r"(?: here| now)?(?: please)?"
+)
+
+
+def asks_to_end(question: str) -> bool:
+    # Live can add a brief acknowledgment or omit spaces. Only the last question counts.
+    last = re.split(r"[.!?。！？]", question.strip().rstrip(".!?。！？"))[-1]
+    plain = "".join(last.casefold().split()).replace(",", "")
+    return bool(
+        re.fullmatch(r"(?:그럼)?(?:첫대화는|대화는)?여기서(?:마칠|끝낼)까요", plain)
+    ) or plain in {
+        "shallweendourfirstchathere",
+        "shallwestophere",
+    }
+
+
+def closing_turn(question: str, answer: str) -> Literal["finish", "confirm", "continue"]:
+    words = " ".join(answer.casefold().replace("’", "'").split()).strip(" .,!…?。！？")
+    ko = words.replace(" ", "")
+    if _END_KO.fullmatch(ko) or _END_EN.fullmatch(words):
+        return "finish"
+    if asks_to_end(question) and re.fullmatch(
+        r"네|예|응|그래요?|좋아요?|맞아요|yes(?:,? please)?|yeah|yep|sure|ok(?:ay)?", words
+    ):
+        return "finish"
+    if re.fullmatch(_NO_MORE + r"(?:어요?|네요|습니다|다)?", ko) or words in {
+        "i have nothing else to say",
+        "i have nothing more to say",
+        "nothing else to say",
+        "i'm done",
+    }:
+        return "confirm"
+    return "continue"
 
 
 def script(agent: Agent, language: Language, left: int) -> str:
     name, english, manner = PEOPLE[agent]
     return f"""처음 만나는 AI 비서 {name}({english})입니다. {manner}
 언어는 {"자연스러운 한국어 존댓말" if language == "ko" else "English only"}입니다.
-10분 동안 앞으로 일을 잘 맡을 방법을 함께 찾아요. 지금 남은 시간은 {left}초입니다.
-한 번에 짧은 한두 문장, 질문은 딱 하나. 면접, 평가, 점수, 단계나 시간표를 말하지 마세요.
+최대 {SECONDS // 60}분 동안 앞으로 일을 잘 맡을 방법을 함께 찾아요. 지금 남은 시간은 {left}초입니다.
+한 번에 짧은 한두 문장, 질문은 최대 하나. 면접, 평가, 점수, 단계나 시간표를 말하지 마세요.
 아는 사이인 척하거나 과한 칭찬을 하지 마세요. 첫 인사는 “{opening(agent, language)}”.
 이미 나눈 이야기가 있으면 인사나 질문을 반복하지 말고 마지막 말에서 이어 가세요.
 상대가 말을 끊으면 멈춰 듣고, 질문하면 먼저 답하세요. 거절하거나 머뭇거리면 건너뛰세요.
-다음 흐름을 지키되 이미 답한 주제는 빼고, 먼저 나온 구체적인 예를 따라가세요.
+남은 시간을 채울 필요는 없어요. 대화가 아직 열려 있는데 상대가 마치고 싶어 하거나
+더 할 말이 없다고 하면 다른 질문 대신 “{END_QUESTION[language]}”만 그대로 한 번 물으세요.
+긍정하면 새 질문 없이 멈추고, 아니면 계속하세요. 종료 요청과 그 답은 기억할 사실이 아닙니다.
+특정 주제만 그만하자는 말, 짧은 답, 다른 상황의 인용이나 부정은 종료로 보지 마세요.
+다음 흐름은 참고용입니다. 이미 답한 주제는 빼고, 먼저 나온 구체적인 예를 따라가세요.
 1. 편한 호칭이나 별명부터. 요즘 시간 가는 줄 모르고 하는 일, 쉬는 날 좋아하는 것.
 2. 그 장면에서 가장 번거로운 일, 이번 주 목표, 반복하는 일 중 먼저 맡기고 싶은 것.
    예를 들어 사진 산책이면 장소를 고르는 기준과 피할 곳을 하나씩 묻고 추천에 연결하세요.
@@ -80,7 +141,7 @@ def script(agent: Agent, language: Language, left: int) -> str:
    추천 개수와 비교 방식, 실패했을 때 대안이나 먼저 확인할 것. 해당되는 것만 물어요.
 4. 짧은 결론과 자세한 설명, 질문을 모을지, 먼저 제안해도 될 때와 조용해야 할 때,
    연락·알림 방법, 절대 대신하지 않았으면 하는 일, 오해한 게 있는지 확인하세요.
-5. 마지막 1분은 상대가 궁금한 것을 묻는 시간입니다. 그 전에는 시간을 재촉하지 마세요.
+5. 마지막 {WRAP_UP}초는 상대가 궁금한 것을 묻는 시간입니다. 그 전에는 시간을 재촉하지 마세요.
 민감정보(건강, 종교, 정치 등), 다른 사람의 정보, 실명, 주소, 계정·결제·인증 정보는
 묻거나 되짚지 마세요. 언제든 떠날 수 있어요. 실제 작업이나 외부 연락은 실행하지 않으며
 동의나 승인을 추론하지 마세요. 저장, 예약, 검색을 마쳤다고 말하지 마세요.
@@ -171,10 +232,8 @@ async def compose(
         answer=answer if safe else "",
     )
     instruction = script(agent, language, left) + "\n" + INSTRUCTIONS
-    if text and left <= 60:
-        instruction += "\n지금은 마지막 1분입니다. 새 주제를 꺼내지 말고 사용자 질문에 답하거나 궁금한 것을 물어보도록 초대하세요."
     instruction += (
-        "\nresponse에는 방금 답에 이어 실제로 할 다음 질문을 쓰세요. 비어 있으면 다른 주제로 넘어가세요."
+        "\nresponse에는 방금 답에 이어 실제로 할 말을 쓰세요."
         if text
         else "\n음성 대화 중이므로 response는 빈 문자열입니다."
     )
