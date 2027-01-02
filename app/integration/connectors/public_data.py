@@ -27,6 +27,7 @@ _OD_PATHS = {
 MAX_BYTES = 512 * 1024
 # 행안부 미용업 조회는 지역을 좁혀도 첫 응답에 10초 이상 걸릴 수 있다.
 EARTHQUAKES = "15000420"
+JEONSE_RATES = "15082033"
 _TIMEOUTS = {"/1741000/beauty_salons_v2/info_v2": 16}
 # 식약처 e약은요와 복지 서비스의 여러 줄짜리 안내문은 중간에서 자르지 않는다.
 _LONG_TEXT = {
@@ -181,6 +182,17 @@ def _prepare(item: dict, params: dict) -> partial:
     return partial(_get, path, params)
 
 
+def _select(source_id: str, data):
+    """기관이 준 순서대로 앞의 5건만 읽으면 답이 틀리는 조회에서 쓸 항목을 먼저 고른다."""
+    body = data.get("body") if isinstance(data, dict) else None
+    items = body.get("items") if isinstance(body, dict) else None
+    if source_id != JEONSE_RATES or not isinstance(items, list):
+        return data
+    # 취급하지 않는 은행은 금리를 0으로 보낸다.
+    rates = [(float(item.get("interest4_1") or 0), item) for item in items]
+    return [item for rate, item in sorted(rates, key=lambda x: x[0]) if rate > 0]
+
+
 def _rows(data, fields: dict, key: str):
     """기관별로 다른 응답에서 허용된 단순 값만 최대 5건 추출한다."""
     rows = []
@@ -258,7 +270,7 @@ async def lookup(item: dict, args: dict) -> tuple[str, ToolOutcome]:
             with attempt.response_wait():
                 async with asyncio.timeout(timeout + 2):
                     data = await asyncio.to_thread(request, attempt=attempt)
-            rows = _rows(data, item["output_fields"], key)
+            rows = _rows(_select(source["id"], data), item["output_fields"], key)
             attempt.empty = not rows
             if isinstance(data, dict) and "error" in data:
                 attempt.reason = "provider_error"

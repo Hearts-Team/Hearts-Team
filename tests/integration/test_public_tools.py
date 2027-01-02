@@ -420,3 +420,17 @@ def test_earthquakes_always_send_both_dates(configured, monkeypatch):
     assert (last - first).days == 2
     asyncio.run(tool.ainvoke(call(tool.name, fromTmFc="20270101")))
     assert configured.call_args.args[1]["fromTmFc"] == "20270101"
+
+
+def test_loan_rates_name_the_bank_and_start_with_the_lowest(configured, monkeypatch):
+    monkeypatch.setenv("PUBLIC_DATA_API_IDS", public_data.JEONSE_RATES)
+    tool = public_tools.spec("kr_jeonse_rates").tool
+    banks = [("가상 미취급", "0"), ("가상 높은", "5.82"), ("가상 낮은", "4.5")]
+    configured.return_value = {
+        "body": {"items": [{"organId": name, "interest4_1": rate} for name, rate in banks]}
+    }
+    rows = json.loads(asyncio.run(tool.ainvoke(call(tool.name))).text)["rows"]
+    assert [(row["organId"], row["interest4_1"]) for row in rows] == [
+        ("가상 낮은", "4.5"),
+        ("가상 높은", "5.82"),
+    ]
