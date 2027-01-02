@@ -38,18 +38,44 @@ def handlers(execute=complete, *, authorize=lambda *_: True, model=None):
     )
 
 
+CLEAR_TIMEOUT = "30s"
+CLEAR_TABLES = (
+    "rt_feature_inbox",
+    "rt_feature_reply",
+    "rt_feature",
+    "rt_signal",
+    "rt_external",
+    "rt_view_event",
+    "rt_view",
+    "rt_receipt",
+    "rt_model_wait",
+    "rt_follow",
+    "rt_cancel",
+    "rt_effect",
+    "rt_dependency",
+    "rt_wait",
+    "rt_client_command",
+    "rt_event",
+    "rt_read",
+    "rt_resource",
+    "rt_ticket",
+    "rt_run",
+    "rt_task",
+    "rt_instance",
+    "rt_turn",
+)
+_CLEAR_STATEMENTS = (
+    *(f"DELETE FROM runtime.{table}" for table in CLEAR_TABLES),
+    "UPDATE runtime.rt_policy SET turn=0,dispatch=0",
+)
+
+
 async def clear(queue):
+    # 병렬 워커 간 카탈로그·파일 경합을 피하려고 DELETE와 트랜잭션 로컬 타임아웃을 쓴다.
     async with queue.transaction() as cur:
-        await cur.execute("""
-            TRUNCATE runtime.rt_feature,runtime.rt_feature_reply,runtime.rt_feature_inbox,
-                runtime.rt_external,runtime.rt_signal,runtime.rt_cancel,
-                runtime.rt_view_event,runtime.rt_view,runtime.rt_receipt,runtime.rt_model_wait,
-                runtime.rt_follow,runtime.rt_effect,
-                runtime.rt_dependency, runtime.rt_wait, runtime.rt_client_command,
-                runtime.rt_event, runtime.rt_read, runtime.rt_resource, runtime.rt_ticket,
-                runtime.rt_run, runtime.rt_task, runtime.rt_instance, runtime.rt_turn
-            """)
-        await cur.execute("UPDATE runtime.rt_policy SET turn=0,dispatch=0")
+        await cur.execute(f"SET LOCAL statement_timeout = '{CLEAR_TIMEOUT}'")
+        for statement in _CLEAR_STATEMENTS:
+            await cur.execute(statement)
 
 
 @asynccontextmanager
