@@ -74,12 +74,20 @@ def check_url(url: str, name: str = "RUNTIME_DATABASE_URL") -> None:
 
 def start(state: Path) -> str:
     """DB를 켜고 이 도구가 만든 것인지 확인한 뒤 접속 주소를 반환한다. 처음이면 새로 만든다."""
+    return _start(state)
+
+
+def _start(state: Path, *, command: list[str] | None = None) -> str:
     lab = _load(state) or _create(state)
     _inspect(lab)
     # Compose는 설정이 바뀌면 컨테이너를 새로 만든다. 그사이 중단돼도 지울 수 있게 이전 ID를 먼저 비운다.
     lab = lab._replace(container="")
     _save(state, lab)
-    _compose(lab, "up", "-d", "db")
+    if command is None:
+        _compose(lab, "up", "-d", "db")
+    else:
+        override = json.dumps({"services": {"db": {"command": command}}})
+        _compose(lab, "-f", "-", "up", "-d", "db", input=override)
     lab = lab._replace(container=_inspect(lab)["Id"])
     _save(state, lab)
     _wait_ready(lab)
@@ -228,29 +236,19 @@ def _start_disposable(state: Path, *, max_connections: int | None = None) -> str
 
     db up과 Playground의 DB는 껐다 켜며 계속 쓰므로 설정을 바꾸지 않는다.
     """
-    url = start(state)
-    if lab := _load(state):
-        settings = [
-            "ALTER SYSTEM SET fsync = off;",
-            "ALTER SYSTEM SET synchronous_commit = off;",
-            "ALTER SYSTEM SET full_page_writes = off;",
-        ]
-        if max_connections is not None:
-            # max_connections는 postmaster 설정이라 재기동해야 반영되며, 임시 호스트 포트도 다시 읽는다.
-            settings.append(f"ALTER SYSTEM SET max_connections = {int(max_connections)};")
-            _admin(lab, "\n".join(settings))
-            _compose(lab, "restart", "db")
-            _wait_ready(lab)
-            if not (container := _inspect(lab)):
-                raise LabError("시험 DB를 다시 시작하지 못했습니다.")
-            url = _url(lab, container)
-            check_url(url)
-            with _open(url) as connection:
-                _verify(connection, lab)
-        else:
-            settings.append("SELECT pg_reload_conf();")
-            _admin(lab, "\n".join(settings))
-    return url
+    # max_connections는 시작할 때만 바꿀 수 있어 첫 기동에 함께 넘긴다.
+    command = [
+        "postgres",
+        "-c",
+        "fsync=off",
+        "-c",
+        "synchronous_commit=off",
+        "-c",
+        "full_page_writes=off",
+    ]
+    if max_connections is not None:
+        command.extend(["-c", f"max_connections={int(max_connections)}"])
+    return _start(state, command=command)
 
 
 def _start_workers(root: Path, workers: int) -> list[list[str]]:

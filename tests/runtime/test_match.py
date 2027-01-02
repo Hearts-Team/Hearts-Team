@@ -472,7 +472,7 @@ def test_scope_key_and_rate_gate(service, monkeypatch):
     for bad in ["web", "", "android, ios"]:
         assert client.get(PATH, headers={"X-Hearts-Platform": bad}).status_code == 404
         assert "match" not in client.get("/api/config", headers={"X-Hearts-Platform": bad}).json()
-    for _ in range(3):
+    for _ in range(15):
         base = start(client, "text")
         client.post(base + "/decision", json={"together": False}).raise_for_status()
     body = dict(request_id=str(uuid4()), agent="moonhalo", mode="text", consent=True)
