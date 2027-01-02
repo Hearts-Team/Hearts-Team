@@ -112,6 +112,12 @@ async def stop_run(cur, run_id, outcome, result_id=None):
         "UPDATE runtime.rt_model_wait SET consumed=%s WHERE run_id=%s AND consumed IS NULL",
         (outcome, run_id),
     )
+    # 미사용 예약을 닫고 사용한 건의 중지 전달 의무를 남긴다. 종료 증명은 별개다.
+    await cur.execute(
+        """UPDATE runtime.rt_feature SET cancelled=true
+           WHERE run_id=%s AND NOT cancelled AND NOT consumed""",
+        (run_id,),
+    )
     return await emit(cur, run_id, outcome)
 
 
@@ -254,6 +260,7 @@ class Commands(Submissions):
                 "views.sql",
                 "receipts.sql",
                 "model_wait.sql",
+                "features.sql",
             ):
                 for statement in Path(__file__).with_name(name).read_text().split(";"):
                     if statement.strip():
@@ -558,6 +565,11 @@ class Commands(Submissions):
                     WHERE r.ended_at<LEAST(%s,clock_timestamp())
                     AND NOT EXISTS (SELECT FROM runtime.rt_dependency WHERE parent=r.task_id)
                     AND NOT EXISTS (SELECT FROM runtime.rt_follow WHERE parent=r.run_id)
+                    AND NOT EXISTS (
+                        SELECT FROM runtime.rt_feature f JOIN runtime.rt_feature_reply p USING(command_id)
+                        WHERE f.run_id=r.run_id AND p.started_at IS NOT NULL
+                        AND f.stopped_by IS NULL AND p.result IS NULL
+                    )
                     AND NOT EXISTS (
                         SELECT FROM runtime.rt_ticket t LEFT JOIN runtime.rt_resource s USING(claim_id)
                         WHERE t.run_id=r.run_id AND (NOT t.released OR

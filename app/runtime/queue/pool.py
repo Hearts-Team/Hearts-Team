@@ -11,6 +11,7 @@ from app.contracts.interfaces import ActionConflict
 from app.memory.idempotency import PersistentOperationStore
 
 from .commands import Access, Failed, JobFailure, Rejected, Ticket, Unconfirmed
+from .features import Service, submit
 from .jobs import JobQueue
 from .resources import start_change, start_tool
 
@@ -234,6 +235,11 @@ class WorkerPool:
             if ticket.kind == "change" and not work.tool
             else None,
             record_tool_result=record_result if ticket.kind == "change" and work.tool else None,
+            feature=partial(submit, self.queue, ticket)
+            if ticket.kind in ("think", "read")
+            and not work.tool
+            and (spec.feature_read or isinstance(spec.memory_select, Service))
+            else None,
         )
 
         async def invoke():
@@ -250,6 +256,10 @@ class WorkerPool:
                     "TOOL_UNCONFIRMED",
                     "CHANGE_UNAVAILABLE",
                     "RESULT_UNCONFIRMED",
+                    "FEATURE_UNCONFIRMED",
+                    "FEATURE_MISMATCH",
+                    "FEATURE_CONFLICT",
+                    "FEATURE_CLOSED",
                 }:
                     return Unconfirmed()
                 if exc.code in {
@@ -282,9 +292,16 @@ class WorkerPool:
                 self._active.pop(ticket, None)
         if job.cancelled():
             return
-        outcome = job.result()
-        try:
-            await self.queue.settle(ticket, outcome)
-        except psycopg.OperationalError:
-            # 이전 커밋이면 settled 또는 현재 Job 조건에서 거부된다. 처리기는 다시 부르지 않는다.
-            await self.queue.settle(ticket, outcome)
+
+        async def settle(outcome):
+            try:
+                return await self.queue.settle(ticket, outcome)
+            except psycopg.OperationalError:
+                # 이전 커밋이면 settled 또는 현재 Job 조건에서 거부된다. 처리기는 다시 부르지 않는다.
+                return await self.queue.settle(ticket, outcome)
+
+        settled = await settle(job.result())
+        if not settled and access.feature is not None:
+            # 직접 응답을 채택한 처리기가 완료 대신 같은 대기로 끝났을 수 있다.
+            # 아직 이 Worker의 구간인 경우에만 미확정으로 닫고 다음 배정을 받는다.
+            await settle(Unconfirmed())

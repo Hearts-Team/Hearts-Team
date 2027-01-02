@@ -27,9 +27,18 @@ class Origin(Record):
     pause: ModelPause
 
 
+class FeatureKey(Record):
+    command_id: UUID
+    reservation_id: UUID
+    service_id: UUID
+    route_generation: Version
+    contract: Literal[1] = 1
+
+
 class Admission(Record):
     origin: Origin
     receipt_id: UUID
+    feature: FeatureKey | None = None
 
 
 class Completion(Record):
@@ -45,6 +54,8 @@ class Selection(Record):
     completion: Completion
     output_guard_id: UUID
     result_id: UUID
+    required: tuple[Version, ...] = ()
+    supporting: tuple[Version, ...] = ()
 
 
 class _SavedWait(BaseModel):
@@ -100,6 +111,16 @@ def _verified_wait(run, row):
 
 class Adapter(ABC):
     """등록된 로컬 담당의 SQL만 실행한다. 전송·과금·별도 커밋은 허용하지 않는다."""
+
+    accepts_feature = False
+
+    def validate_binding(self, admission: Admission, selection: Selection | None = None):
+        """기능 서버에서 접수한 결과를 로컬 선택 결과로 바꿔 읽지 않는다."""
+        if admission.feature is not None:
+            raise Rejected(403, "FORBIDDEN")
+
+    async def consume(self, cur, admission: Admission):
+        """별도 명령이 있는 경우 그 결과와 후속 Job을 같은 거래로 확정한다."""
 
     @abstractmethod
     async def admit(self, cur, origin: Origin) -> Admission:
@@ -181,9 +202,24 @@ async def _adopt(cur, run, ticket, outcome, spec):
         (deadline, ticket.run_id, pause.model_call_id, pause.decision_id, pause.interrupt_id),
     ):
         raise Rejected(409, "MODEL_WAIT_CONFLICT")
+    # 등록 버전이 같아도 원격 접수를 로컬 원장에 다시 만들 수 없다.
+    if not spec.memory_select.accepts_feature and await one(
+        cur,
+        """SELECT 1 FROM runtime.rt_feature WHERE run_id=%s AND model_call_id IS NOT NULL
+           AND (claim_id=%s OR model_call_id=%s OR branch_id=%s OR interrupt_id=%s)""",
+        (
+            ticket.run_id,
+            ticket.claim_id,
+            pause.model_call_id,
+            pause.decision_id,
+            pause.interrupt_id,
+        ),
+    ):
+        raise Rejected(409, "MODEL_WAIT_CONFLICT")
     admission = await spec.memory_select.admit(cur, origin)
     if not isinstance(admission, Admission) or admission.origin != origin:
         raise Rejected(409, "MODEL_ADMISSION_MISMATCH")
+    spec.memory_select.validate_binding(admission)
     row = await one(
         cur,
         """INSERT INTO runtime.rt_model_wait
@@ -233,6 +269,7 @@ async def _inspect(cur, spec, run, row):
     )
     try:
         _authorize(spec, origin, run)
+        spec.memory_select.validate_binding(admission)
         completion = await spec.memory_select.inspect(cur, admission)
         if not isinstance(completion, Completion) or completion.admission != admission:
             return None
@@ -247,6 +284,7 @@ async def _inspect(cur, spec, run, row):
         if not isinstance(selection, Selection) or selection.completion != completion:
             return None
         _authorize(spec, origin, run, selection)
+        spec.memory_select.validate_binding(admission, selection)
     except Rejected as exc:
         if exc.status == 403:
             await stop_run(cur, run_id, "forbidden")
@@ -255,6 +293,11 @@ async def _inspect(cur, spec, run, row):
     now = (await one(cur, "SELECT clock_timestamp() AS stamp"))["stamp"]
     if now >= row["deadline"]:
         await stop_run(cur, run_id, "expired")
+        return None
+    try:
+        await spec.memory_select.consume(cur, admission)
+    except Rejected:
+        await stop_run(cur, run_id, "unconfirmed")
         return None
     job = await advance(
         cur,
@@ -373,6 +416,7 @@ def restore(run, ticket, spec):
         raise Rejected(403, "FORBIDDEN")
     origin = saved.admission.origin
     _authorize(spec, origin, run, selection)
+    spec.memory_select.validate_binding(saved.admission, selection)
     if (
         ticket.kind != "think"
         or not run["model_use_valid"]
