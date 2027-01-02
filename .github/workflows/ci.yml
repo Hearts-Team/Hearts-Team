@@ -232,7 +232,11 @@ jobs:
             -m 'runtime_db and not booking_phone_db' \
             tests/runtime/queue tests/runtime/test_playground_queue.py --junitxml="$report"
           python tools/ci_test_report.py "$report" \
-            tests.runtime.queue tests.runtime.test_playground_queue
+            tests.runtime.queue tests.runtime.test_playground_queue \
+            tests.runtime.queue.test_api_failover tests.runtime.queue.test_dispatch_failover \
+            tests.runtime.queue.test_cluster tests.runtime.queue.test_pool \
+            tests.runtime.queue.test_peer_exit tests.runtime.queue.test_recovery \
+            tests.runtime.queue.test_drain tests.runtime.queue.test_process
 
   # Booking Phone DB는 모든 PR에서 건너뛰고 dev·main 머지/배포 전(및 수동 실행)에만 실행한다.
   booking-phone-db:
