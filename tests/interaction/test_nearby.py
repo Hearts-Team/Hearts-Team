@@ -12,8 +12,9 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
+from pydantic import ValidationError
 
-from app.contracts import ToolOutcome
+from app.contracts import MapPlace, MapPoint, NearbyMap, ToolOutcome
 from app.integration.connectors import kakao_local
 from app.interaction import nearby
 from app.playground import app
@@ -294,6 +295,56 @@ def test_tells_the_model_about_places_with_the_same_name(send):
     shown = json.loads(show("가상시장")[0])["shown"]
     assert shown[0]["address"] == "가상1시"
     assert shown[0]["same_name"] == ["가상2시", "가상3시", "가상4시"]
+
+
+def here(locate, found=None):
+    spec = nearby.here_tool(locate, found)
+    result = asyncio.run(
+        spec.ainvoke({"name": spec.name, "args": {}, "type": "tool_call", "id": "1"})
+    )
+    return result.text, result.artifact
+
+
+def test_shows_only_the_users_own_position(send):
+    maps = []
+    text, outcome = here(AsyncMock(return_value=HERE), maps.append)
+    assert (text, outcome) == (nearby.HERE_SHOWN, ToolOutcome.SUCCEEDED)
+    shown = maps[0].shown("지도에 보여 드렸어요.")
+    # 좌표는 앱이 이미 알고 있으므로 결과에 넣지 않는다.
+    assert shown.places == () and shown.center is None
+    assert "37" not in text + maps[0].model_dump_json() + shown.model_dump_json()
+    send.assert_not_awaited()
+
+
+@pytest.mark.parametrize("locate", [None, AsyncMock(return_value=None)])
+def test_unknown_position_makes_no_map(send, locate):
+    maps = []
+    assert here(locate, maps.append) == (nearby.HERE_UNKNOWN, ToolOutcome.FAILED)
+    assert not maps
+
+
+def test_places_around_the_user_replace_the_bare_position():
+    station = MapPlace(
+        name="가상역",
+        latitude=HERE[0],
+        longitude=HERE[1],
+        url="https://place.map.kakao.com/1",
+    )
+    bare = nearby.Found(center=None, places=[], here=True)
+    around = nearby.Found(center=None, places=[station])
+    chosen = nearby.Found(center=None, places=[station], chosen=True)
+    nothing = nearby.Found(center=None, places=[])
+    # 주변을 찾은 지도에는 앱이 사용자의 위치도 그린다.
+    assert bare.merged(around) is around and around.merged(bare) is around
+    # 이름으로 고른 장소의 지도에는 사용자의 위치가 없으므로 나중에 부른 것을 따른다.
+    assert bare.merged(chosen) is chosen and chosen.merged(bare) is bare
+    assert bare.merged(nothing) is bare
+
+
+def test_a_map_without_places_has_no_center():
+    center = MapPoint(name="가상역", latitude=HERE[0], longitude=HERE[1])
+    with pytest.raises(ValidationError):
+        NearbyMap(center=center, places=())
 
 
 def test_two_searches_share_one_location_request(send):
