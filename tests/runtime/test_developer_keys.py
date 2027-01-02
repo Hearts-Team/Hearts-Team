@@ -10,7 +10,7 @@ import sqlalchemy as sa
 from fastapi.testclient import TestClient
 
 from app.contracts import ClarificationAnswer
-from app.core.developer_keys import digest, keys
+from app.core.developer_keys import IssuedKey, digest, keys
 from app.core.playground_sessions import COOKIE, SESSION_SECONDS
 from app.main import create_app
 from deploy.issue_keys import prepare
@@ -43,6 +43,13 @@ def test_management_requires_web_identity_and_same_origin(client):
     assert client.post(MANAGE, headers=web("dev2"), json=body).status_code == 403
     assert client.get("/config", headers=web("dev2")).json()["developer_keys"] is False
     assert client.get("/config", headers=web()).json()["developer_keys"] is True
+
+
+def test_issued_key_keeps_secret_in_response_only(client):
+    issued = IssuedKey.model_validate(issue(client))
+    assert issued.api_key not in str(issued)
+    assert issued.api_key not in repr(issued)
+    assert json.loads(issued.model_dump_json())["api_key"] == issued.api_key
 
 
 def test_secret_only_once_and_revocation(client, engine, proxy):
