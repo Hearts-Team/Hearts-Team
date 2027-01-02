@@ -13,7 +13,7 @@ from pydantic import TypeAdapter
 from app.core.server_logging import protect_server_logs
 
 from .checkpoint import _runtime_url
-from .cluster import Assignment, runtime_dir
+from .cluster import REGISTER, Assignment, runtime_dir
 from .queue.commands import Registry
 from .queue.pool import WorkerPool
 from .queued_turn import _KEY, _Jobs
@@ -39,8 +39,11 @@ class PeerJobs(_Jobs):
         async with asyncio.timeout(5):
             reader, writer = await asyncio.open_unix_connection(self.socket, limit=16384)
         try:
-            call = Assignment(version=1, instance=self.instance, ticket=ticket)
-            writer.write(call.model_dump_json().encode() + b"\n")
+            if self.instance is None:
+                writer.write(REGISTER)
+            else:
+                call = Assignment(version=1, instance=self.instance, ticket=ticket)
+                writer.write(call.model_dump_json().encode() + b"\n")
             await writer.drain()
             reply = await reader.readline()
             if not reply.endswith(b"\n"):
@@ -52,8 +55,9 @@ class PeerJobs(_Jobs):
                 await writer.wait_closed()
 
     async def register(self):
-        # setup·복원·수거는 원 실행부만 담당한다.
-        self.instance = await super().register()
+        # 원 실행부가 소켓의 프로세스를 확인하고 새 기동 ID를 발급한다.
+        async with asyncio.timeout(6):
+            self.instance = UUID((await self.exchange()).decode())
         return self.instance
 
     async def eligible(self) -> list[UUID]:

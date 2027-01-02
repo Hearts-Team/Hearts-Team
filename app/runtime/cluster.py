@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import os
 import stat
 from contextlib import asynccontextmanager, suppress
@@ -14,10 +15,14 @@ from psycopg import Error as DatabaseError
 from starlette.requests import HTTPConnection
 
 from .checkpoint import _SERVER_LOCK, _runtime_url
-from .queue.commands import Record, Ticket
+from .peer_watch import PeerWatch, observe, peer_pid
+from .queue.commands import Record, Rejected, Ticket
 from .queue.jobs import current, locked
 from .queue.store import one
 from .queued_turn import _KEY, TurnQueue
+
+logger = logging.getLogger(__name__)
+REGISTER = f"register 1 {_KEY}\n".encode()
 
 
 def runtime_dir() -> Path:
@@ -66,6 +71,7 @@ class Owner:
         self.serving = False
         self.clients: set[asyncio.Task] = set()
         self.executing: set[UUID] = set()
+        self.peers: dict[UUID, PeerWatch] = {}
 
     async def available(self, request: HTTPConnection | None = None) -> bool:
         # HTTP와 7b 모두 지정한 로컬 소켓만 연다. TCP 또는 다른 앱으로 우회하지 않는다.
@@ -126,18 +132,77 @@ class Owner:
             server = await asyncio.start_unix_server(
                 self._serve, path=self.directory / "tickets.sock", limit=2048
             )
+            supervisor = asyncio.create_task(self._supervise())
             try:
                 yield
             finally:
                 self.serving = False
                 server.close()
-                clients = tuple(self.clients)
+                clients = (supervisor, *self.clients)
                 for task in clients:
                     task.cancel()
                 await asyncio.gather(*clients, return_exceptions=True)
+                for peer in self.peers.values():
+                    peer.close()
+                self.peers.clear()
                 await server.wait_closed()
         finally:
             self.serving = False
+
+    async def _register(self, writer) -> bytes:
+        if not await self.available():
+            raise RuntimeError("원 실행부를 확인하지 못했습니다.")
+        # 기존 기동 ID를 받아 감독 대상으로 바꾸지 않는다. 새 ID를 알려 주기 전에
+        # 이 연결을 연 프로세스의 커널 핸들을 고정한다.
+        try:
+            peer = observe(writer)
+        except OSError:
+            peer = None
+            logger.warning("7a 배정기 종료 감시 불가. 미확인 티켓은 자동 회수하지 않습니다.")
+        try:
+            instance = await self.turns._jobs.register()
+        except BaseException:
+            if peer:
+                peer.close()
+            raise
+        if peer:
+            self.peers[instance] = peer
+        return str(instance).encode()
+
+    async def _supervise(self):
+        warned = set()
+        while True:
+            await asyncio.sleep(0.5)
+            for instance, peer in tuple(self.peers.items()):
+                try:
+                    # 검증 중인 호출과 실행 취소 후 자식 정리까지 모두 끝나야 한다.
+                    if not peer.finished() or peer.pending or not await self.available():
+                        continue
+                    async with self.turns._jobs.transaction() as cur:
+                        needs_proof = await one(
+                            cur,
+                            """SELECT 1 FROM runtime.rt_instance WHERE instance_id=%s
+                               AND handlers=ARRAY[%s]::text[]
+                               AND (status<>'stopped' OR exit_proof IS NOT NULL)""",
+                            (instance, _KEY),
+                        )
+                    if needs_proof:
+                        try:
+                            await self.turns._jobs.confirm_exit(instance, peer.proof)
+                        except Rejected as exc:
+                            if exc.code != "EXIT_CONFLICT":
+                                raise
+                            # 다른 감독 증거를 덮어쓰거나 같은 충돌을 계속 재시도하지 않는다.
+                            logger.warning("7a 배정기 종료 증거 충돌. 기존 기록을 유지합니다.")
+                except (OSError, DatabaseError, Rejected, TimeoutError):
+                    # 응답을 잃어도 같은 기동과 증거로만 재확인한다.
+                    if instance not in warned:
+                        logger.warning("7a 배정기 종료 확인 보류")
+                        warned.add(instance)
+                    continue
+                warned.discard(instance)
+                self.peers.pop(instance)
+                peer.close()
 
     async def _validate(self, call: Assignment) -> bytes | Ticket | None:
         if call.instance == self.turns._workers.instance_id or not await self.available():
@@ -194,11 +259,23 @@ class Owner:
         # 연결 하나에서 한 번만 처리한다. 입력·로그인·실행 본문은 배정기에 넘기지 않는다.
         task = asyncio.current_task()
         self.clients.add(task)
+        peer = None
         try:
             async with asyncio.timeout(5):
-                call = Assignment.model_validate_json(await reader.readline())
-                reply = await self._validate(call)
+                line = await reader.readline()
+                if line == REGISTER:
+                    reply = await self._register(writer)
+                else:
+                    call = Assignment.model_validate_json(line)
+                    if watch := self.peers.get(call.instance):
+                        if watch.finished() or watch.pid != peer_pid(writer):
+                            return
+                        peer = watch
+                        peer.pending += 1
+                    reply = await self._validate(call)
             if isinstance(reply, Ticket):
+                if peer and peer.finished():
+                    return
                 reply = await self._execute(reader, reply)
             if reply is not None:
                 writer.write(reply + b"\n")
@@ -207,6 +284,8 @@ class Owner:
             # 연결 유실을 성공이나 종료 증명으로 해석하지 않는다.
             return
         finally:
+            if peer:
+                peer.pending -= 1
             writer.close()
             self.clients.discard(task)
             with suppress(OSError):
