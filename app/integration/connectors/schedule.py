@@ -2,7 +2,7 @@
 
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
@@ -16,9 +16,11 @@ from app.contracts.operations import ResourceReadError
 from app.integration.agenda import Agenda
 
 from ._api import ApiAttempt
+from .google_calendar import ListedEvent
 
 SEOUL = ZoneInfo("Asia/Seoul")
 _WEEKDAYS = "월화수목금토일"
+_TITLE = 200  # Google 제목에는 길이 제한이 없다.
 _DAY = (
     r"(오늘|어제|내일|모레|[0-9]{4}-[0-9]{2}-[0-9]{2}|"
     rf"(?:(?:지난|이번|다음) ?주 )?[{_WEEKDAYS}]요일)"
@@ -27,7 +29,7 @@ _SHOW = r"을? (?:알려|보여) ?(?:줘|주세요)"
 _PERSONAL_DAY = re.compile(rf"{_DAY} (?:내|제) 일정(?: 조회|{_SHOW})?[.?!]?")
 _BARE_DAY = re.compile(rf"{_DAY} 일정(?: 조회| 확인|{_SHOW})?[.?!]?")
 DESCRIPTION = (
-    "Hearts에 저장된 본인의 하루 일정과 마감을 조회한다. "
+    "Hearts에 저장된 본인의 하루 일정과 마감을 조회한다. 본인이 연결한 Google 기본 캘린더가 있으면 함께 읽는다. "
     "day는 한국 시간 기준 YYYY-MM-DD, 오늘, 내일, 모레, 어제 또는 요일이다. "
     "요일은 오늘을 포함해 다음에 오는 날이다. 다른 주는 '다음 주 월요일'처럼 요일까지 쓴다. "
     "한 번에 하루만 조회하므로 '다음 주'처럼 여러 날이면 날짜마다 따로 조회한다."
@@ -86,23 +88,59 @@ def is_bare_day_query(goal: str) -> bool:
     return _BARE_DAY.fullmatch(goal.strip()) is not None
 
 
-def _display(target: date, entries: list[AgendaEntry]) -> str:
+GoogleReader = Callable[[TimeWindow], Awaitable[tuple[ListedEvent, ...] | None]]
+_UNREAD = (
+    "연결한 Google 캘린더는 지금 읽지 못해 빠졌습니다. "
+    "앱의 상단 요약에서 Google 캘린더 연결을 확인해 주세요."
+)
+
+
+async def _google(
+    read: GoogleReader | None, period: TimeWindow, entries: list[AgendaEntry]
+) -> tuple[list[ListedEvent] | None, str]:
+    """연결하지 않았으면 None. 읽지 못하면 빈 일정으로 답하지 않도록 안내를 함께 돌려준다."""
+    if read is None:
+        return None, ""
+    try:
+        rows = await read(period)
+    except ResourceReadError:
+        return None, _UNREAD
+    if rows is None:
+        return None, ""
+    # 같은 약속을 두 곳에 적어 두었으면 Hearts의 것만 보여 준다.
+    known = {(e.title.strip(), e.window.start) for e in entries if e.window}
+    return [r for r in rows if (r.event.title.strip(), r.event.window.start) not in known], ""
+
+
+def _display(target: date, entries: list[AgendaEntry], google: list[ListedEvent] | None) -> str:
     def stamp(value: datetime) -> str:
         local = value.astimezone(SEOUL)
         precision = "auto" if local.second or local.microsecond else "minutes"
         clock = local.time().isoformat(timespec=precision)
         return clock if local.date() == target else f"{local.date()} {clock}"
 
-    lines = [f"{target} Hearts 일정과 마감 (한국 시간)"]
+    found = []
     for entry in entries:
         if entry.deadline:
-            when = f"{stamp(entry.deadline)} 마감"
+            at, when = entry.deadline, f"{stamp(entry.deadline)} 마감"
         else:
             assert entry.window is not None  # AgendaDraft.validate_time
-            when = f"{stamp(entry.window.start)} – {stamp(entry.window.end)}"
-        # 제목은 다른 지시나 결과로 해석하지 않고 한 줄의 인용문으로만 표시한다.
-        lines.append(f"{when} · {json.dumps(entry.title, ensure_ascii=False)}")
-    return "\n".join(lines)
+            at = entry.window.start
+            when = f"{stamp(at)} – {stamp(entry.window.end)}"
+        found.append((at, when, entry.title, ""))
+    for row in google or ():
+        window = row.event.window
+        when = "종일" if row.all_day else f"{stamp(window.start)} – {stamp(window.end)}"
+        found.append((window.start, when, row.event.title[:_TITLE], " · Google"))
+    source = "Hearts" if google is None else "Hearts와 Google"
+    # 제목은 다른 지시나 결과로 해석하지 않고 한 줄의 인용문으로만 표시한다.
+    return "\n".join(
+        [f"{target} {source} 일정과 마감 (한국 시간)"]
+        + [
+            f"{when} · {json.dumps(title, ensure_ascii=False)}{origin}"
+            for _, when, title, origin in sorted(found, key=lambda item: item[0])
+        ]
+    )
 
 
 class _ScheduleInput(BaseModel):
@@ -115,7 +153,10 @@ def schedule_tool(
     *,
     for_user: bool = False,
     reference: Callable[[AgendaEntry], str] | None = None,
+    google: GoogleReader | None = None,
 ):
+    """google은 본인이 직접 보낸 요청에만 넘긴다. 서버가 스스로 만드는 제안에서는 읽지 않는다."""
+
     @tool(
         args_schema=_ScheduleInput, response_format="content_and_artifact", description=DESCRIPTION
     )
@@ -136,10 +177,13 @@ def schedule_tool(
             if for_user:
                 return "본인 일정을 읽지 못했습니다. 다시 시도해 주세요.", ToolOutcome.FAILED
             return "본인 일정을 읽지 못했습니다. 빈 일정으로 판단하지 마세요.", ToolOutcome.FAILED
-        if not entries:
-            return f"{target} Hearts에 저장된 일정이나 마감이 없습니다.", ToolOutcome.SUCCEEDED
+        others, note = await _google(google, period, entries)
+        note = note and "\n" + note
+        if not entries and not others:
+            where = "Hearts에 저장된" if others is None else "Hearts와 Google 캘린더에"
+            return f"{target} {where} 일정이나 마감이 없습니다.{note}", ToolOutcome.SUCCEEDED
         if for_user:
-            return _display(target, entries), ToolOutcome.SUCCEEDED
+            return _display(target, entries, others) + note, ToolOutcome.SUCCEEDED
         rows = [
             {
                 "title": entry.title,
@@ -155,6 +199,17 @@ def schedule_tool(
             }
             for entry in entries
         ]
-        return json.dumps(rows, ensure_ascii=False, separators=(",", ":")), ToolOutcome.SUCCEEDED
+        rows += [
+            {
+                "title": row.event.title[:_TITLE],
+                "start": row.event.window.start.astimezone(SEOUL).isoformat(),
+                "end": row.event.window.end.astimezone(SEOUL).isoformat(),
+                "calendar": "google",
+                **({"all_day": True} if row.all_day else {}),
+            }
+            for row in others or ()
+        ]
+        text = json.dumps(rows, ensure_ascii=False, separators=(",", ":"))
+        return text + note, ToolOutcome.SUCCEEDED
 
     return get_schedule

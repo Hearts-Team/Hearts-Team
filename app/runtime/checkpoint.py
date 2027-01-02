@@ -5,7 +5,7 @@ import hashlib
 import os
 import socket
 import sys
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from contextvars import Context
 from dataclasses import dataclass, field, replace
@@ -23,11 +23,12 @@ from psycopg import AsyncConnection, Error
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 
-from app.contracts import Scope
+from app.contracts import Scope, TimeWindow
 from app.core.config import RUNTIME_RETENTION_MINUTES, GatewayPolicy
 from app.core.key_usage import UsageLedger
 from app.core.metrics import MetricsLedger
 from app.core.quota import QuotaManager
+from app.integration.connectors.google_calendar import ListedEvent
 from app.integration.files import Blobs, delete_expired_files, memory_files, open_blobs
 from app.memory.idempotency import delete_expired_operations
 from app.memory.store import MemoryPostgresStore, delete_expired_memories
@@ -260,6 +261,10 @@ class Storage:
     evidence_listeners: list[Callable[[Scope], None]] = field(
         default_factory=list, repr=False, compare=False
     )
+    # 위젯이 등록한다. 본인이 연결한 Google 기본 캘린더를 그 서버 메모리의 토큰으로 읽는다.
+    calendar_readers: list[
+        Callable[[Scope, TimeWindow], Awaitable[tuple[ListedEvent, ...] | None]]
+    ] = field(default_factory=list, repr=False, compare=False)
     # Run을 만들지 않는 앱 대화의 처리 중 상태만 해당 서버 메모리에 둔다.
     live_conversations: dict[object, tuple[Scope, str, datetime]] = field(
         default_factory=dict, repr=False, compare=False

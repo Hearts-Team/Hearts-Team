@@ -16,6 +16,7 @@ from pydantic import SecretStr
 
 from app.contracts import Scope, TimeWindow
 from app.contracts.agenda import AgendaEntry
+from app.contracts.operations import ResourceReadError
 from app.contracts.widget import (
     WidgetAction,
     WidgetCandidate,
@@ -25,6 +26,7 @@ from app.contracts.widget import (
     WidgetUnavailable,
 )
 from app.integration.agenda import Agenda
+from app.integration.connectors.google_calendar import ListedEvent, list_primary_events
 from app.integration.connectors.widget_calendar import INTERVAL, CalendarSession
 from app.integration.widget_store import WidgetRecord, load_record, save_record
 from app.memory import conversation
@@ -120,8 +122,10 @@ class HeartsWidgets:
         self.clock = clock
         self.extra_work = extra_work
         self.screens: dict[Scope, _Screen] = {}
+        storage.calendar_readers.append(self.google_events)
 
     async def close(self) -> None:
+        self.storage.calendar_readers.remove(self.google_events)
         workers = []
         for scope, screen in self.screens.items():
             self.storage.widget_events.pop(scope, None)
@@ -287,6 +291,32 @@ class HeartsWidgets:
             screen.changed = asyncio.Event()
         screen.data = data
         return data
+
+    async def google_events(
+        self, scope: Scope, period: TimeWindow
+    ) -> tuple[ListedEvent, ...] | None:
+        """본인이 채팅에서 물은 기간의 제목과 시각만 읽는다. 결과는 위젯에 보관하지 않는다.
+
+        연결한 적이 없으면 None이다. 연결했지만 읽지 못하면 빈 일정과 구분해 ResourceReadError를 낸다.
+        """
+        screen = self.screens.get(scope)
+        calendar = screen.calendar if screen else None
+        if calendar is None or self.clock() >= calendar.expires_at:
+            try:
+                async with self._source():
+                    record = await load_record(self.storage.store, scope, self.clock())
+            except WidgetUnavailable:
+                raise ResourceReadError("unavailable") from None
+            if record.google_linked:
+                raise ResourceReadError("revoked")
+            return None
+        try:
+            async with asyncio.timeout(8):
+                return await list_primary_events(
+                    self.http, calendar.access.get_secret_value(), period, calendar.zone
+                )
+        except TimeoutError:
+            raise ResourceReadError("unavailable") from None
 
     async def read(self, scope: Scope) -> WidgetData:
         screen = self._screen(scope)

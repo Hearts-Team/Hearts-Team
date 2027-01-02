@@ -11,7 +11,15 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
-from app.contracts import Memory, Scope, TaskSource, TaskStatus, ToolResultField
+from app.contracts import (
+    Memory,
+    Scope,
+    TaskSource,
+    TaskStatus,
+    TimeWindow,
+    ToolResultField,
+)
+from app.contracts.operations import ResourceReadError
 from app.contracts.widget import (
     CollectionTarget,
     CreateItem,
@@ -452,3 +460,35 @@ def test_an_event_over_several_days_shows_its_dates():
 
     assert label(start.replace(hour=18)) == "09:00–18:00"
     assert label(start + timedelta(days=2)) == "09/09 09:00–09/11 09:00"
+
+
+def test_chat_reads_only_the_asked_period_of_the_connected_account():
+    async def scenario():
+        now, scope, other, calls = NOW, owner(), owner(), []
+        period = TimeWindow(start=NOW + timedelta(days=7), end=NOW + timedelta(days=8))
+
+        def google(request):
+            calls.append(request)
+            return httpx.Response(200, json={"kind": "calendar#events", "items": []})
+
+        async with opened(memory_storage(), handler=google, clock=lambda: now) as provider:
+            (read,) = provider.storage.calendar_readers
+            assert await read(scope, period) is None and not calls
+            await provider.calendar(scope, SecretStr("offline-test"))
+            calls.clear()
+            assert await read(scope, period) == ()
+            (request,) = calls
+            assert request.headers["authorization"] == "Bearer offline-test"
+            assert request.url.params["timeMin"] == period.start.isoformat()
+            assert "description" not in request.url.params["fields"]
+            assert "location" not in request.url.params["fields"]
+            assert await read(other, period) is None
+            # 한 시간 뒤에는 토큰이 없다. 연결한 사용자에게 빈 일정으로 답하지 않는다.
+            now += timedelta(hours=1)
+            with pytest.raises(ResourceReadError):
+                await read(scope, period)
+            await provider.calendar(scope, None)
+            assert await read(scope, period) is None and len(calls) == 1
+        assert not provider.storage.calendar_readers
+
+    asyncio.run(scenario())
