@@ -1052,13 +1052,13 @@ ElevenLabs에 보내는 텍스트는 최종 답변의 문장으로 한정합니�
 
 ### 주변 장소 찾기
 
-서버에 `KAKAO_REST_API_KEY`가 있으면 `GET /config`의 `location_requests`가 true이고 `tools`에 `find_nearby_places`와 `show_on_map`이 있습니다. 모델은 정해진 낱말이 아니라 사용자가 갈 곳을 고르거나 위치를 알아야 하는 상황인지를 보고 두 도구를 고릅니다. `find_nearby_places`는 거리순으로 이름, 주소, 직선거리와 카카오맵 링크를 찾습니다. 1km 안에 없으면 3km, 10km로 넓혀 찾고, 사용자가 거리를 말했으면 그 안에서만 찾습니다. `show_on_map`은 이름을 아는 장소를 지도에 보여 주며 기기 위치를 요청하지 않습니다. 이름이 같은 다른 곳이 있으면 그 주소를, 일부만 조회하지 못했으면 그 이름을 모델에 알립니다. 평점과 영업시간은 없습니다. 규격은 [LocationRequest, LocationReply와 NearbyMap](../app/contracts/location.py)입니다.
+서버에 `KAKAO_REST_API_KEY`가 있으면 `GET /config`의 `location_requests`가 true이고 `tools`에 `find_nearby_places`, `show_on_map`, `show_current_location`이 있습니다. 모델은 정해진 낱말이 아니라 사용자가 갈 곳을 고르거나 위치를 알아야 하는 상황인지를 보고 도구를 고릅니다. `find_nearby_places`는 거리순으로 이름, 주소, 직선거리와 카카오맵 링크를 찾습니다. 1km 안에 없으면 3km, 10km로 넓혀 찾고, 사용자가 거리를 말했으면 그 안에서만 찾습니다. `show_on_map`은 이름을 아는 장소를 지도에 보여 주며 기기 위치를 요청하지 않습니다. 이름이 같은 다른 곳이 있으면 그 주소를, 일부만 조회하지 못했으면 그 이름을 모델에 알립니다. 평점과 영업시간은 없습니다. `show_current_location`은 사용자가 지금 있는 곳을 보여 줍니다. 주소나 동네 이름은 찾지 않습니다. 규격은 [LocationRequest, LocationReply와 NearbyMap](../app/contracts/location.py)입니다.
 
 1. 사용자가 앱에서 현재 위치 사용을 허용했으면 `POST /runs`에 `"location": true`를 넣습니다. 좌표는 넣지 않습니다. `location_requests`가 없는 서버는 이 필드를 422로 거절하므로 먼저 확인합니다.
-   지도를 그릴 수 있는 앱은 `"can_show_map": true`도 함께 넣습니다. 이 값이 없으면 `show_on_map`과 `nearby_map` 없이 장소의 이름, 주소와 링크로 답합니다. iOS와 웹은 아직 보내지 않습니다.
-2. 사용자가 “강남역 근처 카페”처럼 장소를 말하면 기기 위치를 요청하지 않습니다. 장소가 없고 위치 사용을 허용했으면 SSE로 `location_request`를 보내고 실행 조회에도 같은 `request_id`와 `expires_at`을 표시합니다. 실행 상태는 `running`입니다.
+   지도를 그릴 수 있는 앱은 `"can_show_map": true`도 함께 넣습니다. 이 값이 없으면 `show_on_map`, `show_current_location`과 `nearby_map` 없이 장소의 이름, 주소와 링크로 답합니다. iOS와 웹은 아직 보내지 않습니다.
+2. 사용자가 “강남역 근처 카페”처럼 장소를 말하면 기기 위치를 요청하지 않습니다. 장소가 없거나 사용자의 현재 위치를 보여 줄 때 위치 사용을 허용했으면 SSE로 `location_request`를 보내고 실행 조회에도 같은 `request_id`와 `expires_at`을 표시합니다. 실행 상태는 `running`입니다.
 3. 앱은 20초 안에 `POST /runs/{run_id}/location`으로 답합니다. 거부했거나 읽지 못했으면 `request_id`만 보냅니다.
-4. 완료된 실행의 결과에 `nearby_map`이 있으면 앱이 지도를 그립니다. 답변에 이름이 나온 장소를 가까운 순서로 최대 5곳 보냅니다. 이름이 하나도 없으면 가까운 5곳입니다. `show_on_map`으로 고른 장소는 모두 보내고 `distance_m`은 null입니다. `show_on_map`을 다시 부르면 나중에 고른 장소만 보냅니다.
+4. 완료된 실행의 결과에 `nearby_map`이 있으면 앱이 지도를 그립니다. 답변에 이름이 나온 장소를 가까운 순서로 최대 5곳 보냅니다. 이름이 하나도 없으면 가까운 5곳입니다. `show_on_map`으로 고른 장소는 모두 보내고 `distance_m`은 null입니다. `show_on_map`을 다시 부르면 나중에 고른 장소만 보냅니다. `places`가 빈 배열이면 앱은 이번 실행에서 자기가 보낸 위치만 그립니다. 보낸 위치가 없으면 지도를 그리지 않습니다.
 
 ```json
 {"request_id":"4b8d3c1e-6a53-4a0e-9b0c-2f6f1f3f7a10","latitude":37.123456,"longitude":127.654321}
@@ -1068,8 +1068,12 @@ ElevenLabs에 보내는 텍스트는 최종 답변의 문장으로 한정합니�
 {"nearby_map":{"center":null,"places":[{"name":"가상 카페","latitude":37.124,"longitude":127.654,"address":"가상시 가상로 1","distance_m":60,"url":"https://place.map.kakao.com/1"}]}}
 ```
 
-- 위치를 받지 못하거나 허용하지 않은 기기이면 모델이 [추가 질문](#추가-질문)으로 지역을 묻습니다.
-- 한 번에 여러 곳을 찾아도 위치는 한 번만 요청합니다. 추가 질문에 답해 재개했거나 서버가 재시작했으면 다시 요청할 수 있습니다.
+```json
+{"nearby_map":{"center":null,"places":[]}}
+```
+
+- 주변을 찾을 때 위치를 받지 못하거나 허용하지 않은 기기이면 모델이 [추가 질문](#추가-질문)으로 지역을 묻습니다. 현재 위치를 보여 달라는 요청이면 앱의 **개인정보 → 현재 위치** 설정을 안내합니다.
+- 한 번에 여러 곳을 찾거나 현재 위치를 함께 보여 줘도 위치는 한 번만 요청합니다. 추가 질문에 답해 재개했거나 서버가 재시작했으면 다시 요청할 수 있습니다.
 - 이미 받았거나 만료된 요청은 409, 형식 오류는 422입니다. 다시 받은 과거 이벤트에 답해도 409이며 실행에는 영향이 없습니다.
 - `center`는 사용자가 말한 기준 장소입니다. 현재 위치로 찾았으면 null이며 앱이 자기가 보낸 위치를 표시합니다. 서버는 받은 위치를 돌려주지 않습니다.
 - `url`은 카카오맵 장소 페이지입니다. 리뷰, 사진, 길찾기는 이 링크로 엽니다.
