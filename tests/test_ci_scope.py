@@ -293,6 +293,7 @@ def test_rename_delete_non_ascii_multi_commit_and_fail_safe_behaviors(tmp_path, 
         assert ev_selected == {key: True for key in SELECTIVE_KEYS}
         assert "6개" not in ev_summary and "7개" not in ev_summary
     for exc in (
+        FileNotFoundError("git"),
         subprocess.TimeoutExpired(["git"], 15),
         UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad"),
     ):
@@ -448,6 +449,10 @@ def test_isolated_cli_writes_four_outputs_and_never_schedules_merge_only_jobs_on
     (origin / "docs" / "readme.md").write_text("updated\n", encoding="utf-8")
     _git(origin, "add", ".")
     _git(origin, "commit", "-m", "second commit touches docs only")
+    # 선형 비-머지 커밋(HEAD^1은 있지만 HEAD^2는 없음)도 안전하게 4개 전체 True.
+    with pytest.raises(subprocess.CalledProcessError):
+        pr_changed_paths(origin)
+    assert resolve_scope("pull_request", origin)[0] == {key: True for key in SELECTIVE_KEYS}
     _git(origin, "checkout", "dev")
     _git(origin, "merge", "--no-ff", "multi-commit", "-m", "merge multi-commit")
 
