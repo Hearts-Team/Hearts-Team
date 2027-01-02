@@ -11,11 +11,12 @@ from dataclasses import dataclass
 
 import jwt
 import sqlalchemy as sa
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.core.developer_keys import IssuedKey, issue
+from app.integration.login_email import remember_email, verified_email
 
 PATH = "/api/auth/google"
 CERTS = "https://www.googleapis.com/oauth2/v3/certs"
@@ -72,7 +73,10 @@ class GoogleLogin:
         return cls(ids, allow, signup)
 
     def owner(self, id_token: str, signing_key: SigningKey) -> str:
-        """ID 토큰을 확인하고 허용된 키 소유자 이름을 돌려준다."""
+        return self.identity(id_token, signing_key)[0]
+
+    def identity(self, id_token: str, signing_key: SigningKey) -> tuple[str, str | None]:
+        """ID 토큰을 확인하고 허용된 키 소유자와 확인된 이메일을 돌려준다."""
         try:
             claims = jwt.decode(
                 id_token,
@@ -95,11 +99,11 @@ class GoogleLogin:
         ):
             raise LoginRejected("not_allowed")
         if owner := self.allow.get(email.lower()):
-            return owner
+            return owner, verified_email(claims)
         if not self.signup:
             raise LoginRejected("not_allowed")
         # 같은 계정은 이메일이나 로그인 기기가 바뀌어도 하나의 소유자로 연결한다.
-        return PUBLIC_PREFIX + hashlib.sha256(subject.encode()).hexdigest()
+        return PUBLIC_PREFIX + hashlib.sha256(subject.encode()).hexdigest(), verified_email(claims)
 
 
 def google_signing_key() -> SigningKey:
@@ -124,15 +128,17 @@ def login_router(login: GoogleLogin, engine: sa.Engine, signing_key: SigningKey)
             403: {"description": "확인된 이메일이 없거나 가입할 수 없는 계정입니다."},
         },
     )
-    async def google(body: GoogleLoginRequest) -> IssuedKey:
+    async def google(request: Request, body: GoogleLoginRequest) -> IssuedKey:
         try:
-            owner = await run_in_threadpool(login.owner, body.id_token, signing_key)
+            owner, email = await run_in_threadpool(login.identity, body.id_token, signing_key)
         except LoginRejected as rejected:
             if rejected.code == "not_allowed":
                 raise HTTPException(403, "이 계정으로 로그인할 수 없습니다.") from None
             raise HTTPException(401, "Google 로그인을 확인하지 못했습니다.") from None
         except jwt.PyJWKClientError:
             raise HTTPException(401, "Google 로그인을 확인하지 못했습니다.") from None
-        return await run_in_threadpool(issue, engine, owner, replace_oldest=True)
+        issued = await run_in_threadpool(issue, engine, owner, replace_oldest=True)
+        await remember_email(getattr(request.state, "storage", None), engine, issued, email)
+        return issued
 
     return router

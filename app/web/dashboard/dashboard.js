@@ -32,6 +32,7 @@ const adminHome =
   ["/", "/index.html"].includes(location.pathname);
 const pages = {
   overview: ["전체 흐름", "M12 8v4m-7 4v-4h14v4M9 3h6v5H9zM2 16h6v5H2zm14 0h6v5h-6z"],
+  accounts: ["계정 활동", "M15 21v-2a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4v2M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8M16 8h1l2-3 2 6 1-3h1"],
   records: ["실행 기록", "M5 2h10l4 4v16H5zM9 8h3m-3 4h6m-6 4h6"],
   matrix: ["업무별 분석", "M3 3h7v7H3zm11 0h7v7h-7zM3 14h7v7H3zm11 0h7v7h-7z"],
   catalog: ["모델과 도구", "m12 2 10 5-10 5L2 7zM2 12l10 5 10-5M2 17l10 5 10-5"],
@@ -489,12 +490,17 @@ async function load() {
   rawSearch?.abort();
   $("h1").textContent = pages[page][0];
   document.title = `${pages[page][0]} · Iris`;
-  $("#days").hidden = ["aws", "reports"].includes(page);
+  $("#days").hidden = ["aws", "reports", "accounts"].includes(page);
   document
     .querySelectorAll("nav a")
     .forEach((a) => a.setAttribute("aria-current", a.hash === "#" + page ? "page" : "false"));
   main.innerHTML = loading;
   try {
+    if (page === "accounts") {
+      const { monitor } = await import("./accounts.js");
+      if (!signal.aborted) monitor(main, api, errMessage, signal);
+      return;
+    }
     let html;
     if (["overview", "matrix", "records", "catalog"].includes(page)) {
       const filters = {

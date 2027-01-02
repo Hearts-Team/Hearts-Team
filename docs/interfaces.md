@@ -11,6 +11,7 @@ Pydantic 모델로 데이터 형식을 검증합니다.
 | 도구 추가, 공통 승인 카드, 단계형 조회 | [도구 추가](#도구-추가) · [공통 승인 카드](#공통-승인-카드) |
 | 실행 이벤트와 채팅 위젯 규격 | [Agent 실행 이벤트](#agent-실행-이벤트) · [채팅 위젯](#채팅-위젯) |
 | Playground 실행 API, 채팅 첨부, 음성·웹 탐색 | [Playground 실행 API](#playground-실행-api) · [채팅 첨부](#채팅-첨부) |
+| 관리자 계정 모니터링 | [계정별 상태·최근 작업과 비용](#관리자-계정-활동) |
 | KAT 전화 대행과 7a 공통 Runtime 대기열 | [선택 기능 · KAT 전화 대행](#선택-기능--kat-전화-대행) · [공통 Runtime 대기열](#공통-runtime-대기열) |
 
 [실제 주문과 Google 조회](../tools/real_order/README.md#앱과-pc의-통신)는 Android QA와 한 PC에서만 쓰는 별도 규격입니다. [네이버쇼핑 한 개 담기](../tools/real_order/README.md#네이버쇼핑에서-한-개만-담기)는 이 규격에서 다른 기능과 분리해 실행합니다. 공용 서버의 로그인, 기기 조작, 승인, 실제 전화 규격에는 이 경로가 없습니다.
@@ -1239,3 +1240,7 @@ data: {"run_id":"…","search":{"query":"서울 날씨","sources":[{"title":"예
 3. 단기 `Lookup`은 모델을 호출하지 않습니다. `direct`는 현재 티켓에서 한 번만 참조를 받습니다. `selection_required`이면 별도 판단 구간에서 `ModelPause`와 새 명령 ID를 사용합니다. 인계할 때는 같은 `ModelPause`를 반환합니다. `admit`은 이미 시작한 원 명령만 연결합니다. 선택 서비스가 판단과 전송을 맡고 Runtime은 같은 모델을 다시 호출하지 않습니다.
 4. `finish`는 결과와 발신할 사건을 함께 저장합니다. `deliver`는 같은 영수증·사건을 수신함에 한 번 연결하고 대조 시각을 앞당깁니다. 전달 응답을 잃으면 동일 사건만 다시 전달할 수 있습니다. 조기 결과는 인계 직후 읽고 통지가 없어도 기존 대기 재조회 한도에서 원 결과를 대조합니다. 필수·보조 번호, 최초 후보 전체와 원장 근거가 모두 맞아야 재개합니다. 상충하는 결과는 덮어쓰지 않습니다.
 5. 취소는 신규 진입을 닫습니다. 이미 시작해 결과가 없는 명령은 `stop_pending`으로 확인하고 원 담당의 종료 증거가 있을 때만 `stopped`로 정리합니다. 정상 결과나 중지 근거가 없는 실행은 정리 대상에서 제외합니다. [두 연결과 WorkerPool 비교 시험](../tests/runtime/queue/test_features.py)은 모의 선택만 호출합니다. 실제 Memory 저장소·Gateway·브라우저·전화의 동작은 그대로입니다.
+
+## 관리자 계정 활동
+
+전용 관리자 호스트의 `GET /admin/runs/dashboard/accounts`는 `as_of`, `accounts`, `email_error`를 반환합니다. 행마다 관리자 화면 전용 `id`, `provider`, `email`(없으면 null), `created_at`, `last_used_at`, `has_access`, `current`가 있습니다. 현재 작업은 `channel`, `status`, `action`, `at`만 포함합니다. 같은 경로에 `?account=<id>`를 붙이면 선택한 계정의 `id`, `recent`, `history_available`, `usage`를 반환합니다. [상태와 집계 기준](dashboard-records.md#계정-활동) 및 [접근 경계](dashboard-access.md)를 따릅니다. 일반 앱 API와 공개 명세에 등록하지 않습니다.
