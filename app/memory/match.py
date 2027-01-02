@@ -14,7 +14,7 @@ from app.core.usage import UsageTracker
 
 from .extraction import ABOUT_USER_RULE, SECRET, SENSITIVE_RULE
 
-Agent = Literal["dawnmist", "moonhalo", "tangerine"]
+Agent = Literal["dawnmist", "berrymilk", "sprout", "moonhalo", "tangerine"]
 Language = Literal["ko", "en"]
 SECONDS = 5 * 60
 WRAP_UP = 30
@@ -25,6 +25,9 @@ END_QUESTION = {
 
 PEOPLE = {
     "dawnmist": ("새벽안개", "Dawn Mist", "먼저 제안하되 선택을 물어본다."),
+    "berrymilk": ("딸기우유", "Berry Milk", "조용히 듣고 필요한 만큼만 아주 짧게 답한다."),
+    "sprout": ("새싹", "Sprout", "가끔 의외의 선택지를 한 가지 더 제안한다."),
+    # Allow previous app versions and unfinished conversations to keep their original identity.
     "moonhalo": ("달무리", "Moon Halo", "조용히 듣고 필요한 만큼만 아주 짧게 답한다."),
     "tangerine": ("귤", "Tangerine", "가끔 의외의 선택지를 한 가지 더 제안한다."),
 }
@@ -53,7 +56,7 @@ def blocked(text: str) -> bool:
 def opening(agent: Agent, language: Language) -> str:
     if language == "en":
         return f"Hi, I’m {PEOPLE[agent][1]}. What would you like me to call you?"
-    ending = "이에요" if agent == "tangerine" else "예요"
+    ending = "이에요" if agent in ("tangerine", "sprout") else "예요"
     return f"반가워요, {PEOPLE[agent][0]}{ending}. 뭐라고 부르면 될까요?"
 
 

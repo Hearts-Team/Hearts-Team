@@ -18,6 +18,7 @@ from app.integration.widget_store import owner_key
 from app.interaction import ai_consent
 from app.interaction.widget_provider import HeartsWidgets
 from app.runtime.checkpoint import RuntimeStore
+from app.runtime.live_time import live_time_prefix
 from app.runtime.queued_turn import erase_turns
 from app.runtime.run_records import consent_prefix
 
@@ -111,6 +112,7 @@ async def erase_scope(conn, scope: Scope):
            (split_part(prefix,'.',1) IN
                ('memories','memory_consent','forgotten','received','activities','ws_commands_v1','match_v1')
              AND split_part(prefix,'.',2)=%(u)s AND split_part(prefix,'.',3)=%(a)s)
+           OR prefix=%(live_time)s
            OR prefix=%(calendar)s
            OR prefix=%(inbox)s
            OR (prefix IN ('memory_proposals_v1','widget_v1','venue_ledger_v1')
@@ -123,6 +125,7 @@ async def erase_scope(conn, scope: Scope):
         dict(
             u=str(u),
             a=str(a),
+            live_time=live_time_prefix(u),
             calendar=f"calendar_v1.{pair}",
             inbox=f"inbox_requests.{owner_key(scope)}",
             owner=f"{u}:{a}:",

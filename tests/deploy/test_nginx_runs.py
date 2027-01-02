@@ -114,6 +114,7 @@ def test_booking_routes_use_only_the_api_key_group():
 
 
 def test_iris_account_and_report_roles():
+    assert matching("/api/runs/live-voice") == matching("/api/config")
     assert matching("/api/runs/ai-consent") == matching("/api/config")
     for path in ("account", "answer-reports"):
         assert matching("/api/" + path) == matching("/api/config")

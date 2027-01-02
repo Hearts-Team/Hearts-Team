@@ -3,7 +3,6 @@
 import asyncio
 import time
 from contextlib import aclosing
-from typing import Literal
 from uuid import UUID
 
 import anyio
@@ -23,9 +22,7 @@ from app.memory.match import (
 )
 from app.memory.match_store import Match, MatchStore
 
-from .live_voice import Conversation, _line, _receive
-
-Voice = Literal["noeul", "sandeul"]
+from .live_voice import Conversation, Voice, _line, _receive
 
 
 def initial_input(state: Match) -> list[dict]:

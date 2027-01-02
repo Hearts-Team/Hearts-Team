@@ -206,7 +206,9 @@ def test_client_disconnect_stops_provider_and_settles_time(tmp_path, transport):
         clock = LiveTime(tmp_path / "time.sqlite", uuid4(), uuid4())
         now = datetime.now(KST).replace(hour=8)
         duration = clock.reserve(now)
-        response = live_voice._TrialStream(live_voice.Offer(**offer()), clock, duration)
+        response = live_voice.LiveStream(
+            live_voice.Offer(**offer()), clock, duration, "offline-only"
+        )
         transport.emit("session.started")
         connected = asyncio.Event()
 

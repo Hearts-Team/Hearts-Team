@@ -49,8 +49,8 @@ Pydantic 모델로 데이터 형식을 검증합니다.
 | --- | --- |
 | GET /api/config | 대상에게만 `match`에 `{"version":1,"seconds":300,"voice":true}`를 줍니다. 로그인 전에는 전체 활성화 시에만 GET /api/runs/match/capabilities에서 같은 공개 설정을 줍니다. |
 | GET /api/runs/match | `status`는 none, talking, decide, declined, review, done 중 하나입니다. 진행 중이면 id, agent, mode, assistant, seconds_left가 있습니다. |
-| POST /api/runs/match | request_id(UUID), agent(dawnmist, moonhalo, tangerine), language(ko 또는 en), mode(voice 또는 text), consent(true). 재연결과 방식 변경에도 첫 시작 시각부터 최대 300초입니다. 진행 중이던 10분 대화에도 원래 시작 시각을 적용합니다. |
-| POST /api/runs/match/{id}/voice | request_id, consent, sdp(오디오만). 선택 필드 `voice`는 연결마다 `noeul`(기본) 또는 `sandeul`입니다. 다시 연결해도 기존 대화와 종료 시각을 유지합니다. NDJSON의 answer.sdp로 WebRTC를 잇습니다. ready, ping, clock.seconds_left, user.text, assistant.text, verdict.together, end.reason을 보냅니다. |
+| POST /api/runs/match | request_id(UUID), agent(dawnmist, berrymilk, sprout 또는 구버전의 moonhalo, tangerine), language(ko 또는 en), mode(voice 또는 text), consent(true). 재연결과 방식 변경에도 첫 시작 시각부터 최대 300초입니다. 진행 중이던 10분 대화에도 원래 시작 시각을 적용합니다. |
+| POST /api/runs/match/{id}/voice | request_id, consent, sdp(오디오만). 앱은 연결마다 캐릭터에 따라 `voice`에 `haetsal`(여성) 또는 `hanul`(남성)을 보냅니다. 구버전은 `noeul`(생략 시 기본값)과 `sandeul`을 계속 사용할 수 있습니다. 다시 연결해도 기존 대화와 종료 시각을 유지합니다. NDJSON의 answer.sdp로 WebRTC를 잇습니다. ready, ping, clock.seconds_left, user.text, assistant.text, verdict.together, end.reason을 보냅니다. |
 | POST /api/runs/match/{id}/messages | request_id, text. 같은 NDJSON으로 다음 질문을 반환합니다. 같은 요청을 재전송해도 새 턴을 만들지 않습니다. |
 | POST /api/runs/match/{id}/decision | `{"together":true}`면 확인 글을 엽니다. false이면 초안을 폐기합니다. 서버는 호칭 외에 사용자 발화로 확인된 내용이 하나라도 있을 때만 결정을 묻습니다. |
 | GET /api/runs/match/{id}/review | 대화 중 준비한 `{"segments":[{"text":"답은 "},{"text":"짧게","fact":"f1"},{"text":" 드릴게요."}]}`를 읽습니다. 공백을 유지합니다. |
@@ -1011,11 +1011,20 @@ LangChain이 반환하는 `input_tokens`에는 캐시 토큰이 포함됩니다.
 
 SDK 응답 시간으로 제공자 내부의 추론 시간만 분리할 수는 없습니다. 병렬 호출은 각각 합산하고 도구 실행과 승인 대기는 제외하므로 네 항목의 합은 사용자가 답변을 받기까지 걸린 시간과 다를 수 있습니다.
 
+### iOS와 Android 캐릭터 실시간 음성 대화
+
+공용 앱은 `POST /api/runs/live-voice`로 연결합니다. 첫 대화와 같은 계정 인증, 플랫폼, `HEARTS_MATCH_OPENAI_API_KEY`, `HEARTS_MATCH_USER_ID`와 PostgreSQL을 사용합니다. `X-Iris-AI-Consent` 헤더와 계정의 현재 외부 AI 동의가 필요합니다(누락 또는 미동의 시 428). 첫 대화 진행 여부와 기억 설정에는 영향받지 않습니다.
+
+- 요청은 `request_id`(새 UUID), `consent`(불리언 `true`), `sdp`(오디오 한 채널만 제안), `voice`를 담은 최대 64 KiB의 JSON입니다. 앱은 선택한 얼굴에 맞춰 `haetsal` 또는 `hanul`을 보냅니다.
+- 첫 대화와 확대 대화 모두 [서버의 음성 표](../app/runtime/live_voice.py)에서 두 앱 이름을 [GPT-Live API의 한국어 음성](https://developers.openai.com/api/docs/guides/live-conversations) `noeul`과 `sandeul`로 각각 변환합니다. ChatGPT 앱과 음색이 같은지는 확인되지 않았습니다.
+- 한 사용자당 동시에 한 연결만 허용합니다. 한국 시간 하루 30분, 세션당 최소 15초입니다. 요청 ID는 24시간 중복을 막습니다. 종료 사용량을 확인할 수 없으면 다음 날까지 새 연결을 막습니다. 자동으로 재전송하지 않습니다.
+- 첫 대화의 타이머, 기억 확인, 일반 채팅 실행과 독립된 대화입니다. 응답과 종료 규격은 아래 로컬 QA와 같습니다.
+
 ### Android QA 실시간 음성 대화
 
 [로컬 시험 서버](../tools/phone_lab/README.md#실시간-음성-대화)의 `--live-voice`에서만 `POST /api/live-voice`를 엽니다. `X-API-Key`로 인증합니다. 기존 `POST /api/runs`의 `voice` 옵션과 달리 Agent 실행을 만들지 않습니다. iPhone과 웹, 공용 API는 이 경로를 사용하지 않습니다.
 
-- 요청은 `request_id`(새 UUID), `consent`(불리언 `true`), `sdp`(영상이 없는 WebRTC 음성 제안)만 담은 JSON입니다. `Content-Length`가 필요하며 최대 64 KiB입니다. 같은 요청을 재전송하지 마세요.
+- 요청은 `request_id`(새 UUID), `consent`(불리언 `true`), `sdp`(영상이 없는 WebRTC 음성 제안), 선택 필드 `voice`(첫 대화와 같은 값)를 담은 JSON입니다. `Content-Length`가 필요하며 최대 64 KiB입니다. 같은 요청을 재전송하지 마세요.
 - `200`은 스트림을 열었다는 뜻입니다. 응답은 `application/x-ndjson`입니다. `answer`의 `sdp`를 적용하고 `ready`를 기다립니다. 연결 실패 시 `answer` 전에 `end`가 올 수 있습니다. 앱은 WebRTC 원격 음성을 직접 재생합니다.
 - `user.text`는 사용자 자막 조각입니다. `assistant`의 `text`는 Iris의 자막 조각입니다. 자막은 재생과 독립적이며 스트림에 음성이나 재생 허가를 보내지 않습니다. `ping`은 연결 유지용입니다.
 - 서버는 `client delegation`마다 같은 세션의 별도 연결로 해당 작업을 실행하지 않았다고 GPT-Live에 알립니다. 앞서 한 말과 다르면 스스로 정정하도록 지시합니다. 위임은 실행을 승인하거나 시작하지 않습니다.

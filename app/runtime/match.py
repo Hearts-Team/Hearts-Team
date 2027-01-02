@@ -32,9 +32,10 @@ from app.memory.match_store import Match, MatchStore
 from app.memory.router import request_usage
 from app.memory.store import MemoryStore
 
+from . import live_voice
 from .checkpoint import RuntimeStore
-from .live_voice import Offer, _line
-from .match_voice import Interview, Voice
+from .live_voice import VOICES, Offer, _line
+from .match_voice import Interview
 from .runs import run_capacity
 
 router = APIRouter(prefix="/runs/match", tags=["첫 대화"])
@@ -56,14 +57,27 @@ def enabled():
 
 
 def available(request: Request) -> bool:
+    return enabled() and live_available(request)
+
+
+def live_available(request: Request) -> bool:
     return bool(
-        enabled()
+        live_key()
         and getattr(request.state, "mobile_api", False)
         and request.headers.getlist("x-hearts-platform") in (["ios"], ["android"])
         and isinstance(request.state.storage.store, RuntimeStore)
         and os.getenv("HEARTS_MATCH_USER_ID", "").strip().lower()
         in ("all", str(request.state.scope.user_id))
     )
+
+
+async def portrait_voice(request: Request):
+    # Same authorized mobile audience and provider key, independent of interview state or memory.
+    if not live_available(request):
+        raise HTTPException(404, "실시간 음성 대화를 사용할 수 없어요.")
+    if "x-iris-ai-consent" not in request.headers:
+        raise HTTPException(428, "외부 AI 전송 동의가 필요해요.")
+    return await live_voice.mobile(request, live_key())
 
 
 def storage(request: Request) -> MatchStore:
@@ -78,10 +92,6 @@ class Start(Contract):
     agent: Agent
     language: Language = "ko"
     consent: StrictBool
-
-
-class MatchOffer(Offer):
-    voice: Voice = "noeul"
 
 
 class Message(Contract):
@@ -173,7 +183,7 @@ def stream(messages):
 
 
 @router.post("/{match_id}/voice")
-async def voice(request: Request, match_id: UUID, body: MatchOffer):
+async def voice(request: Request, match_id: UUID, body: Offer):
     store = storage(request)
     if not body.consent:
         raise HTTPException(403, "음성 전송에 동의해 주세요.")
@@ -193,7 +203,7 @@ async def voice(request: Request, match_id: UUID, body: MatchOffer):
         await store.save(conn, match)
     interview = Interview(store, match, request_usage(request))
 
-    return stream(interview.run(body.sdp, live_key(), voice=body.voice))
+    return stream(interview.run(body.sdp, live_key(), voice=VOICES[body.voice]))
 
 
 async def text_events(match: Match, message: Message):
