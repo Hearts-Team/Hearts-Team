@@ -11,6 +11,7 @@ from contextvars import Context
 from dataclasses import dataclass, field
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
+from psycopg.errors import LockNotAvailable
 from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
 
@@ -131,18 +132,30 @@ class _Jobs(JobQueue):
         now = asyncio.get_running_loop().time()
         if now >= self._next_prune:
             self._next_prune = now + 60
-            await self.prune_turns()
+            try:
+                await self.prune_turns()
+            except LockNotAvailable:
+                # 하위 기록의 연쇄 삭제까지 잠기면 정리 거래만 롤백하고 다음 주기에 대조한다.
+                logger.warning("7a 만료 기록 잠금으로 정리 보류")
         return await self.recover(handler=_KEY)
 
     async def prune_turns(self):
         # 종료된 자체 턴과 그 영수증만 정리한다. 실행권 반납이 불명인 행은 남긴다.
         async with self.transaction() as cur:
+            # 배정 주기(1초)와 SQL 제한(5초) 전에 잠금 경합만 식별한다.
+            await cur.execute("SET LOCAL lock_timeout = '100ms'")
             await cur.execute(
-                """DELETE FROM runtime.rt_resource r
-                   WHERE (EXISTS (SELECT FROM runtime.rt_mock_line m WHERE m.call_id=r.call_id)
-                          OR EXISTS (SELECT FROM runtime.rt_kat_line k WHERE k.call_id=r.call_id))
-                     AND r.claim_id IS NULL
-                     AND r.closed_at<clock_timestamp()-make_interval(mins => %s)""",
+                """WITH expired AS (
+                       SELECT r.call_id FROM runtime.rt_resource r
+                       WHERE r.claim_id IS NULL
+                         AND r.closed_at<clock_timestamp()-make_interval(mins => %s)
+                         AND (EXISTS (SELECT FROM runtime.rt_mock_line m WHERE m.call_id=r.call_id
+                                      FOR UPDATE SKIP LOCKED)
+                              OR EXISTS (SELECT FROM runtime.rt_kat_line k WHERE k.call_id=r.call_id
+                                         FOR UPDATE SKIP LOCKED))
+                       FOR UPDATE OF r SKIP LOCKED
+                   )
+                   DELETE FROM runtime.rt_resource r USING expired WHERE r.call_id=expired.call_id""",
                 (RUNTIME_RETENTION_MINUTES,),
             )
             await cur.execute(

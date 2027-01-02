@@ -29,9 +29,9 @@ def visible_count(screen: Screen) -> int | None:
     counts = set()
     for element in screen.elements:
         label = re.sub(r"\s+", "", element.label)
-        if match := re.fullmatch(r"(?:수량[:：]?)?([0-9]{1,3})개?", label):
-            counts.add(int(match[1]))
-        elif control(label) == "add" and (match := re.match(r"(\d+)개", label)):
+        if (match := re.fullmatch(r"(?:수량[:：]?)?([0-9]{1,3})개?", label)) or (
+            control(label) == "add" and (match := re.match(r"(\d+)개", label))
+        ):
             counts.add(int(match[1]))
     return counts.pop() if len(counts) == 1 else None
 

@@ -134,7 +134,7 @@ async def _view(cur, draft, *, terminate=False):
                    WHERE call_id=%s AND receipt_id=%s AND end_at>clock_timestamp()""",
                 (key, draft.receipt),
             )
-        await finish_mock_lines(cur)
+        await finish_mock_lines(cur, call_id=key)
         line = await one(
             cur,
             """SELECT r.closed_at,r.proof_id,m.report_at,m.cancelled FROM runtime.rt_mock_line m

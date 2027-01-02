@@ -702,9 +702,9 @@ class Booking:
                     return False
                 if not await self._still_clashing(owner, row):
                     return False
-            elif not await self._still_clashing(owner, row):
-                return False
-            elif await _moved_by_user(agenda, receipt, _told(row, receipt)):
+            elif not await self._still_clashing(owner, row) or await _moved_by_user(
+                agenda, receipt, _told(row, receipt)
+            ):
                 return False
             evidence = await self.proposals.inspect(owner, proposal_id)
             return evidence.state == "active" and evidence.hold_state == "clear"

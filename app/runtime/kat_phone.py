@@ -117,27 +117,37 @@ class KatLines:
             logger.warning("KAT 회선 배정 중단 (%s)", type(exc).__name__)
             return False
 
+    @staticmethod
+    async def _lock_line(cur, call: Call):
+        # 새 자리 배정은 reserve의 공통 정책 잠금으로 직렬화한다. 이미 배정한 통화의
+        # 진입과 반납은 같은 두 행에서만 경합한다. 반납 커밋 전에는 한도에 계속 잡힌다.
+        action = call.approval.action
+        return await one(
+            cur,
+            """SELECT r.claim_id, k.entered_at
+               FROM runtime.rt_resource r JOIN runtime.rt_kat_line k USING(call_id)
+               WHERE r.call_id=%s AND k.reservation=%s AND r.owner=%s
+                 AND r.operation_id=k.call_id AND r.started
+                 AND r.tool='phone' AND r.closed_at IS NULL
+               FOR UPDATE OF r,k""",
+            (action.operation_id, call.approval.approval_id, owner(action.scope)),
+        )
+
     async def enter(self, call: Call) -> bool:
         # 설정 도중 기한이 지나거나 회선을 잃으면 실제 전송에 진입하지 않는다.
         action = call.approval.action
         lease = active_turn.get()
         try:
             async with self.jobs._request() as cur:
-                await policy(cur)
+                line = await self._lock_line(cur, call)
+                if not line or line["claim_id"] != (lease.work.ticket.claim_id if lease else None):
+                    return False
+                # 행 잠금을 기다린 시간까지 포함해 진입 기한을 다시 확인한다.
                 await cur.execute(
                     """UPDATE runtime.rt_kat_line k SET entered_at=clock_timestamp()
-                       FROM runtime.rt_resource r
-                       WHERE k.call_id=r.call_id AND k.call_id=%s AND k.reservation=%s
-                         AND r.owner=%s AND r.operation_id=k.call_id AND r.started
-                         AND r.tool='phone' AND r.closed_at IS NULL
-                         AND r.claim_id IS NOT DISTINCT FROM %s
+                       WHERE k.call_id=%s
                          AND k.entered_at IS NULL AND k.allowed_until>clock_timestamp()""",
-                    (
-                        action.operation_id,
-                        call.approval.approval_id,
-                        owner(action.scope),
-                        lease.work.ticket.claim_id if lease else None,
-                    ),
+                    (action.operation_id,),
                 )
                 return cur.rowcount == 1
         except Rejected:
@@ -153,15 +163,13 @@ class KatLines:
         await self.turns.start()
         action = call.approval.action
         async with self.jobs._request() as cur:
-            await policy(cur)
+            line = await self._lock_line(cur, call)
+            if not line or (not confirmed and line["entered_at"] is not None):
+                return
             await cur.execute(
                 """UPDATE runtime.rt_resource r SET proof_id=gen_random_uuid(),closed_at=clock_timestamp()
-                   FROM runtime.rt_kat_line k
-                   WHERE r.call_id=k.call_id AND r.call_id=%s AND k.reservation=%s
-                     AND r.owner=%s AND r.tool='phone' AND r.started
-                     AND r.operation_id=k.call_id AND r.closed_at IS NULL
-                     AND (%s OR k.entered_at IS NULL)""",
-                (action.operation_id, call.approval.approval_id, owner(action.scope), confirmed),
+                   WHERE r.call_id=%s AND r.closed_at IS NULL""",
+                (action.operation_id,),
             )
             if cur.rowcount:
                 await notify(cur)
