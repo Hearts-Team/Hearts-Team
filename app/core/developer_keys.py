@@ -56,7 +56,7 @@ class KeyInfo(BaseModel):
 
 
 class IssuedKey(KeyInfo):
-    api_key: str
+    api_key: str = Field(repr=False)
 
 
 class UsagePeriod(BaseModel):
