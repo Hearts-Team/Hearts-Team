@@ -585,6 +585,7 @@ def install_playground(
         if kakao_local.enabled():
             tools.append({"name": "find_nearby_places", "description": nearby.DESCRIPTION})
             tools.append({"name": "show_on_map", "description": nearby.MAP_DESCRIPTION})
+            tools.append({"name": "show_current_location", "description": nearby.HERE_DESCRIPTION})
         if transport.enabled():
             tools.append({"name": "browser_use", "description": WEB_DESCRIPTION})
         for tool in (ask_user, planner.plan_task):

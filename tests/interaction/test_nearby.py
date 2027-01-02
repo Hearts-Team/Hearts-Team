@@ -384,7 +384,8 @@ def test_off_without_a_key(client, monkeypatch):
     monkeypatch.delenv("KAKAO_REST_API_KEY", raising=False)
     config = client.get("/config").json()
     assert config["location_requests"] is False
-    assert not {"find_nearby_places", "show_on_map"} & {t["name"] for t in config["tools"]}
+    names = {"find_nearby_places", "show_on_map", "show_current_location"}
+    assert not names & {t["name"] for t in config["tools"]}
 
 
 def begin(client, monkeypatch, *replies, **body):
@@ -437,6 +438,44 @@ def test_location_is_requested_once_and_leaves_no_trace(client, send, monkeypatc
         assert "37.12" not in shown and "127.65" not in shown
     assert nearby.HERE_RULES in str(model.calls)
     assert nearby.MAP_RULES in str(model.calls) and nearby.SHOW_RULES in str(model.calls)
+
+
+def test_current_position_is_drawn_by_the_app_and_requested_once(client, send, monkeypatch):
+    send.return_value = found()
+    model, path = begin(
+        client,
+        monkeypatch,
+        tool("show_current_location"),
+        tool("find_nearby_places", query="카페", radius_m=500),
+        AIMessage(content="지금 계신 곳을 지도에 표시했어요."),
+        location=True,
+        can_show_map=True,
+    )
+    request = wait_for_request(client, path)
+    body = {"request_id": request["request_id"], "latitude": HERE[0], "longitude": HERE[1]}
+    assert client.post(path + "/location", json=body).status_code == 204
+    result = wait_for_run(client, path, "completed")
+    assert result["nearby_map"]["places"] == [] and not result["nearby_map"].get("center")
+    events = client.get(path + "/events").text
+    assert events.count("event: location_request\n") == 1
+    timeless = re.sub(r"\d{4}-\d\d-\d\dT[\d:.]+", "", events)
+    for shown in (timeless, str(model.calls), json.dumps(result)):
+        assert "37.12" not in shown and "127.65" not in shown
+    assert nearby.HERE_MAP_RULES in str(model.calls) and nearby.HERE_SHOWN in str(model.calls)
+
+
+def test_position_without_permission_points_to_the_setting(client, send, monkeypatch):
+    model, path = begin(
+        client,
+        monkeypatch,
+        tool("show_current_location"),
+        AIMessage(content="개인정보 메뉴에서 현재 위치를 켜 주세요."),
+        can_show_map=True,
+    )
+    result = wait_for_run(client, path, "completed")
+    assert "nearby_map" not in result and nearby.HERE_UNKNOWN in str(model.calls)
+    assert "event: location_request\n" not in client.get(path + "/events").text
+    send.assert_not_awaited()
 
 
 @pytest.mark.parametrize("declined", [True, False])
@@ -512,6 +551,7 @@ def test_app_without_a_map_gets_places_as_text(client, send, monkeypatch):
     asked = str(model.calls)
     assert nearby.TEXT_RULES in asked and nearby.RULES in asked
     assert nearby.MAP_RULES not in asked and nearby.SHOW_RULES not in asked
+    assert nearby.HERE_MAP_RULES not in asked
 
 
 def test_kakao_categories_are_known_codes():
