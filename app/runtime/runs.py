@@ -2138,7 +2138,7 @@ class Run:
         if self.mode != "mock" and self.task.scope.account_id is None and kakao_local.enabled():
             here = nearby.HERE_RULES if self.location else nearby.ASK_RULES
             maps = (
-                nearby.MAP_RULES + nearby.SHOW_RULES + nearby.HERE_MAP_RULES
+                nearby.MAP_RULES + nearby.SHOW_RULES + nearby.HERE_MAP_RULES + nearby.MAP_ANSWER
                 if self.can_show_map
                 else nearby.TEXT_RULES
             )
