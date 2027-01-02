@@ -2033,11 +2033,15 @@ class Run:
         await self._finish(TaskStatus.COMPLETED, text)
 
     def _agenda(self, *, for_user: bool = False) -> ToolSpec:
+        # 제안처럼 서버가 시작한 실행에서는 연결한 Google 일정을 읽지 않는다.
+        readers = self.storage.calendar_readers if self.task.source == "user" else []
+        google = partial(readers[-1], self.task.scope) if readers else None
         return ToolSpec(
             tool=schedule.schedule_tool(
                 self.storage.store,
                 self.task.scope,
                 for_user=for_user,
+                google=google,
                 **({"reference": self.venues.bind} if self.venues and not for_user else {}),
             ),
             needs_approval=False,
