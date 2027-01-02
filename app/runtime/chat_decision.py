@@ -141,6 +141,7 @@ def review(
     *,
     budget: bool,
     prompting: bool = False,
+    replan_budget: bool = True,
 ) -> Review | None:
     """모델이 만든 목표 문장 대신 서버가 확인한 단계 번호·의존성·결과만 사용한다."""
     plan = state.get("plan", [])
@@ -192,7 +193,7 @@ def review(
     # 보완 기회는 예약할 때 차감된다. 해당 프롬프트를 만들 때만 이번 한 건을 반영한다.
     used = state.get("plan_repairs", 0)
     reserved = prompting and state.get("retry_plan", False)
-    retry = budget and used - int(reserved) < ReadLimits().max_replans
+    retry = budget and replan_budget and used - int(reserved) < ReadLimits().max_replans
     assessment = review_reads(basis, causes, alternatives, budget_available=retry, stopped=None)
     trace.log.event("decision_7c", "completed")
     # 쓰기·승인과 그 선행 조건의 보완은 기존 계획기가 계속 담당한다.

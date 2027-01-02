@@ -20,7 +20,7 @@ from app.core.config import CLARIFICATION_TTL, ModelRole, ModelRoutes
 from app.memory import conversation
 from app.memory.extraction import Changes
 from app.memory.store import MemoryStore
-from app.runtime import AgentRuntime, checkpoint, file_tools, router, runs
+from app.runtime import AgentRuntime, checkpoint, file_tools, planner, router, runs
 from app.runtime.file_tools import FOLLOW_UPS, GONE, NO_TEXT, FileInput
 from app.runtime.venue_tools import VenueTools
 
@@ -343,6 +343,28 @@ def test_which_conversations_carry_files(monkeypatch, lab, why):
         assert (GONE in text) == (why in {"deleted", "replaced"})
         assert "replacement.jpg" not in text
         assert ("SECRET-NAME" in text) == (why == "failed")
+
+    talk(monkeypatch, model, scenario)
+
+
+def test_goal_check_distinguishes_available_files_from_actual_file_input(monkeypatch, lab):
+    photo = lab.put(stored())
+    model = script(
+        "일반 비교", "사진 답변", "이어진 답변", [call("find_files", "find", query="")], "파일 답변"
+    )
+
+    async def scenario(client, active, storage):
+        await send(client, active, "두 상품 비교해 줘", mode="openai")
+        assert offered(model) >= TOOLS
+        attached = await send(client, active, "두 상품 비교해 줘", **attach(photo))
+        await send(client, active, "두 상품 비교해 줘", attached, mode="openai")
+        await send(client, active, "지난 사진들을 찾아 비교해 줘", mode="openai")
+        turns = [c.args[0] for c in model.ainvoke.await_args_list]
+        assert planner.GOAL_CHECK in turns[0][0].text
+        assert planner.GOAL_CHECK not in turns[1][0].text
+        assert planner.GOAL_CHECK not in turns[2][0].text
+        assert turns[-1][-1].name == "find_files"
+        assert planner.GOAL_CHECK not in turns[-1][0].text
 
     talk(monkeypatch, model, scenario)
 
