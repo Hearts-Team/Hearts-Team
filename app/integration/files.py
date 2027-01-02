@@ -126,7 +126,7 @@ class LocalBlobs:
     """개발 PC의 폴더."""
 
     def __init__(self, folder: Path):
-        folder.mkdir(parents=True, exist_ok=True)
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.folder = folder
 
     def _path(self, name: str) -> Path:
@@ -140,9 +140,14 @@ class LocalBlobs:
         except FileNotFoundError:
             return None
 
+    def _write(self, name: str, data: bytes) -> None:
+        fd = os.open(self._path(name), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as file:
+            file.write(data)
+
     async def put(self, name: str, data: bytes) -> None:
         with _blob_errors():
-            await asyncio.to_thread(self._path(name).write_bytes, data)
+            await asyncio.to_thread(self._write, name, data)
 
     async def get(self, name: str) -> bytes | None:
         with _blob_errors():
