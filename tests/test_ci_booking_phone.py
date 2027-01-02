@@ -469,6 +469,19 @@ def test_workflow_wiring_and_deploy_gate_never_bypass_selective_jobs():
     assert "-m 'runtime_db and not booking_phone_db'" in queue_run
     assert "tests/runtime/queue tests/runtime/test_playground_queue.py" in queue_run
     assert "tests.runtime.queue tests.runtime.test_playground_queue" in queue_run
+    report = queue_run.replace("\\\n", " ").strip().splitlines()[-1].split()
+    assert report[:3] == ["python", "tools/ci_test_report.py", '"$report"']
+    for module in (
+        "test_api_failover",
+        "test_dispatch_failover",
+        "test_cluster",
+        "test_pool",
+        "test_peer_exit",
+        "test_recovery",
+        "test_drain",
+        "test_process",
+    ):
+        assert f"tests.runtime.queue.{module}" in report[3:]
 
     check_core = JOBS["check-core"]
     assert check_core["name"] == "Check core"
