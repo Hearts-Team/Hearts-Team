@@ -22,7 +22,7 @@ from app.runtime.queue.model_wait import (
 )
 from app.runtime.queue.store import one
 
-from .helpers import database, handlers
+from .helpers import CLEAR_TIMEOUT, database, handlers
 from .test_jobs import activate, actor, request
 from .test_recovery import recover_one
 from .test_store import cancel, interrupt_write
@@ -93,9 +93,10 @@ async def start(queue, adapter):
     scope, outcome = actor(), pause()
     if adapter:
         async with queue.transaction() as cur:
+            await cur.execute(f"SET LOCAL statement_timeout = '{CLEAR_TIMEOUT}'")
             await cur.execute("""CREATE TABLE IF NOT EXISTS runtime.test_model_admission (
                  call_id uuid PRIMARY KEY, body jsonb NOT NULL)""")
-            await cur.execute("TRUNCATE runtime.test_model_admission")
+            await cur.execute("DELETE FROM runtime.test_model_admission")
     await queue.direct(scope, request())
     ticket = await queue.claim(await activate(queue), 0, uuid4())
     assert await queue.enter(ticket, uuid4())
