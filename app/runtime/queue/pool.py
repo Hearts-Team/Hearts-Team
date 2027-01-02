@@ -144,7 +144,7 @@ class WorkerPool:
                 await self.queue.sweep()
                 next_sweep = loop.time() + self.poll_seconds
             if not self._idle.empty() and not self._stopping:
-                options = {}
+                options = {"stopping": lambda: self._stopping}
                 if self.queue.candidates:
                     options["eligible"] = await self.queue.candidates()
                     # 다른 프로세스에 접수 목록을 묻는 중에 종료 신호를 받을 수 있다.

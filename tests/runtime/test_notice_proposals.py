@@ -782,7 +782,10 @@ def test_a_booked_time_is_not_told_as_the_deadline_of_the_plan(proxy, live, api,
         submit(client, owner, _notice(device, text)).raise_for_status()
         assert [p["kind"] for p in offered(client, owner)] == ["schedule_conflict"] * busy
         if not busy:
-            # 접수 시간이 적힌 마감 안내는 여전히 적어 둔 마감에 잇는다.
+            # 접수 시간이 적힌 마감 안내는 적어 둔 마감에 잇는다. 예약을 알린 글이 없는 계정에서 본다.
+            owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+            put_event(client, owner, "건강검진", at, **fields)
+            device = _device(client, owner)
             day = f"{at.month}월 {at.day}일"
             api[1].append(reads("건강검진"))
             text = f"건강검진은 {day}까지입니다. 접수 시간 09:00~17:00"
@@ -835,9 +838,419 @@ def test_a_cancelled_visit_does_not_hide_the_deadline(proxy, live, api, monkeypa
         assert shown["kind"] == "deadline_approaching" and api[1] == []
 
 
+# Android 앱이 문자에서 추려 보내는 정해진 형식.
+ANDROID = "건강검진 예약 {when}"
+
+
+def booked(at, subject="건강검진"):
+    return f"{subject} 예약이 {spoken(at)}으로 확정되었습니다"
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+@pytest.mark.parametrize("booked_first", [False, True])
+@pytest.mark.parametrize("way", ["text", "registered", "android"])
+def test_a_booking_told_by_a_message_quiets_the_far_deadline(
+    proxy, live, api, monkeypatch, way, booked_first, cancelled
+):
+    """확정 문자를 읽었으면 다녀온 뒤에도 그 마감을 재촉하지 않는다. 날짜 없이 취소만 알려도 다시 챙긴다."""
+    clock = datetime.now(UTC).replace(microsecond=0)
+    monkeypatch.setattr(booking, "now", lambda: clock)
+    due = (clock + timedelta(days=6)).replace(second=0)
+    visit = due - timedelta(days=3)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        device = _device(client, owner)
+        deadline = f"건강검진 기한은 {spoken(due)}까지입니다", reads("건강검진", deadline=due)
+        reservation = booked(visit), reads("건강검진", starts=visit)
+        if way == "registered":
+            fields = {"window": None, "deadline": due.isoformat()}
+            fields["inquiry"] = inquiry_at(due - timedelta(hours=3))
+            put_event(client, owner, "건강검진", due, **fields)
+            deadline = deadline[0], None
+        elif way == "android":
+            deadline, reservation = (
+                (f"건강검진 {kind} {at.astimezone(SEOUL):%Y-%m-%d %H:%M}", None)
+                for kind, at in (("마감", due), ("예약", visit))
+            )
+        told = [reservation, deadline] if booked_first else [deadline, reservation]
+        for text, answer in told + [("건강검진 예약이 취소되었습니다", None)] * cancelled:
+            api[1].extend([answer] * (answer is not None))
+            body = _notice(device, text)
+            if way == "android" and "취소" not in text:
+                body["source"] = "hearts-android-v1.messages"
+            assert submit(client, owner, body).raise_for_status().json()["proposal_ids"] == []
+            assert api[1] == []
+        clock = due - timedelta(hours=5)
+        # 처음 안내와 취소를 알린 글의 접수를 모두 다시 보지만 제안은 하나다.
+        api[1].extend([judges()] * (2 * cancelled * (way != "registered")))
+        review(client)
+        assert len(offered(client, owner)) == cancelled and api[1] == []
+
+
+def test_a_booking_moved_past_the_deadline_does_not_quiet_it(proxy, live, api, monkeypatch):
+    """마감 전으로 잡았던 예약을 병원이 마감 뒤로 옮겼다. 마지막에 알린 때를 보고 마감 전날에 알린다."""
+    clock = datetime.now(UTC).replace(microsecond=0)
+    monkeypatch.setattr(booking, "now", lambda: clock)
+    due = (clock + timedelta(days=6)).replace(second=0)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        device = _device(client, owner)
+        api[1].append(reads("건강검진", deadline=due))
+        text = f"건강검진 기한은 {spoken(due)}까지입니다"
+        submit(client, owner, _notice(device, text)).raise_for_status()
+        for visit in (due - timedelta(days=3), due + timedelta(days=3)):
+            clock += timedelta(minutes=1)
+            api[1].append(reads("건강검진", starts=visit))
+            submit(client, owner, _notice(device, booked(visit))).raise_for_status()
+        clock = due - timedelta(hours=5)
+        # 처음 안내와, 마감 뒤로 옮겼다는 글이 다시 남긴 마감을 모두 보지만 제안은 하나다.
+        api[1].extend([judges(), judges()])
+        review(client)
+        (shown,) = offered(client, owner)
+        assert shown["kind"] == "deadline_approaching" and api[1] == []
+
+
+def hear_booking(client, api, owner, due, visit, registered, subject="건강검진"):
+    """마감 안내를 받고 그 전으로 예약했다는 확정 문자를 받았다. registered면 문의처도 등록했다."""
+    device, first = _device(client, owner), reads(subject, deadline=due)
+    if registered:
+        fields = {"window": None, "deadline": due.isoformat()}
+        fields["inquiry"] = inquiry_at(due - timedelta(hours=1))
+        put_event(client, owner, subject, due, **fields)
+    api[1].extend([first] * (not registered) + [reads(subject, starts=visit)])
+    for text in (f"{subject} 기한은 {spoken(due)}까지입니다", booked(visit, subject)):
+        submit(client, owner, _notice(device, text)).raise_for_status()
+    assert offered(client, owner) == [] and api[1] == []
+    return device
+
+
+@pytest.mark.parametrize("registered", [False, True])
+@pytest.mark.parametrize(
+    ("text", "answer"),
+    [
+        # 말로는 끝맺지 않아 모델이 취소로 읽는다.
+        ("[가상병원] 병원 사정으로 {visit} 건강검진 예약을 취소합니다", "cancelled"),
+        ("[가상병원] {visit} 건강검진 예약 취소 안내", "cancelled"),
+        ("[가상병원] {day} 예약이 취소되었습니다", "cancelled"),
+        # 때가 없어 모델에 보내지 않는다.
+        ("건강검진 예약을 취소합니다", None),
+        ("[가상병원] 고객님의 예약이 취소되었습니다", None),
+        ("건강검진 예약이 변경되었습니다. 앱에서 확인하세요", None),
+        # 옮긴 날만 적혀 있어 시작하는 때를 읽지 못한다.
+        ("건강검진 예약이 {later}로 변경되었습니다", "unread"),
+        ("건강검진 예약이 {later}로 확정되었습니다", "unread"),
+        ("[가상병원] 고객님의 예약이 {later}로 변경되었습니다", "unread"),
+        ("건강검진이 {moved}로 변경되었습니다", "건강검진"),
+        ("[가상병원] 고객님의 예약이 {moved}로 변경되었습니다", "병원 예약"),
+    ],
+)
+def test_a_lost_booking_brings_the_far_deadline_back(
+    proxy, live, api, monkeypatch, text, answer, registered
+):
+    """확정 문자로 안 예약이 취소되거나 마감 뒤로 옮겨졌다. 어떻게 적혀 있어도 마감 전날에 한 번 알린다."""
+    clock = datetime.now(UTC)
+    monkeypatch.setattr(booking, "now", lambda: clock)
+    due = tomorrow(18) + timedelta(days=5)
+    visit, moved = due - timedelta(days=3), due + timedelta(days=9)
+    days = {name: f"{at.month}월 {at.day}일" for name, at in (("day", visit), ("later", moved))}
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        device = hear_booking(client, api, owner, due, visit, registered)
+        if registered:
+            put_event(client, owner, "건강검진", visit)  # 일정에는 옛 방문이 남아 있다.
+        clock += timedelta(minutes=1)
+        if answer == "cancelled":
+            api[1].append(reads("건강검진", starts=visit, cancelled=True))
+        elif answer:
+            starts = None if answer == "unread" else moved
+            api[1].append(reads("병원 예약" if answer == "unread" else answer, starts=starts))
+        body = _notice(device, text.format(visit=spoken(visit), moved=spoken(moved), **days))
+        submit(client, owner, body).raise_for_status()
+        assert offered(client, owner) == [] and api[1] == []
+        clock = due - timedelta(hours=26)
+        api[1].extend([judges(), judges()])
+        review(client)
+        (shown,) = offered(client, owner)
+        assert shown["kind"] == "deadline_approaching"
+        assert ("inquiry_needed" in shown) is not registered
+
+
+@pytest.mark.parametrize("registered", [False, True])
+@pytest.mark.parametrize(
+    ("text", "subject", "moved"),
+    [
+        ("건강검진이 {at}로 변경되었습니다", "건강검진", -1),
+        ("커트 예약이 {at}로 변경되었습니다", "커트 예약", 9),
+        ("커트 예약이 {day}로 변경되었습니다", None, 9),
+        ("건강검진 장소가 변경되었습니다. 앱에서 확인하세요", None, None),
+    ],
+)
+def test_a_booking_still_before_the_deadline_stays_quiet(
+    proxy, live, api, monkeypatch, text, subject, moved, registered
+):
+    """마감 전의 다른 날로 옮겼거나 다른 예약의 소식이다. 갈 날이 있으므로 재촉하지 않는다."""
+    clock = datetime.now(UTC)
+    monkeypatch.setattr(booking, "now", lambda: clock)
+    due = tomorrow(18) + timedelta(days=5)
+    at = due + timedelta(days=moved or 0)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        device = hear_booking(client, api, owner, due, due - timedelta(days=3), registered)
+        clock += timedelta(minutes=1)
+        if moved:
+            api[1].append(reads(subject or "커트 예약", starts=at if subject else None))
+        body = _notice(device, text.format(at=spoken(at), day=f"{at.month}월 {at.day}일"))
+        submit(client, owner, body).raise_for_status()
+        assert api[1] == []
+        clock = due - timedelta(hours=26)
+        review(client)
+        assert offered(client, owner) == []
+
+
+@pytest.mark.parametrize("registered", [False, True])
+@pytest.mark.parametrize(
+    ("text", "subject"),
+    [
+        ("건강검진 예약이 {at}으로 확정되었습니다", "건강검진"),
+        ("[가상병원] 고객님의 예약이 {at}로 변경되었습니다", "병원 예약"),
+        (ANDROID, None),
+    ],
+)
+def test_a_booking_moved_on_the_day_before_brings_the_deadline_back(
+    proxy, live, api, monkeypatch, text, subject, registered
+):
+    """마감 전날 아침에는 갈 날이 있어 조용했다. 그날 병원이 예약을 마감 뒤로 옮겼다."""
+    clock = datetime.now(UTC)
+    monkeypatch.setattr(booking, "now", lambda: clock)
+    due = tomorrow(18) + timedelta(days=5)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        device = hear_booking(client, api, owner, due, due - timedelta(hours=2), registered)
+        clock = due - timedelta(hours=26)
+        review(client)
+        assert offered(client, owner) == []
+        clock += timedelta(hours=3)
+        moved = due + timedelta(days=9)
+        if subject:
+            api[1].append(reads(subject, starts=moved))
+        api[1].extend([judges(), judges()])
+        body = _notice(device, text.format(at=spoken(moved), when=f"{moved:%Y-%m-%d %H:%M}"))
+        if text == ANDROID:
+            body["source"] = "hearts-android-v1.messages"
+        submit(client, owner, body).raise_for_status()
+        review(client)
+        (shown,) = offered(client, owner)
+        assert shown["kind"] == "deadline_approaching"
+
+
+def test_a_cancellation_without_a_name_brings_back_every_deadline_it_may_mean(
+    proxy, live, api, monkeypatch
+):
+    """예약 두 건을 들어 둔 채 마감 전날을 조용히 넘겼다. 어느 예약인지 적지 않고 취소를 알리면 둘 다 알린다."""
+    clock = datetime.now(UTC)
+    monkeypatch.setattr(booking, "now", lambda: clock)
+    due = tomorrow(18) + timedelta(days=5)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        for subject in ("건강검진", "정기 점검"):
+            visit = due - timedelta(hours=2)
+            device = hear_booking(client, api, owner, due, visit, True, subject)
+        clock = due - timedelta(hours=26)
+        review(client)
+        assert offered(client, owner) == []
+        clock += timedelta(hours=3)
+        body = _notice(device, "[가상병원] 고객님의 예약이 취소되었습니다")
+        submit(client, owner, body).raise_for_status()
+        review(client)
+        assert len(offered(client, owner)) == 2 and api[1] == []
+
+
+@pytest.mark.parametrize("android", [False, True])
+@pytest.mark.parametrize("registered", [False, True])
+def test_an_offer_closed_by_a_booking_returns_when_it_moves_past_the_deadline(
+    proxy, live, api, registered, android
+):
+    due, visit = tomorrow(23, 59), tomorrow(18)
+    moved = visit + timedelta(days=9)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        device = _device(client, owner)
+        api[1].extend([reads("건강검진", deadline=due), judges()])
+        body = _notice(device, f"건강검진 마감은 {spoken(due)}까지입니다")
+        (pid,) = submit(client, owner, body).raise_for_status().json()["proposal_ids"]
+        if registered:
+            filled = contact(period(tomorrow(10), 2), period(tomorrow(14), 2))
+            client.put(f"/api/proposals/{pid}", headers=owner, json=filled).raise_for_status()
+        api[1].append(reads("건강검진", starts=visit))
+        submit(client, owner, _notice(device, booked(visit))).raise_for_status()
+        assert offered(client, owner) == [] and api[1] == []
+        body = _notice(device, f"건강검진 예약이 {spoken(moved)}로 변경되었습니다")
+        if android:
+            body["excerpt"] = ANDROID.format(when=f"{moved:%Y-%m-%d %H:%M}")
+            body["source"] = "hearts-android-v1.messages"
+        api[1].extend([reads("건강검진", starts=moved)] * (not android) + [judges()])
+        submit(client, owner, body).raise_for_status()
+        (shown,) = offered(client, owner)
+        assert shown["kind"] == "deadline_approaching"
+        assert ("inquiry_needed" in shown) is not registered
+
+
+@pytest.mark.parametrize("registered", [False, True])
+def test_a_told_booking_moved_in_the_calendar_does_not_quiet_the_deadline(
+    proxy, live, api, monkeypatch, registered
+):
+    """확정 문자로 안 예약을 본인이 마감 뒤로 옮겨 일정에 적었다. 글보다 일정을 따른다."""
+    clock = datetime.now(UTC)
+    monkeypatch.setattr(booking, "now", lambda: clock)
+    due = tomorrow(18) + timedelta(days=5)
+    visit = due - timedelta(days=3)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        hear_booking(client, api, owner, due, visit, registered)
+        uri, plan, saved = put_event(client, owner, "건강검진", visit)
+        change = plan | {
+            "window": period(due + timedelta(days=9)),
+            "expected_revision": saved["revision"],
+        }
+        client.put(uri, headers=owner, json=change).raise_for_status()
+        clock = due - timedelta(hours=26)
+        api[1].extend([judges()] * (not registered))
+        review(client)
+        (shown,) = offered(client, owner)
+        assert shown["kind"] == "deadline_approaching" and api[1] == []
+
+
+@pytest.mark.parametrize("registered", [False, True])
+@pytest.mark.parametrize("repeated", [False, True])
+@pytest.mark.parametrize(
+    ("cancel", "answer"),
+    [
+        ("건강검진 예약이 취소되었습니다. {due}까지 다시 예약하세요", "deadline"),
+        ("건강검진 예약이 취소되었습니다", None),
+        # 병원 이름만 적힌 글은 방문한 날짜와 시각으로 어느 예약인지 안다.
+        ("[가상병원] {visit} 예약이 취소되었습니다", "cancelled"),
+    ],
+)
+def test_a_told_booking_ends_the_offer_until_it_is_cancelled(
+    proxy, live, api, cancel, answer, repeated, registered
+):
+    """확정 문자를 받으면 제안을 내리고 같은 마감 안내에도 조용하다. 취소됐다고 하면 다시 돕는다."""
+    due, visit = tomorrow(23, 59), tomorrow(18)
+    text = f"건강검진 마감은 {spoken(due)}까지입니다"
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        device = _device(client, owner)
+        api[1].extend([reads("건강검진", deadline=due), judges()])
+        (pid,) = submit(client, owner, _notice(device, text)).json()["proposal_ids"]
+        if registered:
+            filled = contact(period(tomorrow(10), 2), period(tomorrow(14), 2))
+            client.put(f"/api/proposals/{pid}", headers=owner, json=filled).raise_for_status()
+        assert len(offered(client, owner)) == 1
+
+        def silent(text, *answers):
+            api[1].extend(answers)
+            found = submit(client, owner, _notice(device, text)).raise_for_status().json()
+            assert found["proposal_ids"] == [] and offered(client, owner) == [] and api[1] == []
+
+        silent(booked(visit), reads("건강검진", starts=visit))
+        if repeated:
+            silent(text, *[reads("건강검진", deadline=due)] * (not registered))
+        if answer == "deadline":
+            api[1].append(reads("건강검진", deadline=due))
+        elif answer == "cancelled":
+            api[1].append(reads("건강검진", starts=visit, cancelled=True))
+        api[1].extend([judges()] * (not registered))
+        body = _notice(device, cancel.format(due=spoken(due), visit=spoken(visit)))
+        submit(client, owner, body).raise_for_status()
+        (shown,) = offered(client, owner)
+        assert ("inquiry_needed" in shown) is not registered and api[1] == []
+
+
+@pytest.mark.parametrize(
+    ("text", "subject"),
+    [
+        ("치과 예약이 {at}으로 확정되었습니다", "치과 예약"),
+        ("건강검진 결과 상담 예약이 {at}으로 확정되었습니다", "건강검진 결과 상담"),
+        # 접수가 시작되는 때이지 가기로 한 때가 아니다.
+        ("건강검진 접수가 {at}에 시작됩니다", "건강검진"),
+    ],
+)
+def test_another_booking_does_not_quiet_the_deadline(proxy, live, api, text, subject):
+    due, at = tomorrow(23, 59), tomorrow(18)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        device = _device(client, owner)
+        api[1].extend([reads("건강검진", deadline=due), judges()])
+        body = _notice(device, f"건강검진 마감은 {spoken(due)}까지입니다")
+        (pid,) = submit(client, owner, body).raise_for_status().json()["proposal_ids"]
+        api[1].append(reads(subject, starts=at))
+        body = _notice(device, text.format(at=spoken(at)))
+        submit(client, owner, body).raise_for_status()
+        assert [item["proposal_id"] for item in offered(client, owner)] == [pid]
+
+
+@pytest.mark.parametrize("registered", [False, True])
+def test_a_visit_planned_after_the_offer_ends_it(proxy, live, api, registered):
+    """제안을 받고 본인이 직접 예약했다. 문의처를 등록했어도 제안을 내리고, 같은 안내가 또 와도 조용하다."""
+    due = tomorrow(23, 59)
+    text = f"건강검진 마감은 {spoken(due)}까지입니다"
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        device = _device(client, owner)
+        api[1].extend([reads("건강검진", deadline=due), judges()])
+        (pid,) = submit(client, owner, _notice(device, text)).json()["proposal_ids"]
+        uri = f"/api/proposals/{pid}"
+        filled = contact(period(tomorrow(10), 2), period(tomorrow(14), 2))
+        if registered:
+            client.put(uri, headers=owner, json=filled).raise_for_status()
+        assert len(offered(client, owner)) == 1
+        put_event(client, owner, "건강검진", tomorrow(18))
+        assert offered(client, owner) == []
+        if not registered:
+            assert client.put(uri, headers=owner, json=filled).status_code == 409
+            api[1].append(reads("건강검진", deadline=due))
+        again = submit(client, owner, _notice(device, text)).raise_for_status()
+        assert again.json()["proposal_ids"] == [] and offered(client, owner) == []
+        assert api[1] == []
+
+
+@pytest.mark.parametrize("registered", [False, True])
+def test_a_cancelled_visit_does_not_hide_the_deadline_with_a_contact(
+    proxy, live, api, monkeypatch, registered
+):
+    """취소된 방문이 일정에 남아 있다. 문의처가 있어도 알리고, 답 없이 끝나면 다음 안내에서 다시 돕는다."""
+    clock = datetime.now(UTC)
+    monkeypatch.setattr(booking, "now", lambda: clock)
+    due = tomorrow(23, 59)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        device = _device(client, owner)
+        put_event(client, owner, "건강검진", tomorrow(20))
+        filled = contact(period(tomorrow(10)), period(tomorrow(21)))
+        api[1].append(reads("건강검진", deadline=due))
+        if registered:
+            put_event(
+                client, owner, "건강검진", due, window=None, deadline=due.isoformat(), **filled
+            )
+        else:
+            api[1].append(judges())
+        text = f"병원 사정으로 건강검진 예약이 취소되었습니다. {spoken(due)}까지 다시 예약하세요"
+        (pid,) = submit(client, owner, _notice(device, text)).json()["proposal_ids"]
+        if not registered:
+            ready = client.put(f"/api/proposals/{pid}", headers=owner, json=filled)
+            assert ready.status_code == 200, ready.text
+        assert len(offered(client, owner)) == 1
+        clock = tomorrow(18)
+        assert offered(client, owner) == []
+        body = _notice(device, f"건강검진 기한은 {spoken(due)}까지입니다")
+        assert len(submit(client, owner, body).raise_for_status().json()["proposal_ids"]) == 1
+        assert api[1] == []
+
+
+@pytest.mark.parametrize("registered", [False, True])
 @pytest.mark.parametrize("planned", [True, False])
 def test_a_visit_made_after_the_message_is_not_hurried_later(
-    proxy, live, api, monkeypatch, planned
+    proxy, live, api, monkeypatch, planned, registered
 ):
     """마감이 먼 안내를 받은 뒤 스스로 예약해 다녀왔다. 마감 전날이 되어도 알리지 않는다."""
     clock = datetime.now(UTC).replace(microsecond=0)
@@ -845,14 +1258,50 @@ def test_a_visit_made_after_the_message_is_not_hurried_later(
     due = (clock + timedelta(days=6)).replace(second=0)
     with shared_client(proxy) as client:
         owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
-        api[1].append(reads("건강검진", deadline=due))
+        if registered:
+            fields = {"window": None, "deadline": due.isoformat()}
+            fields["inquiry"] = inquiry_at(due - timedelta(hours=3))
+            put_event(client, owner, "건강검진", due, **fields)
+        else:
+            api[1].append(reads("건강검진", deadline=due))
         body = _notice(_device(client, owner), f"건강검진 기한은 {spoken(due)}까지입니다")
         assert submit(client, owner, body).raise_for_status().json()["proposal_ids"] == []
         put_event(client, owner, "건강검진" if planned else "팀 회의", due - timedelta(days=3))
         clock = due - timedelta(hours=5)
-        api[1].extend([judges()] * (not planned))
+        api[1].extend([judges()] * (not planned and not registered))
         client.portal.call(client.app_state["booking"].review_due)
         assert len(offered(client, owner)) == (0 if planned else 1)
+
+
+@pytest.mark.parametrize("registered", [False, True])
+def test_a_visit_moved_past_the_deadline_brings_it_back(proxy, live, api, monkeypatch, registered):
+    """마감 전날에는 갈 날이 있어 조용했다. 그 방문을 마감 뒤로 옮기면 남은 마감을 알린다."""
+    clock = datetime.now(UTC)
+    monkeypatch.setattr(booking, "now", lambda: clock)
+    due = tomorrow(18) + timedelta(days=5)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        if registered:
+            fields = {"window": None, "deadline": due.isoformat()}
+            fields["inquiry"] = inquiry_at(due - timedelta(hours=1))
+            put_event(client, owner, "건강검진", due, **fields)
+        else:
+            api[1].append(reads("건강검진", deadline=due))
+        body = _notice(_device(client, owner), f"건강검진 기한은 {spoken(due)}까지입니다")
+        submit(client, owner, body).raise_for_status()
+        uri, plan, saved = put_event(client, owner, "건강검진", due - timedelta(hours=2))
+        clock = due - timedelta(hours=26)
+        for _ in range(2):
+            review(client)
+        assert offered(client, owner) == [] and api[1] == []
+        moved = period(due + timedelta(days=3))
+        change = plan | {"window": moved, "expected_revision": saved["revision"]}
+        client.put(uri, headers=owner, json=change).raise_for_status()
+        clock += timedelta(hours=3)
+        api[1].extend([judges()] * (not registered))
+        review(client)
+        (shown,) = offered(client, owner)
+        assert shown["kind"] == "deadline_approaching" and api[1] == []
 
 
 @pytest.mark.parametrize("named", [True, False])
