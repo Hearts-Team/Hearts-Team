@@ -434,3 +434,18 @@ def test_loan_rates_name_the_bank_and_start_with_the_lowest(configured, monkeypa
         ("가상 낮은", "4.5"),
         ("가상 높은", "5.82"),
     ]
+
+
+def test_air_quality_uses_the_latest_measurement_of_one_station(configured, monkeypatch):
+    monkeypatch.setenv("PUBLIC_DATA_API_IDS", public_data.AIR_QUALITY)
+    tool = public_tools.spec("kr_air_quality").tool
+    times = ["2027-01-01 01:00:00", "2027-01-02 12:00:00", "2027-01-02 11:00:00"]
+    configured.return_value = {
+        "body": {"items": [{"msrstnNm": "Gasang-gu", "msrmtYmd": t, "pmDnst": "14"} for t in times]}
+    }
+    result = asyncio.run(tool.ainvoke(call(tool.name, msrstnNm="Gasang-gu")))
+    assert [row["msrmtYmd"] for row in json.loads(result.text)["rows"]] == [times[1]]
+    assert configured.call_args.args[1]["numOfRows"] == "100"
+    # 측정소 없이는 전국의 가장 오래된 값이 온다.
+    with pytest.raises(ValidationError):
+        asyncio.run(tool.ainvoke(call(tool.name)))
