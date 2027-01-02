@@ -112,6 +112,9 @@ def _get(
         return _xml(raw)
     data = json.loads(raw)
     if isinstance(data, dict):
+        # 포털 자체의 오류는 200과 함께 다른 모양으로 온다. 빈 결과로 알리지 않는다.
+        if "OpenAPI_ServiceResponse" in data:
+            raise ProviderError("공공데이터포털 처리 오류")
         envelope = data.get("response", data)
         header = envelope.get("header") if isinstance(envelope, dict) else None
         if isinstance(header, dict) and "resultCode" in header:

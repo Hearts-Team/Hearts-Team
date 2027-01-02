@@ -144,6 +144,7 @@ def test_transport_failure_and_unknown_response(configured):
         (200, b" " * (public_data.MAX_BYTES + 1)),
         (200, b"<xml>"),
         (200, b'{"response":{"header":{"resultCode":"30"}}}'),
+        (200, b'{"OpenAPI_ServiceResponse":{"cmmMsgHeader":{"returnReasonCode":"04"}}}'),
         (200, b"[]"),
     ],
 )
