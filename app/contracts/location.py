@@ -48,7 +48,16 @@ class MapPlace(MapPoint, frozen=True):
 
 
 class NearbyMap(Contract, frozen=True):
-    """답변에 나온 장소. 현재 위치를 기준으로 찾았으면 center가 없고 앱이 자기 위치를 그린다."""
+    """답변에 나온 장소. 현재 위치를 기준으로 찾았으면 center가 없고 앱이 자기 위치를 그린다.
+
+    장소가 없으면 앱이 이번 실행에서 보낸 자기 위치만 그린다. 서버는 그 좌표를 돌려주지 않는다.
+    """
 
     center: MapPoint | None = None
-    places: tuple[MapPlace, ...] = Field(min_length=1, max_length=5)
+    places: tuple[MapPlace, ...] = Field(max_length=5)
+
+    @model_validator(mode="after")
+    def check_empty(self) -> Self:
+        if self.center and not self.places:
+            raise ValueError("장소가 없으면 기준 장소도 보내지 않습니다.")
+        return self
