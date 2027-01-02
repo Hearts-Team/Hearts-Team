@@ -89,6 +89,20 @@ async def _seed_all_tables(queue):
         )
         await cur.execute(
             """
+            INSERT INTO runtime.rt_mock_line(call_id, receipt_id, report_at, end_at)
+            VALUES (%s, %s, %s, %s)
+            """,
+            (call_bound, uuid4(), now, future),
+        )
+        await cur.execute(
+            """
+            INSERT INTO runtime.rt_kat_line(call_id, reservation, allowed_until)
+            VALUES (%s, %s, %s)
+            """,
+            (call_manual, uuid4(), future),
+        )
+        await cur.execute(
+            """
             INSERT INTO runtime.rt_external(
                 call_id, run_id, operation_id, dispatch_generation,
                 deadline, retain_until, wake_at
