@@ -228,7 +228,9 @@ class MetricsLedger:
         # 파일을 쓰는 동안에도 이벤트를 받도록 저장 순서와 메모리를 따로 잠근다.
         self._saving = Lock()
         self._lock = Lock()
-        self._cells: dict[tuple[str, str], defaultdict[str, int]] = {}
+        self._cells: defaultdict[tuple[str, str], defaultdict[str, int]] = defaultdict(
+            lambda: defaultdict(int)
+        )
         self._changed: set[tuple[str, str]] = set()
         self._runs: dict[str, _Run] = {}
         self._saved: bool | None = None  # 아직 저장하지 않았으면 None
@@ -239,8 +241,9 @@ class MetricsLedger:
         return self._saved is True
 
     def _cell(self, day: str, step: str) -> defaultdict[str, int]:
-        self._changed.add((day, step))
-        return self._cells.setdefault((day, step), defaultdict(int))
+        key = (day, step)
+        self._changed.add(key)
+        return self._cells[key]
 
     def observe(self, record: dict[str, Any], name: str | None = None) -> None:
         """시각은 로그에서만 읽는다. 같은 로그와 이름을 다시 넣으면 같은 수치가 나온다."""
@@ -316,7 +319,8 @@ class MetricsLedger:
         run: _Run | None,
         call: _Call | None,
     ) -> None:
-        data, duration = self._cell(day, step), record.get("duration_ms")
+        # 같은 잠금 안에서 observe가 이미 이 칸을 저장 대상으로 등록했다.
+        data, duration = self._cells[day, step], record.get("duration_ms")
         if call is None and record["stage"] != "llm":
             # 저장 실패처럼 호출이 아닌 이벤트는 처음부터 잴 시간이 없다.
             if record.get("call_id") or duration is not None:
