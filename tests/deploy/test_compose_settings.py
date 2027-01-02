@@ -23,6 +23,8 @@ NOT_PASSED = {
     "HEARTS_IPHONE_USE": "별도의 개발 환경에서만 켠다",
     "HEARTS_PUSH_CREDENTIALS_DIR": "Compose가 폴더를 연결할 때만 쓴다",
     "HEARTS_RELEASE": "Dockerfile이 이미지에 넣는다",
+    "HEARTS_RUNTIME_DIR": "한 호스트에서 따로 기동하는 원 실행부·API·배정기만 소켓을 공유한다",
+    "HEARTS_RUNTIME_ROLE": "기본 API 컨테이너는 단일 서버로 유지하고 분리 시험에서만 지정한다",
     "KAKAO_REST_API_KEY": "팀이 정할 때까지 주변 장소 찾기를 꺼 둔다",
     "POSTGRES_PASSWORD": "DB 컨테이너만 받는다",
     "POSTGRES_PORT": "Compose가 포트를 열 때만 쓴다",

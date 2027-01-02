@@ -127,7 +127,7 @@ async def lifespan(app: FastAPI):
     QuotaSettings.load()
     phone = getattr(app.state, "phone", None)
     async with (
-        runtime_owner(),
+        runtime_owner() as owner,
         open_storage() as storage,
         storage.metrics.collecting(),
         AsyncExitStack() as stack,
@@ -147,11 +147,17 @@ async def lifespan(app: FastAPI):
             if booking:
                 providers = booking.providers
         checks = CheckRequests(storage, providers, require_room) if providers is not None else None
+        cluster = getattr(app.state, "cluster", None)
+        if cluster:
+            cluster.bind(owner, storage.turns)
         runs = await restore_runs(storage, phone, checks=checks)
         try:
             if checks:
                 checks.start()
-            async with booking.delivering(checks) if booking else nullcontext():
+            async with (
+                cluster.running() if cluster else nullcontext(),
+                booking.delivering(checks) if booking else nullcontext(),
+            ):
                 yield {"runs": runs, "storage": storage, "checks": checks, "booking": booking}
         finally:
             if checks:
