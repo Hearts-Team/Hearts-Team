@@ -99,7 +99,7 @@ def test_an_unregistered_port_is_refused_before_connecting(monkeypatch, tmp_path
 
 def test_test_command_fails_on_skips_and_always_removes_the_database(monkeypatch, tmp_path):
     removed = []
-    monkeypatch.setattr(db, "start", lambda state: URL)
+    monkeypatch.setattr(db, "_start_disposable", lambda state: URL)
     monkeypatch.setattr(db, "remove", removed.append)
     path = tmp_path / "test_sample.py"
     body = "import pytest\n@pytest.mark.memory_db\ndef test_a(): {}\n"
@@ -114,7 +114,7 @@ def test_test_command_fails_on_skips_and_always_removes_the_database(monkeypatch
     def broken(state):
         raise db.LabError("준비 실패")
 
-    monkeypatch.setattr(db, "start", broken)
+    monkeypatch.setattr(db, "_start_disposable", broken)
     with pytest.raises(db.LabError):
         db.run_tests([str(path)])
     assert len(removed) == 6
@@ -122,7 +122,7 @@ def test_test_command_fails_on_skips_and_always_removes_the_database(monkeypatch
 
 @pytest.fixture
 def run_without_db(monkeypatch):
-    monkeypatch.setattr(db, "start", lambda state: URL)
+    monkeypatch.setattr(db, "_start_disposable", lambda state: URL)
     monkeypatch.setattr(db, "remove", lambda state: None)
     return db.run_tests
 
@@ -211,7 +211,7 @@ def test_a_stopped_test_command_still_removes_the_database(tmp_path, number):
     )
     code = (
         "import pathlib, sys\nfrom tools.memory_lab import db\n"
-        f"db.start = lambda state: {URL!r}\n"
+        f"db._start_disposable = lambda state: {URL!r}\n"
         f"db.remove = lambda state: pathlib.Path({str(tmp_path / 'removed')!r}).touch()\n"
         f"db.run_tests([{str(test)!r}])\n"
     )
