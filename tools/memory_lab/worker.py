@@ -27,15 +27,15 @@ from pydantic import TypeAdapter
 
 from app.contracts import Context, Event, Memory, Scope, Task, TaskStatus
 from app.integration.collect import Change, collect
-from app.memory.conversation import use_memory
+from app.memory.conversation import model_task, own_words, use_memory
 from app.memory.retrieval import own_memories
 from app.memory.store import MemoryStore, is_active
 from app.runtime.checkpoint import Storage, open_storage
 from tools.memory_lab.adapters import (
     AccessViolation,
     Adapter,
-    Hearts,
     IngestFailed,
+    Iris,
     Refused,
     Run,
     open_adapter,
@@ -131,26 +131,26 @@ def collect_event(event: Event, seq: int, cursor: str) -> tuple[list[str], str]:
 
 
 class Product:
-    """hearts 구현을 부르고 저장소와 모델이 실제로 받은 것을 함께 남긴다."""
+    """Iris 구현을 부르고 저장소와 모델이 실제로 받은 것을 함께 남긴다."""
 
     def __init__(self, storage: Storage):
         self.storage, self.store = storage, storage.store
 
     async def ingest(self, event: Event, at: datetime) -> dict:
         model = Quote(calls=[])
-        hearts = Hearts(self.store, event.scope, model)
-        before = await hearts.memories.load()
+        iris = Iris(self.store, event.scope, model)
+        before = await iris.memories.load()
         active = {key: memory for key, memory in before.items() if is_active(memory, at)}
         reason = None
         try:
-            await hearts.ingest(event, at=at)
+            await iris.ingest(event, at=at)
         except Refused as refused:
             return {"status": "unsupported", "reason": refused.reason}
         except IngestFailed as failed:
             reason = failed.reason
         except Exception as error:
             reason = type(error).__name__
-        written, after = hearts.written, await hearts.memories.load()
+        written, after = iris.written, await iris.memories.load()
         keys = [key for key in written.keys if key in after]
         return {
             "status": "failed" if reason else "ok",
@@ -168,8 +168,9 @@ class Product:
 
     async def query(self, task: Task, at: datetime, answer: bool = False) -> dict:
         model = Quote(calls=[])
-        hearts = Hearts(self.store, task.scope, model)
-        before = await hearts.memories.load()
+        task = model_task(task)
+        iris = Iris(self.store, task.scope, model)
+        before = await iris.memories.load()
         active = {key: memory for key, memory in before.items() if is_active(memory, at)}
         rows = [
             {
@@ -181,18 +182,18 @@ class Product:
             for order, (key, memory) in enumerate(before.items())
         ]
         result: dict[str, Any] = {
-            "scope": ".".join(hearts.memories.namespace),
+            "scope": ".".join(iris.memories.namespace),
             "rows": rows,
             "always": [origin(m.source) for m in own_memories(list(active.values()))],
         }
         try:
-            context = await hearts.context(task, at=at)
+            context = await iris.context(task, at=at)
         except Exception as error:
             return result | {"calls": trace_calls(model, active)} | failure(error)
         result |= await _context(task, context, answer)
         return result | {
             "calls": trace_calls(model, active),
-            "unchanged": before == await hearts.memories.load(),
+            "unchanged": before == await iris.memories.load(),
         }
 
     async def turn(self, task: Task, at: datetime) -> dict:
@@ -200,7 +201,10 @@ class Product:
         model = Quote(calls=[])
         memories = MemoryStore(self.store, task.scope)
         active = await memories.load_active(at=at)
-        turn = await use_memory(task, task.task_id, model, self.store, clock=lambda: at)
+        task = model_task(task)
+        turn = await use_memory(
+            task, task.task_id, model, self.store, own=own_words(task.goal), clock=lambda: at
+        )
         return await _context(task, turn.context, True) | {
             "calls": trace_calls(model, active),
             "stored": [origin(m.source) for m in (await memories.load()).values()],

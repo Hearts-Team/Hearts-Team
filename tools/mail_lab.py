@@ -1,4 +1,4 @@
-"""실제 Gmail의 시험 메일로 Hearts의 판단 한 번을 처음부터 끝까지 본다.
+"""실제 Gmail의 시험 메일로 Iris의 판단 한 번을 처음부터 끝까지 본다.
 
     uv run --locked python -m tools.mail_lab --mark <시험 메일 제목에 넣은 표시> --token <파일>
 

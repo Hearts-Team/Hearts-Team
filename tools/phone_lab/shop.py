@@ -14,7 +14,7 @@ LOGIN_TTL = timedelta(minutes=5)
 GRANT_TTL = timedelta(minutes=30)
 REVIEW_TTL = timedelta(minutes=10)
 IMAGE_LIMIT = 43_008
-MERCHANT = "하츠 시험 쇼핑몰"
+MERCHANT = "Iris 시험 쇼핑몰"
 PERMISSIONS = ("주문 내역 조회", "반품 접수")
 
 Outcome = Literal["refunded", "partial", "denied", "other_order"]

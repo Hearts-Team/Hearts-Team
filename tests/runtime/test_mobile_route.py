@@ -76,6 +76,8 @@ def test_route_uses_current_text_and_optional_previous_request(routing, api, mon
         assert routed.status_code == 200, routed.text
         assert routed.json() == result | {"app_names": []}
         assert json.loads(sent[-1]["input"][-1]["content"]) == body
+    rules = json.dumps(sent[0]["input"][:-1], ensure_ascii=False)
+    assert "Iris" in rules and "Hearts" not in rules
     assert len(sent) == 4
     usage = client.get("/api/runs/usage", headers=headers).json()["total"]
     assert usage["requests"] == len(sent)
@@ -182,7 +184,7 @@ def test_ios_chat_offers_browser_and_phone_tools(proxy, engine, api, monkeypatch
         ("SSG.com에서 과일 가격을 비교해 줘.", "SSG.com"),
     ],
 )
-def test_route_distinguishes_hearts_tools_and_external_apps(routing, api, monkeypatch, text, app):
+def test_route_distinguishes_iris_tools_and_external_apps(routing, api, monkeypatch, text, app):
     client, headers = routing
     sent, replies = api
     monkeypatch.setenv("OPENAI_API_KEY", "offline-test")

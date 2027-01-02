@@ -44,18 +44,18 @@ MASK_FIELDS = (
 MASK_EDGE = """(fields, color) => {
     const edge = {borderRadius: "3px", boxShadow: "0 0 0 2px " + color};
     for (const field of fields) {
-        field.animate([edge, edge], {id: "hearts-mask-edge", duration: 5000});
+        field.animate([edge, edge], {id: "iris-mask-edge", duration: 5000});
     }
 }"""
 CLEAR_EDGE = """() => {
     for (const effect of document.getAnimations()) {
-        if (effect.id === "hearts-mask-edge") effect.cancel();
+        if (effect.id === "iris-mask-edge") effect.cancel();
     }
 }"""
 
 
 async def capture(page: Page, public: bool) -> bytes:
-    selector = MASK_FIELDS + " >> heartsMask=private" if public else MASK_FIELDS
+    selector = MASK_FIELDS + " >> irisMask=private" if public else MASK_FIELDS
     frames = page.frames
     try:
         # The decorative edge is optional. Always resolve the opaque mask afresh,
@@ -82,7 +82,7 @@ async def browser_driver():
     async with async_playwright() as playwright:
         # Resolve each field at screenshot time in Playwright's isolated world.
         await playwright.selectors.register(
-            "heartsMask", path=Path(__file__).with_name("mask.js"), content_script=True
+            "irisMask", path=Path(__file__).with_name("mask.js"), content_script=True
         )
         yield playwright
 
@@ -151,10 +151,10 @@ class Browser:
         self.found = None
         self.fields: SearchFields | None = None
         self.typed = None  # The box that received the search words.
-        self.destination = None  # Where that box sent a search before Hearts typed.
+        self.destination = None  # Where that box sent a search before Iris typed.
         self.sent = None  # The address from which the search was sent.
         self.moving = None  # The approved navigation.
-        self.typed_over = None  # What the page showed before Hearts typed.
+        self.typed_over = None  # What the page showed before Iris typed.
         self.stayed = False  # Enter only tried to open the same page again.
         self.answered = self.arrived = False
         self.loading = set()  # Approved requests of a page that shows results in place.
@@ -338,7 +338,7 @@ class Browser:
             raise StaleTarget
         self.endpoint, self.pending_frame = ref.endpoint, ref.frame
         self.pending = await ref.frame.evaluate(SAMPLE)
-        # Whatever the page loaded while Hearts was typing is not the answer.
+        # Whatever the page loaded while Iris was typing is not the answer.
         self.moving, self.answered, self.fetched = None, False, False
         self.loading.clear()
         self.sent = ref.frame.url
@@ -389,7 +389,7 @@ class Browser:
             await asyncio.sleep(0.1)
 
     async def _settle_typed(self) -> str:
-        """The page searched while Hearts typed, or it did nothing. Compare the whole page:
+        """The page searched while Iris typed, or it did nothing. Compare the whole page:
         an empty results area can belong to another search box."""
         deadline, last, since = monotonic() + 4, None, monotonic()
         while monotonic() < deadline:

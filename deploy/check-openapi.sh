@@ -12,7 +12,7 @@ curl --silent --fail --retry 8 --retry-all-errors --retry-delay 1 --max-time 5 \
   -H 'Host: 192.0.2.10' -H 'X-Forwarded-Proto: https' -H "X-Hearts-Proxy-Key: $proxy" \
   "http://127.0.0.1:$port/_hearts/openapi.json" |
   jq -ceS '
-    select(.security == [{"HeartsKey":[]}]
-      and .components.securitySchemes.HeartsKey.name == "X-API-Key"
+    select(.security == [{"IrisKey":[]}]
+      and .components.securitySchemes.IrisKey.name == "X-API-Key"
       and .paths["/api/runs"].post
       and (.paths | keys | all(startswith("/api/"))))'

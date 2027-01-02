@@ -196,7 +196,7 @@ def _lock(store: BaseStore, namespace: tuple[str, ...], file_id: UUID | None = N
 
 # 사진과 표를 펼치면 원본보다 훨씬 큰 메모리를 쓴다. 공용 서버의 2GB에 맞춰 두 개씩 처리하고,
 # 끝나지 않는 파일이 있어도 다른 기능이 쓰는 스레드는 막지 않는다.
-_workers = ThreadPoolExecutor(max_workers=2, thread_name_prefix="hearts-files")
+_workers = ThreadPoolExecutor(max_workers=2, thread_name_prefix="iris-files")
 
 
 async def _work[T](call: Callable[..., T], *args) -> T:

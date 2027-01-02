@@ -1,4 +1,4 @@
-"""Hearts 할 일과 사용자별 화면 버전. 외부 일정·실행·기억의 원문은 저장하지 않는다."""
+"""Iris 할 일과 사용자별 화면 버전. 외부 일정·실행·기억의 원문은 저장하지 않는다."""
 
 from datetime import datetime
 from uuid import UUID, uuid4

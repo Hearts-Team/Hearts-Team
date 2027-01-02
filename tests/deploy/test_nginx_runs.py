@@ -292,7 +292,7 @@ def test_only_the_android_and_two_playground_sockets_forward_upgrade():
         assert 'proxy_set_header Authorization "";' in block
         assert matching(f"{prefix}/runs/{RUN_ID}/timeline") == matching(prefix + "/runs")
         if prefix:
-            assert 'auth_basic "Hearts dev";' in block
+            assert 'auth_basic "Iris dev";' in block
             assert block.index("if ($http_upgrade") < block.index("rewrite ^/admin(/.*)$ $1 break;")
             assert "proxy_set_header X-Hearts-User $remote_user;" in block
             assert 'proxy_set_header Cookie "";' in block

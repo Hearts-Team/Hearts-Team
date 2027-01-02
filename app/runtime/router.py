@@ -743,7 +743,7 @@ async def _send_files(body: StartRun, request: Request) -> dict[UUID, str] | HTT
     try:
         if files is None:
             raise FileProblem("missing")
-        # 인용한 Hearts의 답과 앱이 대신 넣은 문장은 사용자가 파일에 대해 한 말이 아니다.
+        # 인용한 Iris의 답과 앱이 대신 넣은 문장은 사용자가 파일에 대해 한 말이 아니다.
         said = own_words(body.message)
         sent = await files.send(body.files, "" if said == NO_TEXT else said)
     except FileProblem as exc:

@@ -162,11 +162,11 @@ def test_calendar_requires_same_account_event_and_entire_verified_interval():
         assert result.preview.status == result.result.status
         if expected == "updated":
             assert result.result.status == TaskStatus.COMPLETED and not result.missing
-            after = "Hearts 일정에도 같은 시간으로 표시돼요."
+            after = "Iris 일정에도 같은 시간으로 표시돼요."
             assert result.result.message.endswith(after)
-            before = "캘린더에도 같은 시간으로 표시돼요."
-            row = _closed_as(updated, before, after)
-            assert ClosedCheck.model_validate(row).booking_result.summary.endswith(before)
+            for before in ("캘린더에도 같은 시간으로 표시돼요.", after.replace("Iris", "Hearts")):
+                row = _closed_as(updated, before, after)
+                assert ClosedCheck.model_validate(row).booking_result.summary.endswith(before)
             stopped = project_result(updated, TaskStatus.CANCELLED)
             assert (
                 stopped.result.status == TaskStatus.CANCELLED
@@ -204,11 +204,11 @@ def test_only_matching_timely_confirmation_and_no_unpromised_calendar():
         review = review_check(unpromised, can_repair=True)
         assert not review.repair and not review.unmet and review.excluded == ("calendar",)
     # 일정에 적지 않은 시간은 다음 제안에서 빈 시간으로 보인다. 사용자가 알 수 있어야 한다.
-    now = "Hearts 일정에는 적지 않았으니 다른 약속을 잡을 때 확인해 주세요."
+    now = "Iris 일정에는 적지 않았으니 다른 약속을 잡을 때 확인해 주세요."
     assert booked.booking.summary.endswith("예약을 확정했어요. " + now)
-    before = "캘린더 일정은 바꾸지 않았어요."
-    row = _closed_as(checkup, before, now)
-    assert ClosedCheck.model_validate(row).result.message.endswith(before)
+    for before in ("캘린더 일정은 바꾸지 않았어요.", now.replace("Iris", "Hearts")):
+        row = _closed_as(checkup, before, now)
+        assert ClosedCheck.model_validate(row).result.message.endswith(before)
     # 확정됐다고 들었어도 승인과 맞지 않으면 끝난 일로 닫지 않는다.
     called = checkup.execution.phone
     outside = called.evidence.model_copy(
@@ -378,10 +378,10 @@ def _closed_as(state, before, after):
             "checkup",
             {},
             "오전 9시 30분으로 예약을 확정했어요. "
-            "Hearts 일정에는 적지 않았으니 다른 약속을 잡을 때 확인해 주세요.",
+            "Iris 일정에는 적지 않았으니 다른 약속을 잡을 때 확인해 주세요.",
             (
                 "분으로 예약을 확정했어요. "
-                "Hearts 일정에는 적지 않았으니 다른 약속을 잡을 때 확인해 주세요.",
+                "Iris 일정에는 적지 않았으니 다른 약속을 잡을 때 확인해 주세요.",
                 "분로 예약을 확정했어요. 캘린더 일정은 바꾸지 않았어요.",
             ),
         ),

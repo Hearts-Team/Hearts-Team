@@ -93,7 +93,7 @@ class _Write:
     data: WidgetData
     previous_digest: str | None
     record: WidgetRecord
-    provider: "HeartsWidgets"
+    provider: "IrisWidgets"
     screen: _Screen
 
     async def commit(self, action: WidgetAction, digest: str) -> WidgetData:
@@ -106,7 +106,7 @@ class _Write:
             return await self.provider._build(self.data.scope, self.screen, updated)
 
 
-class HeartsWidgets:
+class IrisWidgets:
     def __init__(
         self,
         storage: Storage,
@@ -225,7 +225,7 @@ class HeartsWidgets:
                     # 조회 중 자정을 넘겼다면 어제 Google 목록과 오늘의 DB 일정을 섞지 않는다.
                     await calendar.refresh(self.http, updated)
             except WidgetUnavailable:
-                pass  # 일정을 확인하지 못해도 Hearts 할 일과 업무는 계속 쓸 수 있다.
+                pass  # 일정을 확인하지 못해도 Iris 할 일과 업무는 계속 쓸 수 있다.
         now = self.clock()
         if calendar and now >= calendar.expires_at:
             screen.calendar = calendar = None

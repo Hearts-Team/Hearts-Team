@@ -35,7 +35,7 @@
   // A field named "action" or "method" hides the form's own property.
   const own = (form, key) => Reflect.get(HTMLFormElement.prototype, key, form);
 
-  // Accept a GET form with one search box. Fields that Hearts does not know keep the
+  // Accept a GET form with one search box. Fields that Iris does not know keep the
   // page's own values, and the worker compares them with the actual request.
   // Never treat the page's button name alone as permission to submit a form.
   function searchForm(form) {

@@ -30,7 +30,7 @@ git switch -c feature/reschedule-interview
 
 신뢰하기 전에 저장소의 설정과 실행할 명령을 검토합니다. 루트에서 시작하면 Claude Code는 `CLAUDE.md`를 통해, Codex와 omp는 `AGENTS.md`에서 [작업 규칙](../AGENTS.md)을 읽습니다. Skill 목록에 없어도 규칙의 링크로 절차를 엽니다. PR 알림은 별개입니다. `uv`와 인증한 `gh`가 필요합니다. hook을 쓸 수 없으면 루트에서 `uv run --no-project python -m tools.pr_inbox`를 실행합니다. 조회 실패는 요청이 없다는 뜻이 아닙니다.
 
-앱에서 시작하면 [클라이언트 작업 규칙](https://github.com/Hearts-Team/hearts-client/blob/dev/AGENTS.md)도 확인합니다. 각 저장소에서 `gh pr list --base dev`로 겹치는 작업을 찾습니다. 작업 브랜치에서 `dev`로 PR을 열고 통합한 뒤 `dev`에서 `main`으로 반영합니다. 머지 절차는 각 저장소의 규칙을 따릅니다.
+앱에서 시작하면 [클라이언트 작업 규칙](https://github.com/Hearts-Team/Iris-Client/blob/dev/AGENTS.md)도 확인합니다. 각 저장소에서 `gh pr list --base dev`로 겹치는 작업을 찾습니다. 작업 브랜치에서 `dev`로 PR을 열고 통합한 뒤 `dev`에서 `main`으로 반영합니다. 머지 절차는 각 저장소의 규칙을 따릅니다.
 
 ### 개인 PR 자동 머지
 
@@ -540,7 +540,7 @@ demo read                      # 저장된 원본을 다시 읽습니다
 
 **검진 알림.** 발표자가 평소 쓰는 Google 계정으로 release 앱에 로그인합니다. 먼저 제안하기를 켭니다. 앱 메뉴의 **예약 알림**에서 연결에 동의하고 Android 알림 접근을 허용한 뒤 **시연 전용** 표시를 확인합니다. 전에 문자용으로 연결했다면 연결을 끊고 다시 연결합니다. 기준일 D에 앱 메뉴의 **가상 검진센터**를 열어 **검진 알림 띄우기**를 누릅니다. 알림은 누른 날의 다음 날 오전 10시 예약을 알리므로 다른 날 누르면 준비한 일정과 맞지 않습니다. 알림 표시 권한이 필요하며 팀원이 문자를 보낼 필요는 없습니다.
 
-버튼은 Android에 원본 알림 하나만 올리고 서버나 감지 기능을 직접 부르지 않습니다. Hearts의 알림 수신 서비스가 Android에서 그 알림을 받아 일정과 대조한 뒤 보내는 충돌 알림은 따로 떠야 합니다. 예약 알림 연결을 끊거나 발표를 오후로 옮긴 상태에서는 새 충돌 알림이 없어야 합니다. 전화 문의는 충돌을 확인하고 따로 승인한 뒤에만 시작합니다.
+버튼은 Android에 원본 알림 하나만 올리고 서버나 감지 기능을 직접 부르지 않습니다. Iris의 알림 수신 서비스가 Android에서 그 알림을 받아 일정과 대조한 뒤 보내는 충돌 알림은 따로 떠야 합니다. 예약 알림 연결을 끊거나 발표를 오후로 옮긴 상태에서는 새 충돌 알림이 없어야 합니다. 전화 문의는 충돌을 확인하고 따로 승인한 뒤에만 시작합니다.
 
 **다시 시연하거나 끝낼 때.** 일정에는 만료가 없고 검진 일정에는 팀원 번호가 남습니다. 끝나면 앱이나 [개인 일정 API](developer-api.md#개인-일정과-마감)로 준비 명령이 넣은 두 건만 지우고, `HEARTS_DEMO_OWNER`와 `HEARTS_DEMO_ROUND`를 비웁니다. 문자 예약 알림을 다시 쓰려면 그 뒤 앱에서 예약 알림 연결을 끊고 다시 연결합니다. `HEARTS_BOOKING_INQUIRY_NUMBERS`는 `HEARTS_BOOKING_INQUIRY_NUMBERS=`처럼 빈 값으로 남겨야 문의 전화가 모두 막힙니다. 줄을 지우면 Android 검진 예약 알림이 아닌 문의의 번호 제한이 풀립니다. 다시 시연할 때는 이전 회차의 두 건을 지우고 새 회차를 씁니다.
 
@@ -565,8 +565,8 @@ uv run --locked python -m tools.memory_lab db down --state "$STATE"
 - `$STATE`와 비어 있는 `$RUN`은 저장소 밖에 둡니다. `$STATE`에는 시험 DB의 비밀번호가 있습니다.
 - `replay`는 사례마다 시험 DB의 `runtime` 스키마를 비웁니다. `db up`이 만든 DB가 아니면 접속하지 않습니다.
 - `--restart-after`는 그 사건을 저장한 뒤 작업 프로세스를 새로 띄웁니다. 생략하면 중단 없이 재생합니다. 제품 대신 등록한 구현을 재생하려면 `--variant recent`처럼 지정합니다.
-- `pilot --run "$RUN"`은 가상 인물 세 명에게 같은 질문을 하고 `hearts`, `none`, `recent`의 답을 관측합니다. 답변도 대역이 만들며, 요약은 `$RUN/report/mc21.json`에 남습니다. 근거가 답변 요청에 도착하지 않거나 세 답이 서로 다르지 않으면 1로 끝납니다.
-- `grade --input "$RUN/data" --run "$RUN/hearts"`는 제품을 다시 부르지 않고 관측을 정답과 비교합니다. 점수는 `report/scores.jsonl`, 최초 실패 단계는 `report/mc05.json`에 남습니다. 제품의 실패를 찾아도 0으로 끝나고, 채점 자료가 잘못됐으면 2로 끝납니다. DB가 필요 없습니다.
+- `pilot --run "$RUN"`은 가상 인물 세 명에게 같은 질문을 하고 `iris`, `none`, `recent`의 답을 관측합니다. 답변도 대역이 만들며, 요약은 `$RUN/report/mc21.json`에 남습니다. 근거가 답변 요청에 도착하지 않거나 세 답이 서로 다르지 않으면 1로 끝납니다.
+- `grade --input "$RUN/data" --run "$RUN/iris"`는 제품을 다시 부르지 않고 관측을 정답과 비교합니다. 점수는 `report/scores.jsonl`, 최초 실패 단계는 `report/mc05.json`에 남습니다. 제품의 실패를 찾아도 0으로 끝나고, 채점 자료가 잘못됐으면 2로 끝납니다. DB가 필요 없습니다.
 - 관측은 `$RUN/observed/trace.jsonl`, 사례별 결과는 `$RUN/report/mc03.json`에 남습니다. 재생에 문제가 있으면 1, 입력이나 DB가 잘못됐으면 2로 끝납니다.
 - 기억 DB 시험은 `uv run --locked python -m tools.memory_lab db test -- -m memory_db tests/memory`로 실행합니다. 새 DB를 켜고 시험이 끝나면 지웁니다. 나눠 실행하는 `--workers`는 [테스트](#테스트)를 참고하세요. 건너뛴 시험이 있으면 실패합니다. 일반 `pytest`는 `memory_db` 표시가 있는 시험을 제외합니다.
 
@@ -1092,7 +1092,7 @@ proxy_set_header X-Hearts-Proxy-Key "<동일한 키>";
 
 접속 정보와 컨테이너별 상한은 [개인정보 처리 현황](privacy.md#접속-기록과-로그-순환)을 참고하세요.
 [Nginx 예시](../deploy/playground.nginx.conf.example)의 두 `map`과 `log_format`은 `http` 안에,
-`access_log`와 `error_log`는 Hearts의 HTTPS `server` 안에 함께 적용합니다.
+`access_log`와 `error_log`는 Iris의 HTTPS `server` 안에 함께 적용합니다.
 기존 인증서와 프록시 설정을 유지하고 `nginx -t` 통과 후 재로드합니다.
 정상·미인증·미등록 경로에서 응답 코드가 유지되고 접속 기록에 원본 URL이 없는지 확인하세요.
 
@@ -1158,7 +1158,7 @@ Nginx는 CI/CD 배포 대상에서 제외되어 있습니다. 기존 설정으�
 
 ### 기본 대화 모델 설정
 
-1. 배포 전에 API 서버의 `/opt/hearts/.env`에서 [대화 모델과 인증 정보](../README.md#hearts-agent-playground)를 설정합니다. `HEARTS_MAIN_MODEL`이 없으면 `openai`를 사용합니다. 잘못된 값이나 빈 값을 지정하면 서버 시작을 중단합니다. 팀원은 기존 `HEARTS_API_KEY`를 계속 사용합니다.
+1. 배포 전에 API 서버의 `/opt/hearts/.env`에서 [대화 모델과 인증 정보](../README.md#iris-agent-playground)를 설정합니다. `HEARTS_MAIN_MODEL`이 없으면 `openai`를 사용합니다. 잘못된 값이나 빈 값을 지정하면 서버 시작을 중단합니다. 팀원은 기존 `HEARTS_API_KEY`를 계속 사용합니다.
 2. 변경 후 API 컨테이너를 재생성합니다. 브라우저 워커에는 키를 전달하지 않습니다. 브라우저 행동 판단과 Bedrock 모드에는 아래 AWS 설정이 필요합니다.
 3. 로그인 후 Playground를 새로고침하거나 `GET /api/config`에서 `default_mode`와 해당 모델 ID를 확인합니다. 유료 추론을 확인하려면 `mode`를 생략해 가상 일정 한 건을 요청하고 `result.mode`와 `summary.bedrock.models`를 확인합니다.
 

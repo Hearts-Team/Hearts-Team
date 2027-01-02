@@ -168,13 +168,13 @@ def test_schedule_read_error_is_not_an_empty_day(monkeypatch, attempts, run_logs
     assert not any(row["stage"].endswith("_api_wait") for row in run_logs())
     assert attempts == [
         {
-            "name": "hearts_agenda",
+            "name": "iris_agenda",
             "op": "list",
             "by": "server",
             "status": "failed",
             "reason": "provider_error",
         },
-        {"name": "hearts_agenda", "op": "list", "by": "server", "status": "empty"},
+        {"name": "iris_agenda", "op": "list", "by": "server", "status": "empty"},
     ]
 
 

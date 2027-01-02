@@ -17,10 +17,12 @@ from pydantic import AwareDatetime, Field, JsonValue, ValidationError
 
 from app.contracts import Context, Event, Memory, Scope, Task, TaskSource
 from app.contracts._base import Contract
-from app.memory.conversation import FAILED_NOTE, use_memory
+from app.memory.conversation import FAILED_NOTE, model_message, own_words, use_memory
 from app.memory.retrieval import build_context
 from app.memory.store import MemoryStore
 from tools.memory_lab.schema import origin
+
+PRODUCT_VARIANT = "iris"
 
 
 class ScopeMismatch(ValueError):
@@ -257,7 +259,7 @@ class Recorded:
         return saved
 
 
-class Hearts:
+class Iris:
     """지금 제품이 쓰는 저장과 선별을 그대로 부른다."""
 
     capabilities = Capabilities(
@@ -278,9 +280,11 @@ class Hearts:
             # 제품에 외부 사건을 기억으로 쓰는 경로가 없다. 발화로 바꿔 저장하지 않는다.
             raise Refused("unsupported_source")
         self.written = Recorded(self._store)
-        text = event.payload["text"]
+        text = model_message(event.payload["text"])
         task = Task(task_id=uuid4(), scope=event.scope, source=TaskSource.USER, goal=text)
-        turn = await use_memory(task, event.event_id, self._model, self.written, clock=lambda: at)
+        turn = await use_memory(
+            task, event.event_id, self._model, self.written, own=own_words(text), clock=lambda: at
+        )
         if turn.note == FAILED_NOTE:
             raise IngestFailed("extraction_failed")
         stored = await self.memories.load()
@@ -293,7 +297,7 @@ class Hearts:
         return await build_context(task, list(active.values()), self._model, now=at)
 
 
-@register("hearts")
+@register(PRODUCT_VARIANT)
 @asynccontextmanager
-async def _hearts(scope: Scope, run: Run, access: Access) -> AsyncIterator[Adapter]:
-    yield Hearts(run.resources["store"], scope, run.resources["model"])
+async def _iris(scope: Scope, run: Run, access: Access) -> AsyncIterator[Adapter]:
+    yield Iris(run.resources["store"], scope, run.resources["model"])

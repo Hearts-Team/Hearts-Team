@@ -1923,7 +1923,7 @@ class Run:
         ):
             return None
         said = [
-            {"role": "user", "text": self.task.goal},
+            {"role": "user", "text": conversation.model_message(self.task.goal)},
             *self._asked,
             {"role": "assistant", "text": self.result.message},
         ]
@@ -2123,7 +2123,7 @@ class Run:
         if self.chat_only:
             rules.append(
                 "텍스트 채팅이다. 사용자의 추가 정보는 ask_user로 요청한다. 서버가 질문과 승인안을 표시하고 자연어 답변을 받는다. 선택을 승인으로 간주하거나 별도 승인 문구를 만들지 않는다. "
-                "일정 저장은 venue_reservations로 확인한 예약을 본인 Hearts 일정에만 추가한다. "
+                "일정 저장은 venue_reservations로 확인한 예약을 본인 Iris 일정에만 추가한다. "
                 "휴대폰 캘린더 동기화와 알림은 지원하지 않으며 처리했다고 말하지 않는다."
             )
             if conversation.enabled():
@@ -2898,6 +2898,7 @@ class Run:
                 self.trace.raise_if_stopped()
                 tools, rules = self._tools()
                 self.file_tools_pending = False
+            task = conversation.model_task(self.task) if self.check is None else self.task
             # 서버에서 답할 수 있는 요청과 단일 가상 일정은 공공데이터 후보가 필요하지 않다.
             if (
                 self.check is None
@@ -2905,14 +2906,14 @@ class Run:
                 and not self.chat_only
                 and self.mode != "mock"
                 and self.task.scope.account_id is None
-                and conversation.own_words(self.task.goal) != file_tools.NO_TEXT
+                and conversation.own_words(task.goal) != file_tools.NO_TEXT
                 and not (
                     not self.storage.shared
                     and self._can_answer_directly()
                     and schedule_day(self.task.goal)
                 )
             ):
-                query = self.task.goal
+                query = task.goal
                 if self._file_input:
                     # 인용한 답에 옮겨 적은 파일 내용은 후보를 찾는 다른 업체에 보내지 않는다.
                     query = conversation.own_words(query)
@@ -2933,7 +2934,7 @@ class Run:
             ):
                 try:
                     turn = await conversation.use_memory(
-                        self.task,
+                        task,
                         self.id,
                         model,
                         self.storage.store,
@@ -2945,11 +2946,11 @@ class Run:
                         active=active,
                         read_only=reply is not None,
                         skip_extraction=skip_extraction,
-                        forget_only_message=chat_preferences.deletion_message(self.task.goal)
+                        forget_only_message=chat_preferences.deletion_message(task.goal)
                         if self.chat_only
                         else None,
-                        # 인용한 Hearts의 답에는 파일에서 읽은 내용이 있을 수 있어 저장하지 않는다.
-                        own=conversation.own_words(self.task.goal),
+                        # 인용한 Iris의 답에는 파일에서 읽은 내용이 있을 수 있어 저장하지 않는다.
+                        own=conversation.own_words(task.goal),
                         has_files=self.has_file_tools,
                         previous=self.previous,
                         clock=self.now if active is not None else conversation.now,
@@ -3017,7 +3018,7 @@ class Run:
             try:
                 self._event_offset = len(self.events.saved)
                 result = await agent.run(
-                    self.task.model_copy(update={"constraints": [*self.task.constraints, *rules]}),
+                    task.model_copy(update={"constraints": [*task.constraints, *rules]}),
                     trace=self.trace,
                     finish_trace=False,
                     context=context,

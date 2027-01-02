@@ -453,7 +453,7 @@ Runtime은 `prepare`와 계정·버전 검사를 마친 뒤 동기 함수 `previ
 
 공용 서버의 대화 모델에는 `get_schedule(day)`가 한국 시간 기준 하루와 겹치는 일정과 그날 마감인 항목을 반환합니다. 절대 날짜, 오늘·내일·모레·어제, 월요일부터 일요일, 이번 주·다음 주·지난 주의 특정 요일을 받습니다. 조회 실패는 `ToolOutcome.FAILED`이고 조회 성공 시 항목이 없을 수 있습니다. 명시적 Mock과 로컬 Playground는 오프라인 시험용 예시를 씁니다.
 
-사용자가 직접 보낸 요청에서는 위젯에 연결한 Google 기본 캘린더의 그날 일정도 제목과 시각만 함께 반환합니다(`"calendar":"google"`, 종일이면 `"all_day":true`). 제목과 시작 시각이 Hearts 일정과 같으면 한 번만 보여 줍니다. 접근 토큰은 연결한 뒤 최대 1시간 동안 서버 메모리에만 있으므로, 연결한 사용자의 일정을 읽지 못하면 빈 일정으로 답하지 않고 빠졌다고 알립니다. 제안과 [예약 알림의 충돌 확인](notification-contracts.md#등록하지-않은-일을-읽을-때)은 Google 일정을 읽지 않습니다.
+사용자가 직접 보낸 요청에서는 위젯에 연결한 Google 기본 캘린더의 그날 일정도 제목과 시각만 함께 반환합니다(`"calendar":"google"`, 종일이면 `"all_day":true`). 제목과 시작 시각이 Iris 일정과 같으면 한 번만 보여 줍니다. 접근 토큰은 연결한 뒤 최대 1시간 동안 서버 메모리에만 있으므로, 연결한 사용자의 일정을 읽지 못하면 빈 일정으로 답하지 않고 빠졌다고 알립니다. 제안과 [예약 알림의 충돌 확인](notification-contracts.md#등록하지-않은-일을-읽을-때)은 Google 일정을 읽지 않습니다.
 
 ### 단일 조회의 정형 답변
 
@@ -533,7 +533,7 @@ result = await runtime.run(task, on_event=events.append)
 
 [공용 개발 API](developer-api.md)의 `X-API-Key`로 결정한 `Scope`만 사용합니다.
 [공용 서버](../app/playground.py)는 [Runtime PostgreSQL](development.md#실행-상태-저장)이 설정되면
-[HeartsWidgets](../app/interaction/widget_provider.py)를 자동으로 연결합니다. 추가 마이그레이션은 없습니다.
+[IrisWidgets](../app/interaction/widget_provider.py)를 자동으로 연결합니다. 추가 마이그레이션은 없습니다.
 DB 미설정 시 503를 반환하며 [가상 제공자](../mocks/widgets.py)는 테스트에만 주입합니다.
 처음에는 빈 할 일 목록과 추가 동작을 제공합니다. 미완료 할 일은 다음 날에도 남습니다.
 
@@ -556,7 +556,7 @@ DB 미설정 시 503를 반환하며 [가상 제공자](../mocks/widgets.py)는 
 [Google Calendar events.list](https://developers.google.com/workspace/calendar/api/v3/reference/events/list)의 `calendar.events.readonly` 권한을 사용합니다.
 개인 일정·마감, Google 일정, 맡긴 일의 오늘은 같은 시간대를 사용합니다. 초기값은 서울입니다. Google을 쓰지 않아도 선호 설정에서 `"timezone":"America/Los_Angeles"`처럼 지정할 수 있습니다. 생략하면 기존 설정을 유지하고 `null`로 보내면 서울로 돌아갑니다. Google 연결 시 `?timezone=America/Los_Angeles`를 지정해도 같은 설정과 변경 번호를 갱신합니다. 연동 해제·만료·서버 재시작 후에도 이 설정을 유지합니다.
 [공통 조회](../app/integration/connectors/google_calendar.py)는 반복 일정을 펼치고 취소 건을 제외합니다. 위젯에서만 장소·설명을 요청하고 ID·버전은 해시로 표시합니다. 예약 조회의 원본 ID·버전과 시간 검증에는 상세 정보가 들어가지 않습니다. 전체 페이지를 읽지 못하면 일부만 표시하지 않습니다.
-[개인 일정](#개인-일정)에 등록한 오늘 일정과 마감은 항상 집계합니다. 원본의 문의처와 전화번호는 위젯에 포함하지 않습니다. 저장한 일정이 없으면 0건입니다. Google 일정은 연결 시 더해집니다. `google_calendar` 값은 `disconnected`, `connected`, `unavailable`, `expired` 중 하나입니다. Google 조회 실패나 재연결이 필요한 경우 화면에 안내하고 Hearts 일정 수는 계속 보여줍니다.
+[개인 일정](#개인-일정)에 등록한 오늘 일정과 마감은 항상 집계합니다. 원본의 문의처와 전화번호는 위젯에 포함하지 않습니다. 저장한 일정이 없으면 0건입니다. Google 일정은 연결 시 더해집니다. `google_calendar` 값은 `disconnected`, `connected`, `unavailable`, `expired` 중 하나입니다. Google 조회 실패나 재연결이 필요한 경우 화면에 안내하고 Iris 일정 수는 계속 보여줍니다.
 최초 연결 시와 이후 5분마다 조회하며 앱을 닫아도 계속합니다. [일시적인 요청 제한](https://developers.google.com/workspace/calendar/api/guides/errors)과 조회 장애는 연결을 유지하고 5분·10분·20분 간격으로 재시도합니다. 성공하면 5분으로 돌아갑니다. 연결 해제, 접근 토큰 만료·권한 거부 확인, 서버 재시작 또는 연결 후 1시간이 지나면 다시 연결해야 합니다. 일정 연결이 없는 계정은 위젯을 10분간 사용하지 않으면 주기 작업을 멈추고 다음 요청 때 다시 시작합니다.
 
 1. `read(scope)`는 [WidgetData](../app/contracts/widget.py) 한 버전을 반환합니다. `next`(focus)는 승인·답변 대기, 30분 안에 시작하는 일정, 선호와 관련된 항목 순으로 최대 두 건과 할 일 수를 표시합니다. [선호 정렬](../app/proactivity/widget_priority.py)은 위젯 설정에 지정한 표현을 제목에 포함한 항목을 먼저 보여줍니다. `HEARTS_MEMORY=1`일 때는 추가로 본인에게 해당하며 유효한 우선순위·선호 표현과 제목의 공통 단어를 사용합니다. 기억을 읽지 못하면 직접 지정한 선호와 상태·시각으로 정렬합니다.
@@ -572,7 +572,7 @@ DB 미설정 시 503를 반환하며 [가상 제공자](../mocks/widgets.py)는 
 4,000자를 넘는 본문에는 제공자가 `edit`을 허용하지 않습니다. 모바일 응답 한도(1 MiB)를 초과하는 목록은 일부만 표시하지 않고 503을 반환합니다.
 `set_completed`에는 최종 상태를 불리언으로 보내고 `delete`에서는 `value`를 생략합니다. 일정·맡긴 일은 읽기 전용이며 전화나 예약을 승인할 수 없습니다.
 
-Hearts 자체 할 일을 [서버 DB](../app/integration/widget_store.py)에 저장합니다. `transaction(scope, request_id)`에서 같은 요청을 직렬화합니다. 원본 권한과 버전을 검사하고 할 일·화면 버전·중복 확인용 비교값을 한 번에 저장합니다. DB가 반환한 값이 일치해야 결과를 공개합니다.
+Iris 자체 할 일을 [서버 DB](../app/integration/widget_store.py)에 저장합니다. `transaction(scope, request_id)`에서 같은 요청을 직렬화합니다. 원본 권한과 버전을 검사하고 할 일·화면 버전·중복 확인용 비교값을 한 번에 저장합니다. DB가 반환한 값이 일치해야 결과를 공개합니다.
 같은 요청은 다시 쓰지 않고 현재 화면을 반환합니다. 다른 경로·내용으로 ID를 재사용하거나 원본 버전이 다르면 409입니다.
 다른 사용자 또는 없는 대상은 404, 금지된 행동은 403, 잘못된 형식은 422, 원본 확인 실패는 503입니다.
 원본 계정의 오류로 앱 자체 인증 실패(401)를 반환하지 않습니다.
@@ -635,7 +635,7 @@ Hearts 자체 할 일을 [서버 DB](../app/integration/widget_store.py)에 저�
 OpenAI 또는 Bedrock을 선택한 뒤 **7c · 실제 조회**를 고릅니다. 웹 `GET /config`의 `read_tools.browser`와 `read_tools.calendar` 중 켜진 도구만 예시로 표시합니다. Mock에서 유료 모델로 자동 전환하지 않습니다.
 
 - “https://example.com/ 문서 제목 알려줘”처럼 공개 HTTPS 주소 하나를 공백으로 구분합니다. [공개 브라우저](tool-framework.md#공개-문서와-본인-일정-조회)가 원 주소에서 확인한 제목이나 단일 패키지 설치 명령을 표시합니다. 로그인, 쿼리·조각이 붙은 URL, 명령 실행은 지원하지 않습니다.
-- “내일 내 일정 알려줘”처럼 날짜와 본인을 지정합니다. 접수 시점의 한국 날짜를 기준으로 현재 Playground 소유자의 Hearts 일정과 마감을 조회합니다. 앱의 일정과는 분리합니다. 두 도구가 켜져 있으면 “https://example.com/ 문서 제목과 내일 내 일정 알려줘”로 함께 요청할 수 있습니다.
+- “내일 내 일정 알려줘”처럼 날짜와 본인을 지정합니다. 접수 시점의 한국 날짜를 기준으로 현재 Playground 소유자의 Iris 일정과 마감을 조회합니다. 앱의 일정과는 분리합니다. 두 도구가 켜져 있으면 “https://example.com/ 문서 제목과 내일 내 일정 알려줘”로 함께 요청할 수 있습니다.
 - 기존 Runtime에서는 웹 전용 `POST /runs/tools`에 `message`, `mode`(`openai` 또는 `bedrock`), UUID `request_id`, `agent_loop` 값 `7c-tools`를 보냅니다. OpenAI에서는 선택한 경우에만 `llm_gateway`에 `auto`, `luna`, `terra`, `hybrid` 중 하나를 추가합니다. 7a에서는 같은 본문에 `runtime` 값 `7a`를 추가해 `POST /runs/queue`로 보냅니다. Gateway 선택은 이 두 경로를 바꾸지 않습니다.
 - 실행 조회의 `agent_loop`도 `7c-tools`입니다. 기존 조회·중지·SSE·7b 구독을 사용합니다. 같은 소유자의 같은 요청 ID로 가상 조회와 실제 조회를 바꾸면 409입니다. 등록 가능한 도구가 없으면 503, 허용 범위를 확인하지 못하면 422로 거절합니다. 모델·도구 실패 시 가상 데이터로 대체하지 않습니다.
 - 파일, 음성, 이전 대화, 쓰기와 발신은 받지 않습니다. 7c의 실행 상태는 메모리에서만 관리하므로 서버 재시작 후 복구하지 않습니다. 별도 동의가 필요한 [개선용 사용 기록](privacy.md#개선용-사용-기록)은 복구에 사용하지 않습니다.
@@ -714,7 +714,7 @@ iPhone의 [화면 이미지 전송](mobile-use.md#iphone-화면-이미지)은 �
 | `GET /config` | 모델 ID, 시스템 프롬프트, 등록된 도구, 호출 한도를 확인합니다. |
 
 - `/answer`와 `/decision`의 422 응답에서 `detail`은 요청 형식 오류일 때 `loc`, `msg`, `type`을 포함한 오류 배열입니다. 질문에 없는 선택지나 허용되지 않는 승인안 수정처럼 형식은 맞지만 내용이 잘못된 경우에는 안내 문자열입니다.
-- Playground, `POST /runs` 및 `POST /api/runs`에서 `mode`를 생략하면 [서버 기본 모델](../README.md#hearts-agent-playground)을 사용합니다. `GET /config`의 `default_mode`가 `openai`면 `openai_model`, `bedrock`이면 `bedrock_model`을 확인하세요. `mode`를 명시하면 요청한 제공자를 사용하며 `mock`은 오프라인 가상 일정입니다.
+- Playground, `POST /runs` 및 `POST /api/runs`에서 `mode`를 생략하면 [서버 기본 모델](../README.md#iris-agent-playground)을 사용합니다. `GET /config`의 `default_mode`가 `openai`면 `openai_model`, `bedrock`이면 `bedrock_model`을 확인하세요. `mode`를 명시하면 요청한 제공자를 사용하며 `mock`은 오프라인 가상 일정입니다.
 - `GET /config`의 `openai_model`은 서버 키가 설정되면 모델 ID를 반환하며 비어 있으면 `null`입니다. 키 유효성이나 모델 접근 권한은 실제 호출 시 확인됩니다. 설정 오류나 요청 제한 시 자동으로 다른 제공자에게 보내지 않습니다. 승인 대기 실행은 저장된 모드와 모델 선택을 복원합니다.
 - `GET /api/config`의 `user_id`는 개인 API 키를 새로 받아도 바뀌지 않는 식별자입니다. 앱은 이 값으로 기기에 저장한 설정을 이어 씁니다. `memory`의 `answers`와 `proposals`는 [오늘의 친해지기 답](#오늘의-친해지기-답-기억하기)과 [기억으로 만든 제안](#기억으로-만든-제안)을 사용할 수 있는지 나타냅니다. `booking.demo_notices`는 서버가 [시연용으로 지정한 계정과 회차](development.md#공용-서버에서-android-시연-준비하기)일 때만 `true`입니다. 다른 계정에서는 `false`이거나 필드가 없으며, 빠진 값은 `false`로 처리합니다.
 - `openai_auto=true`이면 `openai_model`은 기본 후보이며 [자동 선택](development.md#자동-선택)으로 역할마다 모델이 달라질 수 있습니다. 서버가 직접 답해도 성공 시 `task_completed`와 `result`를 받습니다. 이때 `summary.model_calls`는 0이며 본인 일정 조회는 `summary.tool_calls`에 한 번 들어갑니다. 기억 판단의 전송 여부는 `summary.bedrock`에서 따로 확인하세요.
@@ -763,7 +763,8 @@ POST /runs             → {"message": "…", "files": ["<file_id>", …]}
 - 201 응답은 `file_id`, `name`, `media_type`, `size`, `expires_at`입니다. 사진은 서버가 방향을 맞추고 줄여 저장하므로 `media_type`과 `size`가 보낸 값과 다를 수 있습니다.
 - 응답을 받지 못했거나 503이면 같은 `X-File-Id`와 같은 내용으로 다시 보냅니다. 이미 저장한 파일이면 다시 저장하지 않고 그 파일의 정보를 돌려줍니다.
 - 메시지로 보내지 않은 파일은 60분 뒤 지웁니다. 사용자가 첨부를 취소하면 앱이 `DELETE /runs/files/{file_id}`로 먼저 지웁니다. 지우면 204, 이미 없으면 404입니다.
-- `POST /runs`의 `files`에는 올린 ID를 중복 없이 1~5개 넣습니다. `message`는 그대로 필수입니다. 글 없이 첨부만 보내면 앱이 `첨부한 파일을 봐 주세요.`를 넣고, 서버는 이 문장과 답장할 때 앱이 앞에 붙인 Hearts의 말을 사용자의 말로 저장하지 않습니다.
+- `POST /runs`의 `files`에는 올린 ID를 중복 없이 1~5개 넣습니다. `message`는 그대로 필수입니다. 글 없이 첨부만 보내면 앱이 `첨부한 파일을 봐 주세요.`를 넣고, 서버는 이 문장과 답장할 때 앱이 앞에 붙인 Iris의 말을 사용자의 말로 저장하지 않습니다.
+- 앱이 붙이는 답장 인용은 `Iris의 이전 메시지` 한 줄, `> `로 시작하는 한 줄, 빈 줄 순서입니다. 기존 앱의 `Hearts의 이전 메시지`도 같은 형식으로 처리합니다. 기기가 붙인 선호가 앞에 올 수 있습니다. 인용이 섞인 답장은 승인으로 처리하지 않습니다.
 - 파일이 하나라도 없거나 기한이 지났으면 404이고 실행을 만들지 않습니다. `mobile`이나 `voice: true`와 함께 보내거나 OpenAI 모드가 아니면 422입니다. 같은 `request_id`로 다시 보낼 때 `files`가 다르면 409입니다. 답변, SSE, 승인 카드와 추가 질문의 형식은 그대로입니다.
 
 | 파일 | 받는 한도 | 모델에 보내는 내용 |
@@ -873,7 +874,7 @@ Android는 `POST /api/runs/shopping-step`으로 사용자 요청과 현재 화�
 - `scroll`의 `direction`은 `can_scroll` 중 하나입니다. `open`은 `visits_left`가 남았을 때 `candidate` 한 개의 순번을 `rows`로 보냅니다.
 - `compare`는 `ml`을 아는 서로 다른 상품 2~3개의 순번을, `add`는 `[1]`을 `rows`로 보냅니다. 검색 결과에 조건을 만족하는 상품이 두 개 이상이면 상세를 열지 않고 `candidate`도 바로 비교하도록 모델에 지시합니다.
 - `compare`의 순서가 화면에 보여 줄 순서입니다. 첫 행은 용량을 아는 모든 상품 중 단가가 가장 낮은 상품이어야 합니다. 이후 단가가 낮은 순으로 나열하고 동률이면 순서를 정하지 않습니다. 순서가 틀리면 서버나 앱이 고쳐 쓰지 않고 거절합니다.
-- `add`는 사용자의 승인을 대신하지 않습니다. 기기는 사용자가 특정 상품을 승인한 뒤에만 `approved`를 보내고, `add`를 받은 뒤에도 [담기 직전 확인](https://github.com/Hearts-Team/hearts-client/blob/dev/docs/mobile-use.md#android-쓱닷컴-장바구니)을 통과해야 한 번 누릅니다.
+- `add`는 사용자의 승인을 대신하지 않습니다. 기기는 사용자가 특정 상품을 승인한 뒤에만 `approved`를 보내고, `add`를 받은 뒤에도 [담기 직전 확인](https://github.com/Hearts-Team/Iris-Client/blob/dev/docs/mobile-use.md#android-쓱닷컴-장바구니)을 통과해야 한 번 누릅니다.
 - 요청 형식이 틀리면 422, 모델이 실패하거나 허용되지 않은 행동을 고르면 503입니다. 오류 응답과 로그에 요청 내용을 넣지 않습니다. 인증과 한도 오류는 `mobile-route`와 같습니다.
 - 오류, 거절이나 잘못된 응답을 받으면 앱이 같은 관측으로 한 번만 더 묻고, 다시 실패하면 멈춥니다. 앱이 정해진 순서로 대신 고르거나 담지 않습니다. 주문과 결제는 하지 않습니다.
 

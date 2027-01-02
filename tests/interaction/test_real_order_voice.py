@@ -127,7 +127,7 @@ class Peer:
 
 @pytest.fixture
 def call(monkeypatch):
-    """peers의 순서는 연결 순서인 Hearts, 상대 AI다."""
+    """peers의 순서는 연결 순서인 Iris, 상대 AI다."""
     monkeypatch.setattr(voice, "_used", False)
 
     def start(peers, on_audio):
@@ -171,6 +171,8 @@ def test_only_pcm_crosses_and_both_sides_answer_what_they_heard(call):
 
     # 상대만 아는 값은 지시문에도, 글로 보낸 이벤트에도 없다.
     given = hearts.session["instructions"]
+    assert "Iris" in given and "Iris" in result.summary
+    assert "Hearts" not in given + result.summary
     assert not any(word in given for word in (*voice.TOPICS, *voice.DAYS, *voice.PACKS))
     assert not any(word in ai.session["instructions"] for word in voice.PARTS)
     for peer in (hearts, ai):

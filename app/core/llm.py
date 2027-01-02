@@ -153,6 +153,6 @@ def create_bedrock_model(
             f"provide-client-params.bedrock-runtime.{operation}", set_project
         )
     model.client.meta.events.register_last(
-        "before-send", check_bedrock_send, unique_id="hearts-model-send"
+        "before-send", check_bedrock_send, unique_id="iris-model-send"
     )
     return model

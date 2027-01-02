@@ -155,6 +155,8 @@ def test_qa_stream_never_forwards_mic_or_executes_delegation(app, engine, transp
     (feedback,) = transport.sent
     assert feedback["type"] == "session.commentary.append"
     assert feedback["delegation_id"] == "trial"
+    for text in (sent["session"]["instructions"], feedback["content"]):
+        assert "Iris" in text and "Hearts" not in text
     assert "시작하지 않았습니다" in feedback["content"]
 
 

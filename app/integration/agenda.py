@@ -1,4 +1,4 @@
-"""Hearts 개인 일정 원본. 기존 Runtime PostgreSQL에 항목별로 버전을 비교해 저장한다."""
+"""Iris 개인 일정 원본. 기존 Runtime PostgreSQL에 항목별로 버전을 비교해 저장한다."""
 
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager, nullcontext

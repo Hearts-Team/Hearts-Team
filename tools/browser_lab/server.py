@@ -144,7 +144,7 @@ def use_arms() -> None:
     agent.site_guide = lambda url, goal: site_guide(url, goal) if ARM["guide"] else None
 
 
-PAGE = """<!doctype html><html lang=ko><meta charset=utf-8><title>Hearts 브라우저 워커</title>
+PAGE = """<!doctype html><html lang=ko><meta charset=utf-8><title>Iris 브라우저 워커</title>
 <style>body{margin:0;background:#17181b;color:#e8e8ea;font:15px/1.6 system-ui;word-break:keep-all;
 overflow-wrap:break-word}main{display:grid;grid-template-columns:minmax(0,2fr) minmax(300px,1fr);
 gap:20px;padding:20px}img{width:100%;border-radius:8px;background:#26282d;min-height:200px}

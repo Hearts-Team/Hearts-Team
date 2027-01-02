@@ -1,14 +1,14 @@
 ---
-scope: Development in Hearts-Team. These instructions do not run inside Hearts.
+scope: Development in Hearts-Team. These instructions do not run inside Iris.
 authority: The user coordinates the work. Code and active registrations determine current behavior.
 decided: 2026-12-31
 ---
 
-# Develop Hearts
+# Develop Iris
 
-- Start with the user's outcome and forbidden effects. Follow the task across modules, services, and [clients](https://github.com/Hearts-Team/hearts-client/tree/dev). Module boundaries do not assign people.
-- Before planning a feature, investigating behavior, verifying E2E, or writing a Skill or Playbook for Hearts, read [hearts-task](.agents/skills/hearts-task/SKILL.md). Inspect existing capabilities and evidence first. For a small unrelated edit, use the nearest check only.
-- Hearts must observe, choose, act, and check the result. Keep validation, permissions, and approvals. Never script the expected route or act in place of Hearts.
+- Start with the user's outcome and forbidden effects. Follow the task across modules, services, and [clients](https://github.com/Hearts-Team/Iris-Client/tree/dev). Module boundaries do not assign people.
+- Before planning a feature, investigating behavior, verifying E2E, or writing a Skill or Playbook for Iris, read [iris-task](.agents/skills/iris-task/SKILL.md). Inspect existing capabilities and evidence first. For a small unrelated edit, use the nearest check only.
+- Iris must observe, choose, act, and check the result. Keep validation, permissions, and approvals. Never script the expected route or act in place of Iris.
 - Within approval, run the actual service path, watch the same execution with the teammate, correct the cause, and retry. Do not ask the teammate to run routine retries or relay results. Logs, fixtures, and Replay cannot prove live behavior. Report missing observations and blockers.
 - On delegation or resume, pass on or recover the goal, forbidden effects, permissions, relevant paths, revisions, evidence, and next unverified step. Give workers this file and the applicable procedure. Check their results yourself. Do not inherit approval from another task.
 

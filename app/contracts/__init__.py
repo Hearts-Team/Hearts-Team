@@ -1,4 +1,4 @@
-"""Hearts 모듈 사이에 전달하는 공통 데이터 모델."""
+"""Iris 모듈 사이에 전달하는 공통 데이터 모델."""
 
 from .action import Action
 from .agent_event import AgentEvent, AgentEventType
