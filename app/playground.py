@@ -61,8 +61,8 @@ from app.core.server_logging import protect_server_logs
 from app.dashboard_accounts import install_accounts
 from app.developer_openapi import SCHEMA_PATH, developer_schema
 from app.developer_openapi import Config as ServerConfig
-from app.integration import gmail_connection, gmail_mail, google_login, social_login
-from app.integration.connectors import kakao_local, schedule
+from app.integration import gmail_connection, gmail_mail, google_login, parcels, social_login
+from app.integration.connectors import kakao_local, schedule, sweettracker
 from app.integration.connectors import search as search_provider
 from app.integration.connectors.kat import RESULT_PATH, KatClient, KatSettings
 from app.interaction import (
@@ -207,6 +207,7 @@ def install_playground(
     app.state.shared = shared
     settings = KatSettings.from_env()
     app.state.phone = phone.PhoneService(KatClient(settings)) if settings else None
+    app.state.parcels = parcels.Parcels()
     if settings and settings.result_url:
         app.post(RESULT_PATH, include_in_schema=False)(app.state.phone.receive)
     trusted = shared_access() if shared else None
@@ -630,6 +631,7 @@ def install_playground(
             and request.state.scope.account_id is None,
             "continues_runs": True,
             "location_requests": kakao_local.enabled(),
+            "parcel_tracking": sweettracker.enabled(),
             "user_id": request.state.scope.user_id,
             "ai_consent": request.state.ai_consent,
             "shared": shared,
@@ -678,6 +680,7 @@ def install_playground(
     endpoints.include_router(memory_router)
     endpoints.include_router(proposal_router)
     endpoints.include_router(file_api.router)
+    endpoints.include_router(parcels.router)
     endpoints.include_router(router)
 
     # 두 경로가 동일한 실행 개수 제한과 종료 처리를 공유한다.

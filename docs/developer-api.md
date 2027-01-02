@@ -233,6 +233,7 @@ OpenAI와 Bedrock 모드에서는 [자막과 Eleven v4 음성](interfaces.md#음
 공용 모드와 HTTPS 프록시를 먼저 구성한다. 기존 프록시는 [실행 경로 설정](development.md#실행-경로-설정)에 따라
 웹·관리자·개발자 API의 세 `runs` 그룹을 한 번만 설정한다. 이후 하위 동작은 FastAPI에 등록한다.
 위젯을 연결할 때는 [Nginx 예시](../deploy/playground.nginx.conf.example)의 `/api/` 그룹에 추가한 위젯 경로도 호스트에 반영한다.
+[택배 조회](interfaces.md#택배-배송-조회)를 켤 때는 같은 그룹의 `parcels/lookup`을 먼저 반영한다. 빠지면 Nginx가 404로 답해 앱이 기록 없는 운송장으로 표시한다.
 관리자 계정과 DB 설정을 넣기 전까지는 웹 관리가 꺼져 있다.
 키 기능을 켜기 위해 서버의 DB 관리자 비밀번호를 API에 전달하지 않는다.
 
