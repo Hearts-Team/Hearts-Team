@@ -1699,6 +1699,8 @@ class Run:
                 result.message, self.search
             )
             result = result.model_copy(update={"message": message})
+        elif self.voice_character is None and result.status == TaskStatus.COMPLETED:
+            result = result.model_copy(update={"message": web_search.without_marks(result.message)})
         if self.check is None and result.status != TaskStatus.COMPLETED:
             notice = conversation.retry_notice(self.memory_note, self.memory_plan)
             result = result.model_copy(update={"message": result.message + notice})

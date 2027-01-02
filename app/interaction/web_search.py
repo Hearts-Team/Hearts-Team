@@ -105,6 +105,23 @@ def _plain_message(text: str) -> str:
     return "\n".join(lines).strip()
 
 
+_FENCE = re.compile(r"\s*(?:\x60{3}|~{3})")
+_BOLD = re.compile(r"(?<![\w*])\*\*(?=[^\s*])(.+?)(?<=[^\s*])\*\*(?!\*)")
+_HEADING = re.compile(r"^ {0,3}#{1,6} +(?=\S)")
+
+
+def without_marks(text: str) -> str:
+    """앱은 마크다운을 그리지 않는다. 굵게와 제목 기호만 지우고 코드 블록과 나머지는 그대로 둔다."""
+    lines, code = [], False
+    for line in text.split("\n"):
+        if _FENCE.match(line):
+            code = not code
+        elif not code:
+            line = _BOLD.sub(r"\1", _HEADING.sub("", line))
+        lines.append(line)
+    return "\n".join(lines)
+
+
 def resolve_answer(raw: str, preview: SearchPreview) -> tuple[str, list[SearchSource], str | None]:
     """Validate the last model turn locally. Never retry a formatting error with an LLM."""
     text = raw.strip()

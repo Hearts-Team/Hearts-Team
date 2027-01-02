@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
@@ -22,6 +23,7 @@ from app.contracts.widget import (
     WidgetNotFound,
     WidgetUnavailable,
 )
+from app.integration.connectors.widget_calendar import Appointment
 from app.integration.widget_store import NAMESPACE, load_record, owner_key, save_record
 from app.interaction.widget_provider import HeartsWidgets
 from app.interaction.widgets import Widgets, collection, snapshot
@@ -438,3 +440,15 @@ def test_overnight_google_read_does_not_publish_previous_day():
             assert [item.title for item in latest.candidates] == ["2030-04-13"]
 
     asyncio.run(scenario())
+
+
+def test_an_event_over_several_days_shows_its_dates():
+    zone = ZoneInfo("Asia/Seoul")
+    start = datetime(2026, 9, 9, 9, tzinfo=zone)
+
+    def label(end):
+        event = Appointment("id", "1", "워크숍", "", start, end, all_day=False)
+        return event.candidate(start + timedelta(days=1)).subtitle
+
+    assert label(start.replace(hour=18)) == "09:00–18:00"
+    assert label(start + timedelta(days=2)) == "09/09 09:00–09/11 09:00"

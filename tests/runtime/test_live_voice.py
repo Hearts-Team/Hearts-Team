@@ -183,6 +183,55 @@ def test_missing_final_usage_blocks_reconnection(app, engine, transport):
     assert len(transport.requests) == 1
 
 
+@pytest.mark.parametrize("step", ["create", "attach"])
+def test_failure_before_the_answer_only_charges_the_setup(
+    app, engine, transport, monkeypatch, step
+):
+    async def fail(*args, **kwargs):
+        raise httpx2.ConnectError("offline") if step == "create" else TimeoutError
+
+    with TestClient(app, headers={"X-API-Key": issue(engine, "trial").api_key}) as client:
+        with monkeypatch.context() as patch:
+            if step == "create":
+                patch.setattr(httpx2.AsyncClient, "send", fail)
+            else:
+                patch.setattr(AsyncSidebandConnectionManager, "_connect_ws", fail)
+            result = client.post(live_voice.PATH, json=offer())
+            assert json.loads(result.text) == {"type": "end", "reason": "error"}
+        transport.emit("session.started")
+        transport.emit("session.closed", reason="remote_hangup", usage={"seconds": 20})
+        assert '"answer"' in client.post(live_voice.PATH, json=offer()).text
+
+
+def test_leaving_while_connecting_does_not_block_the_day(tmp_path, transport, monkeypatch):
+    async def scenario():
+        clock = LiveTime(tmp_path / "time.sqlite", uuid4(), uuid4())
+        now = datetime.now(KST).replace(hour=8)
+        duration = clock.reserve(now)
+        waiting = asyncio.Event()
+
+        async def create(client, request, **kwargs):
+            waiting.set()
+            await asyncio.Future()
+
+        monkeypatch.setattr(httpx2.AsyncClient, "send", create)
+        response = live_voice.LiveStream(
+            live_voice.Offer(**offer()), clock, duration, "offline-only"
+        )
+
+        async def send(event):
+            pass
+
+        task = asyncio.create_task(response.stream_response(send))
+        await asyncio.wait_for(waiting.wait(), 2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert LiveTime(clock.path, clock.owner, uuid4()).reserve(now) == DAILY_SECONDS - 15
+
+    asyncio.run(scenario())
+
+
 def test_stop_is_a_whole_utterance_and_closes_the_provider(app, engine, transport, monkeypatch):
     ticks = iter([0, 0, 0, 0.1, 0.2, 0.3, 0.4, 1.4, 2.4])
     start = live_voice.monotonic()
