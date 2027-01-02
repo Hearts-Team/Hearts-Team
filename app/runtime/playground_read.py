@@ -8,6 +8,7 @@ from app.integration.connectors import schedule
 from app.interaction.computer_use import transport
 from app.memory import conversation
 
+from .browser_session import managed_browser
 from .checkpoint import RuntimeStore, Storage
 from .read_loop import run_read_request
 from .read_tools import CalendarDays, PublicDocument, ReadTools
@@ -68,16 +69,24 @@ class PlaygroundRead:
         if self.task.scope == scope:
             self._version += 1
 
-    async def run(self, model, trace, routes, progress):
+    async def run(self, model, trace, routes, progress, *, browser_turn=None):
         # 추가 질문은 같은 계획을 재개한다. 답변을 기다리는 동안에도 근거 변경을 놓치지 않는다.
         self._progress = progress
         self._listeners.append(self._changed)
+        tools = self.catalog.tools
+        if browser_turn:
+            tools = [
+                managed_browser(spec, *browser_turn, trace)
+                if spec.tool.name == "browser_use"
+                else spec
+                for spec in tools
+            ]
         return await run_read_request(
             self.task,
             model,
             trace=trace,
             routes=routes,
-            tools=self.catalog.tools,
+            tools=tools,
             options=self.catalog.options,
             coverage=self.catalog.coverage,
         )

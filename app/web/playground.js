@@ -5,6 +5,7 @@ const input = $("#question");
 const mode = $("#mode");
 const defaultRuntime = $("#defaultRuntime");
 const queueRuntime = $("#queueRuntime");
+const browserRoute = $("#browserRoute");
 const llmGateway = $("#llmGateway");
 const hybridGateway = $("#llmGateway option[value=hybrid]");
 const readLoop = $("#readLoop");
@@ -149,6 +150,13 @@ function showHint(error = "") {
   hint.textContent = error || (mode.value === "mock" ? defaultHint : modelHint());
 }
 
+function browserUnavailable() {
+  if (!queueRuntime.checked || !config?.browser_sessions) return "7a와 공개 브라우저 설정 필요";
+  if (readLoop.checked) return "기존 또는 7c 실제 조회 선택";
+  if (mode.value === "mock" || !selectedModel()) return "OpenAI 또는 Bedrock 선택";
+  return "";
+}
+
 function updateControls() {
   mode.disabled = busy;
   const unavailable = toolsUnavailable();
@@ -158,6 +166,15 @@ function updateControls() {
   const queueReady = config?.runtime_7a === true;
   defaultRuntime.disabled = busy || phoneActive;
   queueRuntime.disabled = busy || phoneActive || !queueReady;
+  $("#browserOptions").hidden = !queueRuntime.checked;
+  const browserReason = browserUnavailable();
+  browserRoute.disabled = busy || phoneActive || !!browserReason;
+  browserRoute.title = browserReason || "모델이 공개 웹 탐색을 요청할 때 사용하는 경로입니다.";
+  browserRoute.options[0].textContent = browserReason || "기존";
+  // 접수 여부가 불명인 동안 설정 갱신만으로 기존 브라우저에 새 요청을 보내지 않는다.
+  const pendingBrowser = current?.retryStart?.browser_route && queueRuntime.checked
+    && !readLoop.checked && mode.value === current.retryStart.mode;
+  if (!busy && browserReason && !pendingBrowser) browserRoute.value = "";
   queueRuntime.title = queueReady ? "" : "7a를 사용하려면 서버에 PostgreSQL 설정이 필요합니다.";
   const gatewayReady = mode.value === "openai" && !!config?.openai_model;
   llmGateway.disabled = busy || phoneActive || !gatewayReady;
@@ -1744,15 +1761,18 @@ async function start(message) {
   // 접수 응답이 끊긴 뒤 사용자가 같은 요청을 다시 보낼 때만 ID를 유지한다.
   const retry = current?.retryStart;
   const runtime = queueRuntime.checked ? "7a" : undefined;
+  const browser = browserRoute.value || undefined;
+  if (browser && browserUnavailable()) return showHint(browserUnavailable());
   const gateway = (mode.value === "openai" && llmGateway.value) || undefined;
   const loop = $("input[name=loop]:checked").value;
   const body = retry?.message === message && retry.mode === mode.value && current.loop === loop
-    && retry.runtime === runtime && retry.llm_gateway === gateway
+    && retry.runtime === runtime && retry.llm_gateway === gateway && retry.browser_route === browser
     ? retry : {
       message, mode:mode.value, runtime,
       request_id:(runtime || gateway || toolsLoop.checked) ? requiredRequestId() : crypto.randomUUID?.(),
       previous_run_id:defaultLoop.checked ? answered : undefined,
       llm_gateway:gateway,
+      browser_route:browser,
       agent_loop:toolsLoop.checked || ((runtime || gateway) && readLoop.checked) ? loop : undefined,
     };
   const run = beginRun(message);
@@ -3003,6 +3023,7 @@ async function restoreRun(id) {
   if (busy || phoneActive) return;
   mode.value = state.mode;
   llmGateway.value = state.llm_gateway ?? "";
+  browserRoute.value = state.browser_route ?? "";
   (state.runtime === "7a" ? queueRuntime : defaultRuntime).checked = true;
   const loop = state.agent_loop === "7c-tools" ? toolsLoop : state.agent_loop === "7c" ? readLoop : defaultLoop;
   loop.checked = true;

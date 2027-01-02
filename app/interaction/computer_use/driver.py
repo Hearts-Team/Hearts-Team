@@ -115,6 +115,7 @@ class BrowserDriver:
         self.evidence = Evidence()
         self.reader = None
         self.writer = None
+        self.session = None
         self.queued = False
         self.failed_link = None
         self.pending_link_error = False
@@ -210,13 +211,24 @@ class BrowserDriver:
                 current=lambda: self.page,
             )
 
+    def _queue(self, state):
+        self.queued = state == "waiting"
+        self.timings.queue(self.queued)
+        self.report(
+            "브라우저 순서를 기다리고 있어요" if self.queued else "브라우저를 열고 있어요",
+            None,
+            None,
+        )
+
     async def act_one(self) -> None:
         """Send exactly one action. Queue notices are not additional commands."""
         prepared, self._prepared = self._prepared, None
         if prepared is None:
             raise StopBrowsing("stale")
         try:
-            if self.writer is None:
+            if self.session is not None:
+                await self.session.ready(self.directory, self._queue)
+            elif self.writer is None:
                 self.reader, self.writer = await asyncio.open_unix_connection(
                     self.directory / "worker.sock", limit=MAX_MESSAGE
                 )
@@ -225,24 +237,21 @@ class BrowserDriver:
                 raise StopBrowsing("stale")
             self.timings.steps += 1
             self.evidence.before(self.action["action"], self.url)
-            self.writer.write(json.dumps(self.action, ensure_ascii=False).encode() + b"\n")
+            if self.session is not None:
+                self.session.send(self.action)
+            else:
+                self.writer.write(json.dumps(self.action, ensure_ascii=False).encode() + b"\n")
             op = self.action["action"]
             self._record("sent", op=op, by=self._chosen_by, index=self.action.get("index"))
-            await self.writer.drain()
-            while True:
-                response = json.loads(await self.reader.readline())
-                if "queue" not in response:
-                    self.timings.record(response)
-                    self._observe_worker(op, response)
-                    self.response = response
-                    return
-                self.queued = response["queue"] == "waiting"
-                self.timings.queue(self.queued)
-                self.report(
-                    "브라우저 순서를 기다리고 있어요" if self.queued else "브라우저를 열고 있어요",
-                    None,
-                    None,
-                )
+            if self.session is not None:
+                response = await self.session.observe()
+            else:
+                await self.writer.drain()
+                while "queue" in (response := json.loads(await self.reader.readline())):
+                    self._queue(response["queue"])
+            self.timings.record(response)
+            self._observe_worker(op, response)
+            self.response = response
         except (OSError, EOFError, json.JSONDecodeError):
             raise StopBrowsing("worker_unavailable") from None
 
@@ -301,6 +310,8 @@ class BrowserDriver:
         return finished
 
     async def finish(self, reason: str | None) -> tuple[str, ToolOutcome]:
+        if self.session is not None:
+            await self.session.finish()
         if reason == "timeout" and self.queued:
             reason = "worker_busy"
         if reason is None and self.pending_link_error:
@@ -324,6 +335,8 @@ class BrowserDriver:
         elif reason not in (None, "cancelled") and reason not in REASONS:
             reason = "unknown"
         self._record("stopped", by="server", reason=reason)
+        if self.session is not None:
+            await self.session.close()
         if self.writer:
             self.writer.close()
             with suppress(OSError):

@@ -23,6 +23,20 @@ class Lookup(Record):
     deadline: AwareDatetime
 
 
+class BrowserOpen(Record):
+    """공개 브라우저 한 호출. 주소·화면·모델 입력은 명령에 넣지 않는다."""
+
+    role: Literal["browser"]
+    branch_id: UUID
+    deadline: AwareDatetime
+
+
+class BrowserClosed(Record):
+    receipt_id: UUID
+    cleaned: UUID
+    steps: Version
+
+
 class Command(Record):
     key: FeatureKey
     ticket: Ticket
@@ -32,7 +46,7 @@ class Command(Record):
     goal_version: Version
     handler: str
     producer: Producer
-    request: Lookup | ModelPause
+    request: Lookup | ModelPause | BrowserOpen
 
     @property
     def deadline(self):
@@ -66,7 +80,7 @@ class Choice(Record):
     supporting: tuple[Version, ...]
 
 
-type Result = ReadResult | Choice
+type Result = ReadResult | Choice | BrowserClosed
 
 
 class Status(Record):
@@ -82,6 +96,8 @@ class Status(Record):
 
 
 def _registered(spec, request):
+    if isinstance(request, BrowserOpen):
+        return spec.browser
     return spec.feature_read if isinstance(request, Lookup) else spec.memory_select
 
 
@@ -91,6 +107,9 @@ def _authorize(spec, cmd, result=None):
 
     req = cmd.request
     require("input", cmd.input_id)
+    if isinstance(req, BrowserOpen):
+        # 별도 자료를 읽는 대신 등록된 서비스가 원 턴과 호출 순번을 대조한다.
+        return
     require("proof", req.input_guard_id)
     if isinstance(req, ModelPause):
         require("checkpoint", req.checkpoint_id)
@@ -168,7 +187,8 @@ def recheck(spec, work, run):
         ):
             raise Rejected(403, "FORBIDDEN")
         if cmd.ticket == work.ticket:
-            if not item["valid"]:
+            # 기한 내 종료 증거까지 소비한 뒤에는 같은 턴의 후속 판단을 막지 않는다.
+            if not item["valid"] and not isinstance(cmd.request, BrowserOpen):
                 raise Rejected(403, "FORBIDDEN")
         elif (
             not binding
@@ -196,7 +216,7 @@ async def _time(cur, cmd, run=None, row=None):
         raise Rejected(409, "EXPIRED")
 
 
-async def prepare(queue, ticket, command_id, request: Lookup | ModelPause):
+async def prepare(queue, ticket, command_id, request: Lookup | ModelPause | BrowserOpen):
     """먼저 발신함을 커밋한다. 같은 ID의 재접수는 전송권을 얻지 않는다."""
     async with queue._request("FEATURE_UNCONFIRMED") as cur:
         run, row, spec, work, producer = await _active(queue, cur, ticket)
@@ -265,11 +285,16 @@ async def prepare(queue, ticket, command_id, request: Lookup | ModelPause):
 
 
 async def submit(queue, ticket, command_id, request):
+    if isinstance(request, BrowserOpen):
+        # 세션은 단계마다 원 영수증을 확인하고 실제 종료 뒤에만 결과를 보낸다.
+        raise Rejected(403, "FORBIDDEN")
     service, cmd, fresh = await prepare(queue, ticket, command_id, request)
+    if service.execute is None:
+        raise Rejected(403, "FORBIDDEN")
     if fresh:
         receipt = await service.accept(queue, cmd.scope, cmd)
         if await service.start(queue, cmd.scope, cmd, receipt):
-            await service._confirm_start(queue, cmd, receipt)
+            await service.confirm_start(queue, cmd, receipt)
             # 외부 대기 중 큐의 잠금이나 연결을 보유하지 않는다.
             try:
                 result = await service.execute(cmd, receipt)
@@ -302,7 +327,7 @@ class Service:
     generation: int
     allowed: Callable[[Command], bool]
     may_stop: Callable[[Command], bool]
-    execute: Callable[[Command, UUID], Awaitable[Result | None]]
+    execute: Callable[[Command, UUID], Awaitable[Result | None]] | None
 
     def require(self, cmd):
         if (cmd.key.service_id, cmd.key.route_generation) != (self.service_id, self.generation):
@@ -311,6 +336,10 @@ class Service:
             raise Rejected(403, "FORBIDDEN")
 
     def validate(self, cmd, receipt, result):
+        if isinstance(cmd.request, BrowserOpen):
+            if not isinstance(result, BrowserClosed) or result.receipt_id != receipt:
+                raise Rejected(403, "FORBIDDEN")
+            return
         if not isinstance(result, ReadResult) or cmd.call:
             raise Rejected(403, "FORBIDDEN")
 
@@ -418,7 +447,7 @@ class Service:
             )
             return bool(cur.rowcount)
 
-    async def _confirm_start(self, queue, cmd, receipt):
+    async def confirm_start(self, queue, cmd, receipt):
         # 최초 시작 커밋의 응답 대기 중 취소·기한 경과·회수가 일어날 수 있다.
         async with queue._request("FEATURE_UNCONFIRMED") as cur:
             _, row, _, _ = await self._load(
@@ -560,7 +589,14 @@ class Service:
         if row["cancelled"] or row["conflicted"] or not row["used_at"] or not row["started_at"]:
             raise Rejected(403, "FORBIDDEN")
         try:
-            result = (Choice if cmd.call else ReadResult).model_validate(row["result"])
+            kind = (
+                BrowserClosed
+                if isinstance(cmd.request, BrowserOpen)
+                else Choice
+                if cmd.call
+                else ReadResult
+            )
+            result = kind.model_validate(row["result"])
         except ValidationError:
             raise Rejected(403, "FORBIDDEN") from None
         self.validate(cmd, row["receipt_id"], result)

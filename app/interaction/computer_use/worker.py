@@ -11,6 +11,7 @@ from functools import partial
 from pathlib import Path
 from time import monotonic
 from urllib.parse import parse_qsl, quote_plus, urlsplit
+from uuid import UUID, uuid4
 
 from playwright.async_api import BrowserContext, Page, Route, async_playwright
 from playwright.async_api import Error as PlaywrightError
@@ -814,35 +815,70 @@ async def session_context(browser, first: dict, store):
         yield context
 
 
-async def operate(context: BrowserContext, reader, writer, line: bytes, *, started=None):
+def _error_code(exc, browser=None):
+    if isinstance(exc, StaleTarget):
+        return "stale"
+    if isinstance(exc, (PlaywrightTimeout, TimeoutError)):
+        return "navigation_timeout"
+    if isinstance(exc, ValueError):
+        return "invalid_action"
+    if not browser or not browser.is_connected():
+        return "browser_closed"
+    return "navigation_failed"
+
+
+async def operate(
+    context: BrowserContext, reader, writer, line: bytes, *, started=None, session_id=None
+):
     await context.route("**/*", guard)
     await context.route_web_socket("**/*", lambda ws: ws.close())
     page = await context.new_page()
     page.set_default_timeout(15_000)
-    session = Browser(page, public="scope" not in json.loads(line))
+    session = Browser(page, public=session_id is not None or "scope" not in json.loads(line))
     context.on("page", session.tabs.guard)
     setup = round((monotonic() - started) * 1000) if started is not None else 0
-    for _ in range(MAX_BROWSER_STEPS):
+    for seq in range(1, MAX_BROWSER_STEPS + 1):
         if not line:
             return
-        step = asyncio.create_task(session.step(json.loads(line)))
+        command = json.loads(line)
+        if session_id:
+            if command == {"close": session_id}:
+                return
+            if (
+                command.get("session") != session_id
+                or type(command.get("seq")) is not int
+                or command["seq"] != seq
+                or not isinstance(command.get("command"), dict)
+                or "scope" in command["command"]
+            ):
+                raise ValueError("invalid public session step")
+            command = command["command"]
+        step = asyncio.create_task(session.step(command))
         # A disconnect or cancellation releases Chromium even during a slow navigation.
         next_request = asyncio.create_task(reader.readline())
         try:
             await asyncio.wait([step, next_request], return_when=asyncio.FIRST_COMPLETED)
             if next_request.done():
                 return
-            snapshot = step.result()
+            try:
+                snapshot = step.result()
+            except Exception as exc:
+                if not session_id:
+                    raise
+                # 원 순번에 오류를 돌려주고 정상 종료와 동일하게 close를 기다린다.
+                snapshot = {"error": _error_code(exc, context.browser)}
             snapshot["timings_ms"] = (
                 {"setup": setup, **session.timings_ms}
                 if "error" not in snapshot
                 else {"setup": setup}
             )
             setup = 0
+            if session_id:
+                snapshot = {"session": session_id, "seq": seq, "observation": snapshot}
             writer.write(json.dumps(snapshot, ensure_ascii=False).encode() + b"\n")
             await writer.drain()
             line = await next_request
-            if line and json.loads(line) == {"action": "finish"}:
+            if not session_id and line and json.loads(line) == {"action": "finish"}:
                 return True
         finally:
             step.cancel()
@@ -880,31 +916,101 @@ class Chromium:
             self.browser = None
 
 
+@asynccontextmanager
+async def _slot(lock, reader, session_id):
+    if not session_id or not lock.locked():
+        async with lock:
+            yield True
+        return
+    # 선행 컨텍스트가 닫히기 전에 대기자가 취소해도 새 컨텍스트를 열지 않는다.
+    claim = asyncio.create_task(lock.acquire())
+    stop = asyncio.create_task(reader.readline())
+    try:
+        await asyncio.wait((claim, stop), return_when=asyncio.FIRST_COMPLETED)
+        if stop.done():
+            line = stop.result()
+            if line and json.loads(line) != {"close": session_id}:
+                raise ValueError("invalid queued session")
+            yield False
+            return
+        stop.cancel()
+        await asyncio.gather(stop, return_exceptions=True)
+        yield True
+    finally:
+        claim.cancel()
+        stop.cancel()
+        if claim.done() and not claim.cancelled() and claim.result():
+            lock.release()
+        await asyncio.gather(claim, stop, return_exceptions=True)
+
+
+async def _cleaned(writer, session_id, error=None):
+    frame = {"cleaned": session_id, "proof": str(uuid4())}
+    if error:
+        frame["error"] = error
+    writer.write(json.dumps(frame).encode() + b"\n")
+    await writer.drain()
+
+
 async def handle(reader, writer, *, engine: Chromium, store=None):
     try:
         async with asyncio.timeout(5):
             line = await reader.readline()
         if not line:
             return
+        first = json.loads(line)
+        session_id = first.get("session")
+        if "session" in first and (
+            store is not None
+            or not isinstance(session_id, str)
+            or str(UUID(session_id)) != session_id
+            or type(first.get("version")) is not int
+            or first != {"session": session_id, "version": 1}
+        ):
+            raise ValueError("invalid public session")
         queued = engine.lock.locked()
         if queued:
             writer.write(b'{"queue":"waiting"}\n')
             await writer.drain()
-        async with asyncio.timeout(130), engine.lock:
+        async with asyncio.timeout(130), _slot(engine.lock, reader, session_id) as acquired:
+            if not acquired:
+                await _cleaned(writer, session_id)
+                return
             if reader.at_eof():
                 return
             if queued:
                 writer.write(b'{"queue":"acquired"}\n')
                 await writer.drain()
-            first = json.loads(line)
             started = monotonic()
             browser = await engine.ready()
             try:
                 async with session_context(browser, first, store) as context:
-                    finished = await operate(context, reader, writer, line, started=started)
+                    if session_id:
+                        error = None
+                        try:
+                            writer.write(json.dumps({"ready": session_id}).encode() + b"\n")
+                            await writer.drain()
+                            line = await reader.readline()
+                            if line and json.loads(line) != {"close": session_id}:
+                                await operate(
+                                    context,
+                                    reader,
+                                    writer,
+                                    line,
+                                    started=started,
+                                    session_id=session_id,
+                                )
+                        except Exception as exc:
+                            error = _error_code(exc, browser)
+                        finished = False
+                    else:
+                        finished = await operate(context, reader, writer, line, started=started)
                     if "scope" in first and not finished:
                         raise ConnectionAbortedError("do not persist an interrupted task")
-                if finished:
+                if session_id:
+                    # Chromium의 컨텍스트 종료가 끝난 뒤에만 이 세션의 정리 증거를 보낸다.
+                    await _cleaned(writer, session_id, error)
+                elif finished:
                     writer.write(b'{"saved":true}\n')
                     await writer.drain()
             finally:
@@ -915,16 +1021,7 @@ async def handle(reader, writer, *, engine: Chromium, store=None):
         # Do not log navigation URLs or the contents of a browser error.
         print(f"browser stopped ({type(exc).__name__})", flush=True)
         with suppress(OSError):
-            if isinstance(exc, StaleTarget):
-                code = "stale"
-            elif isinstance(exc, (PlaywrightTimeout, TimeoutError)):
-                code = "navigation_timeout"
-            elif isinstance(exc, ValueError):
-                code = "invalid_action"
-            elif not engine.browser or not engine.browser.is_connected():
-                code = "browser_closed"
-            else:
-                code = "navigation_failed"
+            code = _error_code(exc, getattr(engine, "browser", None))
             writer.write(json.dumps({"error": code}).encode() + b"\n")
             await writer.drain()
     finally:

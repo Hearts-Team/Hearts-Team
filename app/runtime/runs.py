@@ -91,6 +91,7 @@ from app.runtime.steps import pending_calls
 from app.runtime.worker_turn import TurnLease, TurnSaver
 
 from . import chat_preferences, file_tools, planner
+from .browser_session import managed_browser
 from .check_end import build_closed_check, confirmed_close
 from .check_execution import (
     CheckExecution,
@@ -273,6 +274,9 @@ class RunView(BaseModel):
     decision_policy: SkipJsonSchema[Literal["7c"] | None] = Field(
         default=None, exclude_if=lambda v: v is None
     )
+    browser_route: SkipJsonSchema[Literal["14-8-1"] | None] = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     llm_gateway: SkipJsonSchema[GatewayPolicy | None] = Field(
         default=None, exclude_if=lambda v: v is None
     )
@@ -319,6 +323,7 @@ class RunRecord(BaseModel):
     worker_outcome: ToolOutcome | None = Field(default=None, exclude_if=lambda v: v is None)
     resume_input: UUID | None = Field(default=None, exclude_if=lambda v: v is None)
     decision_7c: bool = Field(default=False, strict=True, exclude_if=lambda v: not v)
+    browser_route: Literal["14-8-1"] | None = Field(default=None, exclude_if=lambda v: v is None)
     queued_previous: UUID | None = Field(default=None, exclude_if=lambda v: v is None)
     venues: VenueTools | None = Field(default=None, exclude_if=lambda v: v is None)
     task: Task
@@ -603,6 +608,7 @@ class Run:
         read_loop: bool = False,
         tool_read: "PlaygroundRead | None" = None,
         queued: bool = False,
+        browser_route: Literal["14-8-1"] | None = None,
         decision_7c: bool = False,
         gateway_routes: ModelRoutes | None = None,
         files: Sequence[UUID] = (),
@@ -629,6 +635,7 @@ class Run:
         self.read_loop = read_loop
         self.tool_read = tool_read
         self.queued = queued
+        self.browser_route = browser_route
         self.decision_7c = decision_7c
         self.request_id = request_id
         self.location = location
@@ -691,6 +698,7 @@ class Run:
         self.tool_read: PlaygroundRead | None = None
         self.recorder: Callable[..., None] | None = None
         self.queued = False
+        self.browser_route = None
         self.decision_7c = False
         self._turn_key: UUID | None = None
         self._incoming: _Incoming | None = None
@@ -859,7 +867,13 @@ class Run:
             raise ValueError("메모리 전용 조회는 복원할 수 없습니다.")
         if record.resume_input and (not record.worker_turn or record.waiting):
             raise ValueError("잘못된 7a 후속 접수입니다.")
-        if not record.worker_turn and (record.decision_7c or record.queued_previous):
+        if record.browser_route and (
+            record.mode == "mock" or record.task.scope.account_id is not None
+        ):
+            raise ValueError("공개 브라우저를 사용할 수 없는 실행입니다.")
+        if not record.worker_turn and (
+            record.decision_7c or record.queued_previous or record.browser_route
+        ):
             raise ValueError("원래 7a 턴을 확인할 수 없습니다.")
         if (record.worker_claim or record.worker_operation or record.worker_outcome) and (
             not record.worker_turn or record.waiting
@@ -874,6 +888,7 @@ class Run:
             ):
                 raise ValueError("잘못된 7a 큐 실행입니다.")
             run.queued = True
+            run.browser_route = record.browser_route
             run.decision_7c = record.decision_7c
             run._turn_key = record.worker_turn
             run._prior_id = record.queued_previous
@@ -1329,6 +1344,7 @@ class Run:
             )
         return RunView(
             runtime="7a" if self.queued else None,
+            browser_route=self.browser_route,
             decision_policy="7c" if self.decision_7c else None,
             llm_gateway=self.routes.llm_gateway if self.routes else None,
             agent_loop="7c-tools" if self.tool_read else "7c" if self.read_loop else None,
@@ -1511,7 +1527,11 @@ class Run:
                             self.id,
                             self.routes.llm_gateway,
                             queue_identity(
-                                self.task.goal, self.mode, self._prior_id, self.usage_key_id
+                                self.task.goal,
+                                self.mode,
+                                self._prior_id,
+                                self.usage_key_id,
+                                self.browser_route,
                             )
                             if self.queued
                             else None,
@@ -1575,6 +1595,7 @@ class Run:
             run_id=self.id,
             worker_turn=self._turn_key,
             decision_7c=self.decision_7c,
+            browser_route=self.browser_route,
             queued_previous=self._prior_id if self.queued else None,
             check=self.check,
             view_version=self.view_version,
@@ -1665,6 +1686,7 @@ class Run:
         self._saving_wait = False
         if self.tool_read:
             self.tool_read.close()
+        if self.tool_read or self.browser_route:
             # 활동 기록이 늦어져도 종료 결과와 함께 마지막 화면을 보내지 않는다.
             self.jpeg = None
         if self._pending_read is not None:
@@ -2169,11 +2191,12 @@ class Run:
                 )
         if self.mode != "mock" and transport.enabled():
             rules.append(web_search.BROWSER_RULES if search else WEB_RULES)
-            tools.append(
-                browser_spec(
-                    build_browser_model, self.task, self._browser_progress, transport.SOCKET_DIR
-                )
+            browser = browser_spec(
+                build_browser_model, self.task, self._browser_progress, transport.SOCKET_DIR
             )
+            if self.browser_route:
+                browser = managed_browser(browser, self.storage.turns, self.id, self.trace)
+            tools.append(browser)
         return tools, rules
 
     def _search_finished(self) -> bool:
@@ -2404,7 +2427,11 @@ class Run:
             if self.tool_read:
                 self.previews.register(list(self.tool_read.catalog.tools))
                 report = await self.tool_read.run(
-                    model, self.trace, self.routes, self._browser_progress
+                    model,
+                    self.trace,
+                    self.routes,
+                    self._browser_progress,
+                    browser_turn=(self.storage.turns, self.id) if self.browser_route else None,
                 )
             else:
                 report = await read_schedule(

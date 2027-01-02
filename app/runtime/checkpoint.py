@@ -197,14 +197,18 @@ async def _delete_expired_runs(conn: AsyncConnection) -> int:
     return removed
 
 
-type QueueIdentity = tuple[bytes, str, UUID | None, UUID | None]
+type QueueIdentity = tuple[bytes, str, UUID | None, UUID | None, str | None]
 
 
 def queue_identity(
-    message: str, mode: str, previous: UUID | None, key: UUID | None
+    message: str,
+    mode: str,
+    previous: UUID | None,
+    key: UUID | None,
+    browser_route: str | None = None,
 ) -> QueueIdentity:
     # 최초 저장과 재조회가 모두 미확정인 동안에만 메모리에 둔다. 본문은 복사하지 않는다.
-    return hashlib.sha256(message.encode()).digest(), mode, previous, key
+    return hashlib.sha256(message.encode()).digest(), mode, previous, key, browser_route
 
 
 @dataclass(frozen=True)
