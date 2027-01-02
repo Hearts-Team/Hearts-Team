@@ -26,6 +26,9 @@ _OD_PATHS = {
 }
 MAX_BYTES = 512 * 1024
 # 행안부 미용업 조회는 지역을 좁혀도 첫 응답에 10초 이상 걸릴 수 있다.
+EARTHQUAKES = "15000420"
+JEONSE_RATES = "15082033"
+AIR_QUALITY = "15156659"
 _TIMEOUTS = {"/1741000/beauty_salons_v2/info_v2": 16}
 # 식약처 e약은요와 복지 서비스의 여러 줄짜리 안내문은 중간에서 자르지 않는다.
 _LONG_TEXT = {
@@ -51,6 +54,10 @@ def approved_ids() -> set[str]:
     if not os.getenv("PUBLIC_DATA_SERVICE_KEY", "").strip():
         return set()
     return {s.strip() for s in os.getenv("PUBLIC_DATA_API_IDS", "").split(",") if s.strip()}
+
+
+def _today() -> datetime:
+    return datetime.now(timezone(timedelta(hours=9)))
 
 
 def _xml(raw: bytes) -> list[dict[str, str]]:
@@ -112,6 +119,9 @@ def _get(
         return _xml(raw)
     data = json.loads(raw)
     if isinstance(data, dict):
+        # 포털 자체의 오류는 200과 함께 다른 모양으로 온다. 빈 결과로 알리지 않는다.
+        if "OpenAPI_ServiceResponse" in data:
+            raise ProviderError("공공데이터포털 처리 오류")
         envelope = data.get("response", data)
         header = envelope.get("header") if isinstance(envelope, dict) else None
         if isinstance(header, dict) and "resultCode" in header:
@@ -163,9 +173,28 @@ def _prepare(item: dict, params: dict) -> partial:
             path = "/1613000/SuburbsBusInfo/GetSuberbsBusTrminlList"
         elif not route <= params.keys():
             raise ValueError("출발 및 도착 터미널 ID가 필요합니다")
+    if sid == EARTHQUAKES:
+        # 기관은 두 날짜를 모두 요구하고 최근 3일만 준다.
+        today = _today()
+        params.setdefault("fromTmFc", (today - timedelta(days=2)).strftime("%Y%m%d"))
+        params.setdefault("toTmFc", today.strftime("%Y%m%d"))
     if req.get("format") == "xml":
         return partial(_get, path, params, xml=True)
     return partial(_get, path, params)
+
+
+def _select(source_id: str, data):
+    """기관이 준 순서대로 앞의 5건만 읽으면 답이 틀리는 조회에서 쓸 항목을 먼저 고른다."""
+    body = data.get("body") if isinstance(data, dict) else None
+    items = body.get("items") if isinstance(body, dict) else None
+    if source_id not in (AIR_QUALITY, JEONSE_RATES) or not isinstance(items, list):
+        return data
+    if source_id == AIR_QUALITY:
+        # 이틀 치 측정값을 오래된 것부터 준다.
+        return max(items, key=lambda item: str(item.get("msrmtYmd") or ""), default=[])
+    # 취급하지 않는 은행은 금리를 0으로 보낸다.
+    rates = [(float(item.get("interest4_1") or 0), item) for item in items]
+    return [item for rate, item in sorted(rates, key=lambda x: x[0]) if rate > 0]
 
 
 def _rows(data, fields: dict, key: str):
@@ -214,7 +243,7 @@ async def lookup(item: dict, args: dict) -> tuple[str, ToolOutcome]:
     if source["id"] not in approved_ids():
         return failure
     if source["id"] == "15098541" and args.get("depPlandTime"):
-        today = datetime.now(timezone(timedelta(hours=9))).strftime("%Y%m%d")
+        today = _today().strftime("%Y%m%d")
         if args["depPlandTime"] != today:
             return "시외버스는 한국 시간 기준 당일 배차만 제공합니다.", ToolOutcome.UNKNOWN
     key = os.environ["PUBLIC_DATA_SERVICE_KEY"].strip()
@@ -245,7 +274,7 @@ async def lookup(item: dict, args: dict) -> tuple[str, ToolOutcome]:
             with attempt.response_wait():
                 async with asyncio.timeout(timeout + 2):
                     data = await asyncio.to_thread(request, attempt=attempt)
-            rows = _rows(data, item["output_fields"], key)
+            rows = _rows(_select(source["id"], data), item["output_fields"], key)
             attempt.empty = not rows
             if isinstance(data, dict) and "error" in data:
                 attempt.reason = "provider_error"

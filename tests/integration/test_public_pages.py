@@ -52,7 +52,9 @@ def test_only_paginated_gets_offer_optional_page():
             for key in req["defaults"]
             if key.lower() in {"pageno", "pageindex", "currentpage", "page"}
         ]
-        if req["method"] != "GET" or not pages:
+        # 전체를 한 번에 받아 정렬하는 도구는 페이지를 넘길 수 없다.
+        whole = req["defaults"].get("numOfRows") == "100"
+        if req["method"] != "GET" or not pages or whole:
             assert "page" not in schema["properties"]
             continue
         (key,) = pages

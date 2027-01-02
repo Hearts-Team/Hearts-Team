@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from datetime import datetime
 from threading import Barrier
 from unittest.mock import ANY, AsyncMock, Mock
 from urllib.parse import parse_qs, urlsplit
@@ -144,6 +145,7 @@ def test_transport_failure_and_unknown_response(configured):
         (200, b" " * (public_data.MAX_BYTES + 1)),
         (200, b"<xml>"),
         (200, b'{"response":{"header":{"resultCode":"30"}}}'),
+        (200, b'{"OpenAPI_ServiceResponse":{"cmmMsgHeader":{"returnReasonCode":"04"}}}'),
         (200, b"[]"),
     ],
 )
@@ -405,3 +407,45 @@ def test_intercity_bus_search_and_schedule_are_separate(configured, monkeypatch)
     for args in ({}, {"depTerminalId": "T1"}, {**trip, "terminalNm": "가상"}):
         assert asyncio.run(tool.ainvoke(call(tool.name, **args))).artifact == ToolOutcome.FAILED
     assert configured.call_count == 2
+
+
+def test_earthquakes_always_send_both_dates(configured, monkeypatch):
+    monkeypatch.setenv("PUBLIC_DATA_API_IDS", public_data.EARTHQUAKES)
+    tool = public_tools.spec("kr_earthquakes").tool
+    configured.return_value = {"body": {"items": [{"loc": "가상 해역", "mt": 2.1}]}}
+    result = asyncio.run(tool.ainvoke(call(tool.name)))
+    assert result.artifact == ToolOutcome.SUCCEEDED
+    sent = configured.call_args.args[1]
+    first, last = (datetime.strptime(sent[name], "%Y%m%d") for name in ("fromTmFc", "toTmFc"))
+    assert (last - first).days == 2
+    asyncio.run(tool.ainvoke(call(tool.name, fromTmFc="20270101")))
+    assert configured.call_args.args[1]["fromTmFc"] == "20270101"
+
+
+def test_loan_rates_name_the_bank_and_start_with_the_lowest(configured, monkeypatch):
+    monkeypatch.setenv("PUBLIC_DATA_API_IDS", public_data.JEONSE_RATES)
+    tool = public_tools.spec("kr_jeonse_rates").tool
+    banks = [("가상 미취급", "0"), ("가상 높은", "5.82"), ("가상 낮은", "4.5")]
+    configured.return_value = {
+        "body": {"items": [{"organId": name, "interest4_1": rate} for name, rate in banks]}
+    }
+    rows = json.loads(asyncio.run(tool.ainvoke(call(tool.name))).text)["rows"]
+    assert [(row["organId"], row["interest4_1"]) for row in rows] == [
+        ("가상 낮은", "4.5"),
+        ("가상 높은", "5.82"),
+    ]
+
+
+def test_air_quality_uses_the_latest_measurement_of_one_station(configured, monkeypatch):
+    monkeypatch.setenv("PUBLIC_DATA_API_IDS", public_data.AIR_QUALITY)
+    tool = public_tools.spec("kr_air_quality").tool
+    times = ["2027-01-01 01:00:00", "2027-01-02 12:00:00", "2027-01-02 11:00:00"]
+    configured.return_value = {
+        "body": {"items": [{"msrstnNm": "Gasang-gu", "msrmtYmd": t, "pmDnst": "14"} for t in times]}
+    }
+    result = asyncio.run(tool.ainvoke(call(tool.name, msrstnNm="Gasang-gu")))
+    assert [row["msrmtYmd"] for row in json.loads(result.text)["rows"]] == [times[1]]
+    assert configured.call_args.args[1]["numOfRows"] == "100"
+    # 측정소 없이는 전국의 가장 오래된 값이 온다.
+    with pytest.raises(ValidationError):
+        asyncio.run(tool.ainvoke(call(tool.name)))
