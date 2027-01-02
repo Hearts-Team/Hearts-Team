@@ -230,6 +230,8 @@ API 서버의 `.env`에서 `WEB_SEARCH_PROVIDER`로 대화 모델의 `web_search
 
 주변 장소 찾기는 `KAKAO_REST_API_KEY`를 넣으면 켜집니다. [카카오 디벨로퍼스](https://developers.kakao.com)에서 앱의 **카카오맵 > 사용 설정**을 켜고 REST API 키를 사용합니다. 무료 사용량은 개발자 계정에서 처음 활성화한 앱에만 제공됩니다. [앱과 주고받는 규격](docs/interfaces.md#주변-장소-찾기)
 
+모델의 지도 도구 선택 판단을 일상 문장 20건으로 로컬 점검하려면 [지도 판단 도구](tools/map_lab.py)를 실행합니다(`uv run --locked python -m tools.map_lab`). `OPENAI_API_KEY`로 실제 모델만 호출하므로 추론 요금이 발생하며, 장소 검색 결과와 기기 위치는 가상 데이터를 사용합니다.
+
 공용 서버에서는 `/opt/hearts/.env`에 이 키가 있으면 켜지고, 키를 지우고 다시 배포하면 꺼집니다. 켤 때는 아래 순서를 따릅니다.
 
 1. 호스트의 [진단 로그 전송기](docs/development.md#공용-서버의-진단-로그-전송)를 먼저 갱신합니다. 이전 전송기는 새 도구 이름을 모릅니다.
