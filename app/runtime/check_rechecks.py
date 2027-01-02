@@ -65,7 +65,7 @@ class CheckRechecks:
         self._due: dict[UUID, tuple[datetime, datetime]] = {}
         self._active: dict[UUID, asyncio.Task] = {}
         self._pending_reads = 0
-        self._sources: dict[UUID, tuple["ProposalKey", datetime]] = {}
+        self._sources: dict[UUID, tuple[ProposalKey, datetime]] = {}
         self._event = asyncio.Event()
         self._worker: asyncio.Task | None = None
         self._closed = False
