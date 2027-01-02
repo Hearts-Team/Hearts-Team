@@ -2934,6 +2934,13 @@ class Run:
                 tools=tools,
                 routes=self.routes,
                 decision_7c=self.decision_7c,
+                goal_check=(
+                    self.task.source == "user"
+                    and self.voice_character is None
+                    and self.check is None
+                    and not self.files
+                    and not any(self.previous_files)
+                ),
                 answer_rules=self._answer_rules if self.check is None else None,
                 choice_review=review_choice if self.venues and not self.chat_only else None,
                 wait_for_result=self._wait_for_result,
