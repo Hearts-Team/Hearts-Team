@@ -129,7 +129,7 @@ class MatchStore:
         ).fetchall()
         if any(row["key"] == str(request_id) for row in rows):
             raise HTTPException(409, "이미 처리한 대화예요.")
-        if len(rows) >= 3:
+        if len(rows) >= 15:
             raise HTTPException(429, "오늘 대화할 수 있는 시간을 다 썼어요.")
         await conn.execute(
             "INSERT INTO store(prefix,key,value,expires_at) VALUES(%s,%s,'{}',now()+interval '24 hours')",
