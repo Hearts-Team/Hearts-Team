@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from uuid import uuid4
 
@@ -33,10 +34,9 @@ def open_inbox(url):
         engine.dispose()
 
 
-@pytest.fixture(params=["sqlite", pytest.param("postgresql", marks=pytest.mark.proactivity_db)])
-def connect(request, tmp_path):
-    """부를 때마다 같은 DB에 새로 연결한다. PostgreSQL은 시험마다 스키마를 새로 만들고 지운다."""
-    if request.param == "sqlite":
+@contextmanager
+def _open_db(kind, request, tmp_path):
+    if kind == "sqlite":
         url, options, schema = f"sqlite:///{tmp_path / 'jobs.db'}", {}, None
     else:
         address = request.getfixturevalue("proactivity_url")
@@ -56,16 +56,36 @@ def connect(request, tmp_path):
             )
         return engines[-1]
 
-    if schema:
-        with _connect().begin() as conn:
-            conn.execute(sa.schema.CreateSchema(schema))
-    metadata.create_all(_connect())
-    yield _connect
-    if schema:
-        with engines[0].begin() as conn:
-            conn.execute(sa.schema.DropSchema(schema, cascade=True))
-    for engine in engines:
-        engine.dispose()
+    created_schema = False
+    try:
+        if schema:
+            with _connect().begin() as conn:
+                conn.execute(sa.schema.CreateSchema(schema))
+            created_schema = True
+        metadata.create_all(_connect())
+        yield _connect
+    finally:
+        try:
+            if created_schema and engines:
+                with engines[0].begin() as conn:
+                    conn.execute(sa.schema.DropSchema(schema, cascade=True))
+        finally:
+            for engine in engines:
+                engine.dispose()
+
+
+@pytest.fixture(params=["sqlite", pytest.param("postgresql", marks=pytest.mark.proactivity_db)])
+def connect(request, tmp_path):
+    """부를 때마다 같은 DB에 새로 연결한다. PostgreSQL은 시험마다 스키마를 새로 만들고 지운다."""
+    with _open_db(request.param, request, tmp_path) as _connect:
+        yield _connect
+
+
+@pytest.fixture(params=[pytest.param("postgresql", marks=pytest.mark.proactivity_db)])
+def pg_connect(request, tmp_path):
+    """PostgreSQL 행 잠금·동시성 전용 시험을 위해 격리된 스키마에 연결한다."""
+    with _open_db(request.param, request, tmp_path) as _connect:
+        yield _connect
 
 
 @pytest.fixture

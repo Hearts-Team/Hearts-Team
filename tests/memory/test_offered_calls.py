@@ -8,7 +8,6 @@ HEARTS_BEDROCK_TESTS=1 uv run --locked --env-file .env pytest -q tests/memory/te
 """
 
 import asyncio
-import os
 import re
 from datetime import date
 from typing import NamedTuple
@@ -29,9 +28,7 @@ from tools.memory_lab.clock import virtual_clock
 
 from .test_known_answers import MINE, NOW, OTHERS, remembered
 
-pytestmark = pytest.mark.skipif(
-    not os.environ.get("HEARTS_BEDROCK_TESTS"), reason="needs Bedrock (paid)"
-)
+pytestmark = pytest.mark.bedrock
 
 COAT = (date(2026, 12, 20), "회색 코트를 은하세탁소에 맡겼어", MINE)
 HAIRCUT = (date(2026, 12, 22), "1월 2일 오후 2시에 단비미용실 예약했어", MINE)

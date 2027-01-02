@@ -101,7 +101,7 @@ jobs:
           backup=$!
           failed=0
           uv run --locked pytest -q -n 4 --dist worksteal \
-            -m 'not memory_db and not proactivity_db and not runtime_db and not chromium' \
+            -m 'not memory_db and not proactivity_db and not runtime_db and not chromium and not bedrock' \
             --ignore=tests/runtime || failed=1
           wait "$backup" || { failed=1; echo "::error::PostgreSQL backup check failed"; }
           cat "$RUNNER_TEMP/backup.log"
@@ -124,7 +124,7 @@ jobs:
       - name: Run runtime non-DB pytest suite
         run: |
           uv run --locked pytest -q -n 4 --dist worksteal \
-            -m 'not memory_db and not proactivity_db and not runtime_db and not chromium' \
+            -m 'not memory_db and not proactivity_db and not runtime_db and not chromium and not bedrock' \
             tests/runtime
 
   # 브랜치 보호 필수 검사인 check는 PR에서 선택한 DB·UI 시험까지 기다린다.

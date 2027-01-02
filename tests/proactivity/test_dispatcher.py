@@ -38,6 +38,12 @@ def open_queue(connect, clock):
 
 
 @pytest.fixture
+def open_pg_queue(pg_connect, clock):
+    """PostgreSQL 전용 동시성 시험에서 매번 같은 스키마에 새로 연결한다."""
+    return lambda: JobQueue(pg_connect(), clock)
+
+
+@pytest.fixture
 def queue(open_queue):
     return open_queue()
 
@@ -363,14 +369,13 @@ def test_workers_share_the_jobs_without_repeating_or_missing_any(open_queue, wor
     assert Counter(got) == Counter(made)
 
 
-def test_a_worker_passes_over_a_job_another_one_is_taking(connect, open_queue, clock):
-    queue = open_queue()
+@pytest.mark.proactivity_db
+def test_a_worker_passes_over_a_job_another_one_is_taking(pg_connect, open_pg_queue, clock):
+    queue = open_pg_queue()
     add(queue, "가장 급한 업무", urgency=URGENT)
     clock.now += MINUTE
     add(queue, "그다음 업무", urgency=URGENT)
-    engine = connect()
-    if engine.dialect.name == "sqlite":
-        pytest.skip("SQLite는 한 번에 한 워커만 쓰므로 잠긴 업무를 볼 일이 없음")
+    engine = pg_connect()
     with engine.connect() as other:
         first = sa.select(jobs.c.job_id).order_by(jobs.c.order_at).limit(1).with_for_update()
         other.execute(first)
@@ -379,26 +384,24 @@ def test_a_worker_passes_over_a_job_another_one_is_taking(connect, open_queue, c
     assert taken(queue) == ["가장 급한 업무"]
 
 
-def test_a_job_being_waited_for_is_not_passed_over(connect, open_queue):
+@pytest.mark.proactivity_db
+def test_a_job_being_waited_for_is_not_passed_over(pg_connect, open_pg_queue):
     """기다림을 저장하면 외래 키가 기다릴 업무를 약하게 잠근다. 그래도 꺼낼 수 있어야 한다."""
-    queue = open_queue()
+    queue = open_pg_queue()
     first, trip = add(queue, "먼저", urgency=URGENT), add(queue, "여행 다시 잡기")
-    engine = connect()
-    if engine.dialect.name == "sqlite":
-        pytest.skip("SQLite에는 행 잠금이 없음")
+    engine = pg_connect()
     with engine.connect() as other:
         other.execute(waits.insert().values(job_id=trip, waits_for=first))
 
         assert queue.take().job_id == first
 
 
-def test_an_expired_job_locked_by_another_worker_is_not_run(connect, open_queue, clock):
-    queue = open_queue()
+@pytest.mark.proactivity_db
+def test_an_expired_job_locked_by_another_worker_is_not_run(pg_connect, open_pg_queue, clock):
+    queue = open_pg_queue()
     late = add(queue, expires_at=NOW + MINUTE)
     clock.now += MINUTE
-    engine = connect()
-    if engine.dialect.name == "sqlite":
-        pytest.skip("SQLite에는 행 잠금이 없음")
+    engine = pg_connect()
     other = engine.connect()
     other.execute(sa.select(jobs.c.job_id).with_for_update())
 
@@ -460,12 +463,11 @@ def test_a_job_put_off_while_another_worker_looks_is_not_run_early(connect, cloc
     assert step > 5
 
 
-def test_a_job_that_starts_waiting_in_the_middle_of_a_search_is_not_run(connect, clock):
+@pytest.mark.proactivity_db
+def test_a_job_that_starts_waiting_in_the_middle_of_a_search_is_not_run(pg_connect, clock):
     """찾는 문장 하나가 실행되는 동안 바뀐 업무다. 그 문장은 새로 생긴 기다림을 보지 못한다."""
-    engine = connect()
-    if engine.dialect.name == "sqlite":
-        pytest.skip("SQLite에서는 찾는 동안 다른 워커가 쓰지 못함")
-    slow, fast, threads = JobQueue(engine, clock), JobQueue(connect(), clock), []
+    engine = pg_connect()
+    slow, fast, threads = JobQueue(engine, clock), JobQueue(pg_connect(), clock), []
     trip = add(fast, "여행 다시 잡기", urgency=URGENT, run_after=NOW + MINUTE)
     flight = add(fast, "항공편", run_after=NOW + timedelta(hours=1))
     clock.now += MINUTE
