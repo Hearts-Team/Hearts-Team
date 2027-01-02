@@ -1,5 +1,15 @@
 # 개발 시작하기
 
+| 찾는 것 | 읽을 곳 |
+| --- | --- |
+| 작업 브랜치, PR 알림 hook, 개인 PR 자동 머지 | [브랜치](#브랜치) · [개인 PR 자동 머지](#개인-pr-자동-머지) |
+| 로컬 Python 실행과 테스트, Backend CI 구성 | [Python으로 실행](#python으로-실행) · [테스트](#테스트) |
+| 로컬 PostgreSQL, 실행 상태 저장, 7a 분리·첨부 | [선택 사항인 PostgreSQL](#선택-사항인-postgresql) · [실행 상태 저장](#실행-상태-저장) |
+| Runtime DB 시험, 기억 Playground, 휴대폰·효율 비교 | [Runtime 승인·복구 시험](#runtime-승인복구-시험) · [기억 시험용 Playground](#기억-시험용-playground) · [개발 작업 점검 순서](#개발-작업-점검-순서) |
+| 로컬 Gmail 수집 및 스케줄러 확인 | [실제 Gmail 수집 확인 (로컬)](#실제-gmail-수집-확인-로컬) |
+| 개발 서버 배포, 배포 시간·잠금, 배포 전 저장소 검사 | [개발 서버 배포](#개발-서버-배포) · [배포 전 저장소 검사](#배포-전-저장소-검사) |
+| 공용 Playground, LLM Gateway, 공용 브라우저 배포 | [공용 Playground](#공용-playground) · [LLM Gateway](#llm-gateway) · [공용 브라우저 배포](#공용-브라우저-배포) |
+
 ## 브랜치
 
 최신 `dev`에서 사용자 요청별로 분기합니다. 예시는 면접 일정 변경입니다.
@@ -95,17 +105,17 @@ uv run --locked python -m tools.memory_lab db test --workers 4 -- -m "memory_db 
 
 전체 회귀 검사, Ruff 전체 검사, PostgreSQL 통합·백업 복원, 브라우저 검사와 Docker 빌드는 [Backend CI](../.github/workflows/ci.yml)에 맡깁니다. 실패를 재현할 때는 실패한 사례부터 실행합니다.
 
-| CI 작업 | 검사 범위 |
-| --- | --- |
-| `Check core`, `Check runtime`, `check` | `Check core`(Ruff, `tests/runtime` 제외 일반 pytest, 백업과 격리 복원)와 `Check runtime`(`tests/runtime` 비-DB pytest)을 병렬 실행하고, 필수 검사 `check`가 두 잡의 성공을 함께 검증 |
-| `Memory DB` | PostgreSQL에서 기억 재생·대화 복구(`memory_db`)와 Proactivity 큐·저장소(`proactivity_db`) 검사 |
-| `Runtime DB` | PostgreSQL에서 실행 승인·알림 제안·복구(`runtime_db and not booking_phone_db`, `queue` 제외) 검사 |
-| `Runtime Queue DB` | PostgreSQL에서 7a 큐·워커(`tests/runtime/queue`, `test_playground_queue.py`) 검사 |
-| `Booking Phone DB` | PostgreSQL에서 예약·전화 7개 통합 시험(`runtime_db and booking_phone_db`) 검사 |
-| `Playground UI` | 실제 Chromium에서 [Playground 화면](../tests/interaction/test_playground_ui.py)과 소켓(`chromium`, `computer_use`·`tests/integration` 제외) 검사 |
-| `Browser Agent UI` | 실제 Chromium에서 `tests/interaction/computer_use`(`chromium`) 검사 |
-| `Browser Orders UI` | 실제 Chromium에서 가상 쇼핑몰 주문 `tests/integration`(`chromium`) 검사 |
-| `Gitleaks`, `Docker` | 커밋 내 비밀값, 이미지 빌드, 서비스 기동과 OpenAPI |
+| CI 작업 | PR 실행 | 검사 범위 |
+| --- | --- | --- |
+| `Check core`, `Check runtime`, `check` | 항상 실행 | `Check core`(Ruff, `tests/runtime` 제외 일반 pytest, 백업과 격리 복원)와 `Check runtime`(`tests/runtime` 비-DB pytest)을 병렬 실행하고, 필수 검사 `check`가 두 잡의 성공을 함께 검증 |
+| `Gitleaks`, `Docker` | 항상 실행 | 커밋 내 비밀값, 이미지 빌드, 서비스 기동과 OpenAPI |
+| `Memory DB` | 경로별 선택 | PostgreSQL에서 기억 재생·대화 복구(`memory_db`)와 Proactivity 큐·저장소(`proactivity_db`) 검사 |
+| `Runtime DB` | 경로별 선택 | PostgreSQL에서 실행 승인·알림 제안·복구(`runtime_db and not booking_phone_db`, `queue` 제외) 검사 |
+| `Runtime Queue DB` | 경로별 선택 | PostgreSQL에서 7a 큐·워커(`tests/runtime/queue`, `test_playground_queue.py`) 검사 |
+| `Browser Agent UI` | 경로별 선택 | 실제 Chromium에서 `tests/interaction/computer_use`(`chromium`) 검사 |
+| `Booking Phone DB` | 머지·배포 전 실행 | PostgreSQL에서 예약·전화 7개 통합 시험(`runtime_db and booking_phone_db`) 검사 |
+| `Playground UI` | 머지·배포 전 실행 | 실제 Chromium에서 [Playground 화면](../tests/interaction/test_playground_ui.py)과 소켓(`chromium`, `computer_use`·`tests/integration` 제외) 검사 |
+| `Browser Orders UI` | 머지·배포 전 실행 | 실제 Chromium에서 가상 쇼핑몰 주문 `tests/integration`(`chromium`) 검사 |
 
 일반 CI에서는 위 PostgreSQL(`memory_db`, `proactivity_db`, `runtime_db`)과 Chromium 표시가 있는 사례를 제외합니다. DB와 Chromium 검사는 필수 묶음의 실행 건수가 0이거나 건너뛴 사례가 있으면 실패합니다.
 
@@ -387,7 +397,11 @@ CI의 `Runtime DB`, `Runtime Queue DB`, `Booking Phone DB`를 합친 것과 같�
 uv run --locked python -m tools.memory_lab db test -- -m runtime_db tests/runtime
 ```
 
-예약·전화 7개 통합 파일만 따로 실행하려면 `-m "runtime_db and booking_phone_db"`를, 나머지 Runtime DB만 실행하려면 `-m "runtime_db and not booking_phone_db"`를 지정합니다.
+CI의 세 잡별로 따로 실행할 때는 아래 인자를 `--` 뒤에 지정합니다.
+
+- `Booking Phone DB`(예약·전화 7개 통합 파일): `-m "runtime_db and booking_phone_db" tests/runtime`
+- `Runtime Queue DB`(7a 큐·워커): `-m "runtime_db and not booking_phone_db" tests/runtime/queue tests/runtime/test_playground_queue.py`
+- `Runtime DB`(나머지 승인·제안·복구): `-m "runtime_db and not booking_phone_db" tests/runtime --ignore=tests/runtime/queue --ignore=tests/runtime/test_playground_queue.py`
 
 - [실행 저장소를 다시 여는 `reopen` 픽스처](../tests/runtime/run_helpers.py)는 기본적으로 같은 메모리 저장소를 재사용합니다. 실제 연결을 다시 열거나 DB에 저장된 값을 확인해야 하는 시험에는 `@pytest.mark.runtime_db`를 붙여 PostgreSQL에서만 실행합니다. [제안 확인 저장소 시험](../tests/runtime/test_check_store.py)은 메모리 잠금과 PostgreSQL 행 잠금을 각각 검증합니다.
 - [신규 접수 시험](../tests/runtime/test_run_acceptance.py)은 최초 저장 지연·실패, 쓰기 응답 유실, 연결 종료와 동시 재요청을 확인합니다. [강제 종료 시험](../tests/runtime/test_decision_crash.py)은 202 직후에도 서버를 종료해 재기동 후 같은 실행을 조회하고 재전송·승인을 거쳐 가상 도구가 한 번만 호출되는지 확인합니다.
