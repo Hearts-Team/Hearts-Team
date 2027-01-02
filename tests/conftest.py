@@ -28,6 +28,8 @@ _use_own_lab()
 def pytest_runtest_setup(item):
     if item.get_closest_marker("chromium") and not os.getenv("HEARTS_CHROMIUM_TESTS"):
         pytest.skip("needs Chromium")
+    if item.get_closest_marker("bedrock") and not os.getenv("HEARTS_BEDROCK_TESTS"):
+        pytest.skip("needs Bedrock (paid)")
 
 
 @pytest.fixture(scope="session")

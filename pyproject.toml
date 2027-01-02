@@ -52,6 +52,7 @@ markers = [
     "runtime_db: PostgreSQL에서 Runtime 승인과 복구를 시험한다.",
     "booking_phone_db: 예약·전화 경로의 PostgreSQL 통합 시험이다. runtime_db와 함께 표시한다.",
     "chromium: 실제 Chromium이 필요하다. HEARTS_CHROMIUM_TESTS=1로 실행한다.",
+    "bedrock: 실제 AWS Bedrock 추론 요금이 발생한다. HEARTS_BEDROCK_TESTS=1로 실행한다.",
 ]
 
 [tool.ruff]

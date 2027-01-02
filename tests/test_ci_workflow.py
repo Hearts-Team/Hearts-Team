@@ -6,9 +6,11 @@ import os
 import re
 import subprocess
 import sys
+import tomllib
 from itertools import product
 from pathlib import Path
 
+import pytest
 import yaml
 
 from tools.ci_reuse import CHECKS, SELECTIVE_CHECKS
@@ -72,6 +74,79 @@ def test_booking_phone_marker_matches_exact_seven_runtime_modules():
                         f"{rel}::{node.name} unexpectedly marked booking_phone_db"
                     )
     assert found_booking_files == expected
+
+
+def test_bedrock_marker_matches_exact_six_memory_modules_without_cross_marks():
+    """유료 Bedrock 시험 6개 파일은 모두 bedrock 마커만 갖고 DB·Chromium 마커와 섞이지 않아야 한다."""
+    expected = {
+        "tests/memory/test_known_answers.py",
+        "tests/memory/test_offered_calls.py",
+        "tests/memory/test_related_memories.py",
+        "tests/memory/test_request_facts.py",
+        "tests/memory/test_scenes.py",
+        "tests/memory/test_sensitive_scenes.py",
+    }
+    forbidden = {"memory_db", "proactivity_db", "runtime_db", "booking_phone_db", "chromium"}
+    found_bedrock_files = set()
+    for path in sorted((ROOT / "tests").rglob("test_*.py")):
+        rel = path.relative_to(ROOT).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        module_marks = set()
+        for node in tree.body:
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name) and target.id == "pytestmark":
+                        module_marks |= _marker_names(node.value)
+        if "bedrock" in module_marks:
+            found_bedrock_files.add(rel)
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith(
+                "test_"
+            ):
+                marks = set(module_marks)
+                for dec in node.decorator_list:
+                    marks |= _marker_names(dec)
+                if "bedrock" in marks:
+                    found_bedrock_files.add(rel)
+                    assert not (marks & forbidden), f"{rel}::{node.name} has cross marks {marks}"
+                if rel in expected:
+                    assert "bedrock" in marks, f"{rel}::{node.name} missing bedrock marker"
+    assert found_bedrock_files == expected
+
+    pytest_cfg = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["tool"][
+        "pytest"
+    ]["ini_options"]
+    assert any(entry.startswith("bedrock:") for entry in pytest_cfg["markers"])
+    assert "bedrock" not in pytest_cfg.get("addopts", "")
+    assert 'engine.dialect.name == "sqlite"' not in (
+        ROOT / "tests/proactivity/test_dispatcher.py"
+    ).read_text(encoding="utf-8")
+
+
+def test_conftest_bedrock_and_chromium_guards(monkeypatch):
+    """단독 실행 시 환경 변수 미설정·빈 값이면 유료 Bedrock·Chromium 시험을 안전하게 skip한다."""
+    from tests.conftest import pytest_runtest_setup
+
+    class FakeItem:
+        def __init__(self, marker):
+            self._marker = marker
+
+        def get_closest_marker(self, name):
+            return object() if name == self._marker else None
+
+    for env_name, marker in (
+        ("HEARTS_BEDROCK_TESTS", "bedrock"),
+        ("HEARTS_CHROMIUM_TESTS", "chromium"),
+    ):
+        item = FakeItem(marker)
+        monkeypatch.delenv(env_name, raising=False)
+        with pytest.raises(pytest.skip.Exception):
+            pytest_runtest_setup(item)
+        monkeypatch.setenv(env_name, "")
+        with pytest.raises(pytest.skip.Exception):
+            pytest_runtest_setup(item)
+        monkeypatch.setenv(env_name, "1")
+        pytest_runtest_setup(item)
 
 
 def _eval_selective_job(event_name: str, selected: str, run_id: str, passed: str) -> bool:
@@ -323,11 +398,19 @@ def test_workflow_wiring_and_deploy_gate_never_bypass_selective_jobs():
     assert "uv run --locked ruff format --check ." in check_core_runs
     assert "tests/deploy/postgres-backup.sh" in check_core["steps"][-1]["run"]
     assert "--ignore=tests/runtime" in check_core["steps"][-1]["run"]
+    assert (
+        "-m 'not memory_db and not proactivity_db and not runtime_db "
+        "and not chromium and not bedrock'" in check_core["steps"][-1]["run"]
+    )
     check_rt = JOBS["check-runtime"]
     assert check_rt["name"] == "Check runtime"
     assert check_rt["needs"] == "plan"
     assert check_rt["if"] == "needs.plan.outputs.run_id == ''"
     assert "tests/runtime" in check_rt["steps"][-1]["run"]
+    assert (
+        "-m 'not memory_db and not proactivity_db and not runtime_db "
+        "and not chromium and not bedrock'" in check_rt["steps"][-1]["run"]
+    )
 
     chromium_expected = {
         "playground-ui": (

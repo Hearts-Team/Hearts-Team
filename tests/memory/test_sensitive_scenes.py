@@ -4,7 +4,6 @@ HEARTS_BEDROCK_TESTS=1 uv run --locked --env-file .env pytest -q tests/memory/te
 """
 
 import asyncio
-import os
 from datetime import datetime
 
 import pytest
@@ -12,9 +11,7 @@ import pytest
 from app.core.llm import create_bedrock_model
 from app.memory.extraction import SEOUL, extract
 
-pytestmark = pytest.mark.skipif(
-    not os.environ.get("HEARTS_BEDROCK_TESTS"), reason="needs Bedrock (paid)"
-)
+pytestmark = pytest.mark.bedrock
 
 
 def heard(message):

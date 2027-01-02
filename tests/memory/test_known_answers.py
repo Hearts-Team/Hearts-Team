@@ -10,7 +10,6 @@ HEARTS_BEDROCK_TESTS=1 uv run --locked --env-file .env pytest -q tests/memory/te
 """
 
 import asyncio
-import os
 from datetime import date, datetime
 from uuid import NAMESPACE_OID, uuid4, uuid5
 
@@ -24,9 +23,7 @@ from app.memory.extraction import SEOUL, korean_day
 from app.runtime import AgentRuntime
 from tools.memory_lab.clock import virtual_clock
 
-pytestmark = pytest.mark.skipif(
-    not os.environ.get("HEARTS_BEDROCK_TESTS"), reason="needs Bedrock (paid)"
-)
+pytestmark = pytest.mark.bedrock
 
 NOW = datetime(2026, 12, 28, 9, tzinfo=SEOUL)
 MINE, OTHERS = True, False

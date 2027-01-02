@@ -10,7 +10,6 @@ HEARTS_BEDROCK_TESTS=1 uv run --locked --env-file .env pytest -q tests/memory/te
 """
 
 import asyncio
-import os
 from datetime import date, datetime, time, timedelta
 
 import pytest
@@ -20,9 +19,7 @@ from app.core.config import BEDROCK_THROTTLE_DELAYS
 from app.core.llm import create_bedrock_model
 from app.memory.extraction import SEOUL, extract
 
-pytestmark = pytest.mark.skipif(
-    not os.environ.get("HEARTS_BEDROCK_TESTS"), reason="needs Bedrock (paid)"
-)
+pytestmark = pytest.mark.bedrock
 
 # 월요일. 이번 주는 1월 3일에 끝난다.
 NOW = datetime(2026, 12, 28, 9, tzinfo=SEOUL)

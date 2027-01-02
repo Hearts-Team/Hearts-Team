@@ -117,7 +117,7 @@ uv run --locked python -m tools.memory_lab db test --workers 4 -- -m "memory_db 
 | `Playground UI` | 머지·배포 전 실행 | 실제 Chromium에서 [Playground 화면](../tests/interaction/test_playground_ui.py)과 소켓(`chromium`, `computer_use`·`tests/integration` 제외) 검사 |
 | `Browser Orders UI` | 머지·배포 전 실행 | 실제 Chromium에서 가상 쇼핑몰 주문 `tests/integration`(`chromium`) 검사 |
 
-일반 CI에서는 위 PostgreSQL(`memory_db`, `proactivity_db`, `runtime_db`)과 Chromium 표시가 있는 사례를 제외합니다. DB와 Chromium 검사는 필수 묶음의 실행 건수가 0이거나 건너뛴 사례가 있으면 실패합니다.
+일반 CI에서는 위 PostgreSQL(`memory_db`, `proactivity_db`, `runtime_db`), Chromium(`chromium`), 유료 Bedrock 실호출(`bedrock`) 표시가 있는 사례를 제외합니다. DB와 Chromium 검사는 필수 묶음의 실행 건수가 0이거나 건너뛴 사례가 있으면 실패합니다.
 
 Ubuntu 러너에서 AppArmor가 사용자 네임스페이스 생성을 제한하면 Chromium 작업(`Playground UI`, `Browser Agent UI`, `Browser Orders UI`)은 [Chromium 안내](https://chromium.googlesource.com/chromium/src/+/main/docs/security/apparmor-userns-restrictions.md)에 따라 설치한 Headless Shell 실행 파일 하나에만 생성 권한을 부여합니다. 워커는 Linux 샌드박스를 켠 채로 실행합니다.
 
