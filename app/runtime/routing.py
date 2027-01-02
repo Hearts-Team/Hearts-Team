@@ -21,54 +21,6 @@ _LOOKUP = re.compile(
     r"일정|회의|검색|조회|찾아|확인해|열어|브라우저|https?://|\b(?:search|look up|schedule)\b",
     re.I,
 )
-_MULTIPLE = re.compile(
-    r"각각|(?:비교|분석)\s*표|"
-    r"(?:알려|정리해|찾아|확인해|보여)\s*주?고.+(?:알려|정리|찾아|확인|보여|추천)|"
-    r"[월화수목금토일]요일(?:과|하고|,)\s*[월화수목금토일]요일|"
-    r",[^,\n]+,[^,\n]+(?:정리|알려|표로)"
-)
-_CONDITION = re.compile(
-    r"이하|이상|이내|미만|초과|무료\s*배송|주차\s*가능|제외|포함|"
-    r"(?<!\d)(?:[2-9]|[1-9]\d+|두|세|네|다섯)\s*(?:개(?!월)|곳|건|가지)"
-    r"(?!\s*(?:이하|이상|이내|미만|초과))"
-)
-_CORRECTION = re.compile(
-    r"(?:예산|가격|상한|수량|인원|조건|기간|시간|날짜).*(?:정정|수정|바꿔|변경)"
-)
-_CHANGE = re.compile(
-    r"(?:예약|결제|구매|송금|발송|전송|삭제|등록|취소|저장|발신|전화)(?:을|를)?\s*(?:해|하|부탁)|"
-    r"(?:보내|담아)\s*줘"
-)
-
-
-def _complex_request(goal: str) -> bool:
-    return bool(_DEEP.search(goal) or _MULTIPLE.search(goal) or len(_CONDITION.findall(goal)) >= 2)
-
-
-def should_check_goal(
-    routes: ModelRoutes | None, role: ModelRole, goal: str, state: AgentState
-) -> bool:
-    """이미 선택한 일반 대화의 판단에만 적용한다. 재시도 횟수는 복잡도의 근거가 아니다."""
-    if (
-        not routes
-        or not routes.uses_openai(role)
-        or routes.select(role) != OPENAI_MODEL_ID
-        or role not in (ModelRole.AGENT, ModelRole.REASON, ModelRole.SYNTHESIZE)
-        or _CHANGE.search(goal)
-        or state.get("requested")
-        or state.get("attempts")
-        or state.get("pending_result")
-        or state.get("approval")
-        or state.get("clarification")
-    ):
-        return False
-    if _complex_request(goal) or any(step["after"] for step in state.get("plan", ())):
-        return True
-    # 연결된 대화에서 명시적으로 조건을 고친 경우에만 이전 사용자 요청도 본다.
-    return bool(_CORRECTION.search(goal)) and any(
-        m["role"] == "user" and not _CHANGE.search(m["text"]) and _complex_request(m["text"])
-        for m in state.get("recent_messages", ())
-    )
 
 
 def calculate(goal: str) -> tuple[str, str] | None:
