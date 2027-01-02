@@ -58,6 +58,7 @@ from app.core.key_usage import usage_id
 from app.core.logging import log_key_id
 from app.core.playground_sessions import PlaygroundSessions
 from app.core.server_logging import protect_server_logs
+from app.dashboard_accounts import install_accounts
 from app.developer_openapi import SCHEMA_PATH, developer_schema
 from app.developer_openapi import Config as ServerConfig
 from app.integration import gmail_connection, gmail_mail, google_login, social_login
@@ -233,6 +234,7 @@ def install_playground(
         android_gateway = None
     if engine is not None:
         install_team_usage(app, engine)
+        install_accounts(app, engine, scope_for)
         if admin:
             install_key_management(app, engine)
         if admin or (dashboard and dashboard.keys is not None):

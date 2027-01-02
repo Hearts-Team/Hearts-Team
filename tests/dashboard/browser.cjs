@@ -117,6 +117,29 @@ test("server data, diagnostics, pagination and independent outages with no conse
       owner = true,
       inspected = 0,
       missing = false;
+    const accountsPath = "/admin/runs/dashboard/accounts";
+    const asOf = "2027-01-02T03:12:20Z";
+    const current = { channel: "app", status: "running", action: "웹 검색", at: asOf };
+    const team = [
+      ["google", "alpha@example.invalid", [current]],
+      [
+        "apple",
+        "delta@privaterelay.example.invalid",
+        [{ ...current, status: "waiting_approval", action: "전화 발신" }],
+      ],
+      ["kakao", null, [{ ...current, status: "waiting_answer", action: "추가 질문" }]],
+      ["google", "west@example.invalid", [{ ...current, channel: "web", action: "브라우저 탐색" }]],
+      ["team", null, []],
+      ["apple", null, []],
+    ].map(([provider, email, active], i) => ({
+      provider,
+      email,
+      id: (0x176be8a1 + i * 0x11234567).toString(16).repeat(4),
+      current: active,
+      last_used_at: i === 5 ? null : asOf,
+      created_at: asOf,
+      has_access: i !== 4,
+    }));
     const settings = "/admin/runs/dashboard/inspect";
     const record = "/admin/runs/records/" + run;
     const assets = new Set([
@@ -124,6 +147,7 @@ test("server data, diagnostics, pagination and independent outages with no conse
       "dashboard.css",
       "dashboard.js",
       "analysis.js",
+      "accounts.js",
       "cloud.js",
       "trace.js",
       "operations.js",
@@ -152,6 +176,19 @@ test("server data, diagnostics, pagination and independent outages with no conse
         if (unavailable.has(url.pathname))
           return route.fulfill({ status: 503, json: { detail: "DO_NOT_EXPOSE" } });
         switch (url.pathname) {
+          case accountsPath: {
+            const id = url.searchParams.get("account");
+            return route.fulfill({
+              json: id
+                ? {
+                    id,
+                    history_available: true,
+                    recent: [{ ...current, status: "completed", action: "일정 조회" }],
+                    usage: { ...dates, requests: 32, tokens: 12460, known_cost_usd: 0.45 },
+                  }
+                : { as_of: asOf, accounts: team },
+            });
+          }
           case record:
             assert.equal(url.search, "?inspect=true");
             inspected++;
@@ -300,6 +337,48 @@ test("server data, diagnostics, pagination and independent outages with no conse
     await nav("overview");
     await diagnosticRow(run).waitFor();
     assert.doesNotMatch(await page.locator("#content").innerText(), /DO_NOT_EXPOSE/);
+    unavailable.clear();
+    await nav("accounts");
+    await visible(".acct-row");
+    assert.equal(await page.locator(".acct-row").count(), 6);
+    assert.equal(await page.locator("#days").isHidden(), true);
+    assert.deepEqual(await page.locator(".acct-counts strong").allTextContents(), ["6", "2", "2", "2"]);
+    await page.getByText("alpha@example.invalid").click();
+    await visible(".acct-extra ul");
+    await page.getByText(/0[.]4500/).waitFor();
+    assert.match(await page.locator(".acct-extra").innerText(), /일정 조회/);
+    for (const width of [1380, 390, 320, 820]) {
+      await page.setViewportSize({ width, height: 900 });
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    }
+    await page.locator('[data-acct-filter="waiting"]').click();
+    assert.equal(await page.locator(".acct-row").count(), 2);
+    assert.equal(await page.locator(".acct-extra").count(), 0);
+    await page.locator(".acct-tools select").selectOption("kakao");
+    assert.equal(await page.locator(".acct-row").count(), 1);
+    await page.locator(".acct-tools input").fill("unmatched");
+    await page.getByText("조건에 맞는 계정이 없습니다.").waitFor();
+    await page.locator(".acct-tools input").fill("");
+    await page.locator(".acct-tools select").selectOption("");
+    await page.locator('[data-acct-filter="all"]').click();
+    await page.locator(".acct-tools input").fill("ALPHA");
+    assert.equal(await page.locator(".acct-row").count(), 1);
+    team[0].current = [];
+    await page.locator(".acct-row .quiet").waitFor({ timeout: 8500 });
+    assert.equal(await page.locator(".acct-tools input").inputValue(), "ALPHA");
+    assert.equal(requests.filter((u) => u.pathname === accountsPath && u.search).length, 1);
+    assert.ok(requests.every((u) => !decodeURIComponent(u.href).includes("alpha@")));
+    await page.locator("[data-acct-pause]").click();
+    unavailable.add(accountsPath);
+    await page.locator("[data-acct-pause]").click();
+    await visible(".acct [role=alert]");
+    assert.doesNotMatch(await page.locator("#content").innerText(), /alpha@|DO_NOT_EXPOSE/);
+    unavailable.delete(accountsPath);
+    await page.locator(".acct [data-retry]").click();
+    await visible(".acct-row");
+    await nav("overview");
+    await visible(".server-summary .kpis");
+    assert.equal(await page.locator(".acct").count(), 0);
     assert.deepEqual(errors, []);
   } finally {
     await browser.close();

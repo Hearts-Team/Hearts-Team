@@ -14,6 +14,7 @@ from psycopg_pool import PoolTimeout
 
 from app.contracts import ApprovalStatus, Scope
 from app.core.developer_keys import digest
+from app.integration.login_email import forget_email
 from app.integration.widget_store import owner_key
 from app.interaction import ai_consent
 from app.interaction.widget_provider import HeartsWidgets
@@ -175,6 +176,7 @@ async def delete_account(request: Request, x_confirm_deletion: Literal["delete"]
             )
             if not (await result.fetchone())["erased"]:
                 raise HTTPException(401, "로그인을 다시 확인하세요.")
+            await forget_email(conn, owner)
             for scope in scopes:
                 await erase_scope(conn, scope)
     except (DatabaseError, PoolTimeout):

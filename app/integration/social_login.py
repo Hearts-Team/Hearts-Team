@@ -8,11 +8,12 @@ from dataclasses import dataclass
 
 import jwt
 import sqlalchemy as sa
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.core.developer_keys import IssuedKey, issue
+from app.integration.login_email import remember_email, verified_email
 
 
 @dataclass(frozen=True)
@@ -77,7 +78,7 @@ def login_router(provider: Provider, audience: str, engine: sa.Engine) -> APIRou
         return claims
 
     @router.post("", summary=f"{provider.name} 계정으로 개인 API 키 받기")
-    async def login(body: Credential) -> IssuedKey:
+    async def login(request: Request, body: Credential) -> IssuedKey:
         invalid = HTTPException(401, "로그인을 확인하지 못했습니다.")
         try:
             claims = await run_in_threadpool(verify, body.id_token)
@@ -90,9 +91,13 @@ def login_router(provider: Provider, audience: str, engine: sa.Engine) -> APIRou
         if pending.pop(nonce, 0) <= time.monotonic():
             raise invalid
         digest = hashlib.sha256(subject.encode()).hexdigest()
-        return await run_in_threadpool(
+        issued = await run_in_threadpool(
             issue, engine, f"{provider.name}:{digest}", replace_oldest=True
         )
+        await remember_email(
+            getattr(request.state, "storage", None), engine, issued, verified_email(claims)
+        )
+        return issued
 
     return router
 

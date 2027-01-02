@@ -10,11 +10,12 @@ from fastapi import Request
 HOST = "admin.heyiris.xyz"
 ORIGIN = f"https://{HOST}"
 _ASSET = re.compile(
-    r"/dashboard/(?:index\.html|dashboard\.css|(?:dashboard|analysis|shared|trace|cloud|operations)\.js)?"
+    r"/dashboard/(?:index\.html|dashboard\.css|"
+    r"(?:dashboard|analysis|shared|trace|cloud|operations|accounts)\.js)?"
 )
 _ID = r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
 _READ = re.compile(
-    rf"/(?:runs/(?:dashboard(?:/aws|/usage)?|metrics|records/{_ID})|developer/answer-reports)"
+    rf"/(?:runs/(?:dashboard(?:/aws|/usage|/accounts)?|metrics|records/{_ID})|developer/answer-reports)"
 )
 _WRITE = re.compile(rf"/runs/records/(?:search|{_ID}/(?:note|review))")
 

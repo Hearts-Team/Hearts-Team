@@ -4,14 +4,15 @@
 """
 
 import time
+from datetime import UTC
 
 import jwt
 import pytest
 import sqlalchemy as sa
 from cryptography.hazmat.primitives.asymmetric import rsa
 
-from app.core.developer_keys import MAX_ACTIVE_KEYS, keys
-from app.integration import google_login
+from app.core.developer_keys import MAX_ACTIVE_KEYS, IssuedKey, keys
+from app.integration import google_login, login_email
 
 from .api_helpers import HOST, shared_client
 
@@ -185,3 +186,50 @@ def test_public_signup_requires_explicit_mode_and_client(monkeypatch):
     monkeypatch.setenv("HEARTS_GOOGLE_SIGNUP", "typo")
     with pytest.raises(RuntimeError):
         google_login.GoogleLogin.from_env()
+
+
+@pytest.mark.runtime_db
+@pytest.mark.usefixtures("signup", "reopen")
+def test_verified_login_address_is_scoped_and_expires(client, engine):
+    storage = client.app_state["storage"]
+
+    def accounts(*owners):
+        return client.portal.call(login_email.load_emails, storage, owners)
+
+    def sign(address, subject):
+        response = login(client, id_token(email=address, sub=subject)).raise_for_status()
+        assert address not in response.text
+        return IssuedKey.model_validate(response.json())
+
+    team = sign("teammate@example.com", "team").developer
+    first = sign("first@example.invalid", "dashboard")
+    latest = sign("latest@example.invalid", "dashboard")
+    owner = first.developer
+    assert owner == latest.developer and owner != team
+    assert accounts(team) == {team: "teammate@example.com"}
+    client.portal.call(login_email.remember_email, storage, engine, first, "first@example.invalid")
+    assert accounts(owner, team) == {
+        team: "teammate@example.com",
+        owner: "latest@example.invalid",
+    }
+
+    async def expiry(*, expire=False):
+        async with storage.store.conn.connection() as conn:
+            params = (login_email.PREFIX, login_email._key(owner))
+            if expire:
+                await conn.execute(
+                    "UPDATE runtime.store SET expires_at=now()-interval '1 second' "
+                    "WHERE prefix=%s AND key=%s",
+                    params,
+                )
+            result = await conn.execute(
+                "SELECT expires_at FROM runtime.store WHERE prefix=%s AND key=%s", params
+            )
+            row = await result.fetchone()
+            return row["expires_at"] if row else None
+
+    assert client.portal.call(expiry) == latest.expires_at.replace(tzinfo=UTC)
+    client.portal.call(lambda: expiry(expire=True))
+    assert accounts(owner) == {}
+    client.portal.call(storage.store.sweep_ttl)
+    assert client.portal.call(expiry) is None

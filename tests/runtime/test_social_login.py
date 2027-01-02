@@ -1,12 +1,13 @@
 """실제 계정 없이 서명, 계정 분리, 난수 소비 및 팀 권한을 확인한다."""
 
 import time
+from uuid import uuid4
 
 import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 
-from app.integration import social_login
+from app.integration import login_email, social_login
 
 from .api_helpers import shared_client
 
@@ -109,3 +110,27 @@ def test_single_apple_audience_during_app_migration(proxy, engine, monkeypatch):
         for aud in ["elsewhere", ["test-apple", "elsewhere"]]:
             proof = token(social_login.APPLE, nonce, aud=aud)
             assert client.post(path, json={"id_token": proof}).status_code == 401
+
+
+@pytest.mark.runtime_db
+@pytest.mark.usefixtures("reopen")
+@pytest.mark.parametrize("provider", social_login.PROVIDERS)
+def test_optional_address_needs_signed_verification(client, provider):
+    storage = client.app_state["storage"]
+    address = "relay@example.invalid"
+    subject = uuid4().hex
+
+    def login(**claims):
+        return sign_in(client, provider, sub=subject, **claims)
+
+    owner = login(email=address, email_verified=False)["developer"]
+    assert client.portal.call(login_email.load_emails, storage, [owner]) == {}
+    assert address not in str(login(email=address, email_verified="true"))
+    login()  # 재로그인 때 주소가 생략되는 경우
+    login(email="fake@example.invalid", email_verified="false")
+    assert client.portal.call(login_email.load_emails, storage, [owner]) == {owner: address}
+
+
+@pytest.mark.parametrize("address", [None, "bad", "one@example.invalid\n", "a" * 255 + "@x"])
+def test_invalid_display_address(address):
+    assert login_email.verified_email({"email": address, "email_verified": True}) is None

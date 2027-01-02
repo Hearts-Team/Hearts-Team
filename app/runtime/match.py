@@ -3,8 +3,8 @@
 import asyncio
 import os
 import re
-from contextlib import aclosing
-from datetime import datetime
+from contextlib import aclosing, contextmanager
+from datetime import UTC, datetime
 from time import time
 from typing import Literal
 from uuid import UUID
@@ -71,13 +71,35 @@ def live_available(request: Request) -> bool:
     )
 
 
+@contextmanager
+def _active(request: Request, label: Literal["음성 대화", "첫 대화 · 음성", "첫 대화 · 글"]):
+    active = request.state.storage.live_conversations
+    token = object()
+    active[token] = request.state.scope, label, datetime.now(UTC)
+    try:
+        yield
+    finally:
+        del active[token]
+
+
+async def _voice_events(request: Request, events, label: Literal["음성 대화", "첫 대화 · 음성"]):
+    # 응답을 만든 시점이 아니라 실제 스트림 수명에 맞춘다. 전송 중 끊겨도 원래
+    # 생성기에 aclose를 전달해 제공자 연결과 사용 시간 정리를 그대로 실행한다.
+    with _active(request, label):
+        async with aclosing(events):
+            async for event in events:
+                yield event
+
+
 async def portrait_voice(request: Request):
     # Same authorized mobile audience and provider key, independent of interview state or memory.
     if not live_available(request):
         raise HTTPException(404, "실시간 음성 대화를 사용할 수 없어요.")
     if "x-iris-ai-consent" not in request.headers:
         raise HTTPException(428, "외부 AI 전송 동의가 필요해요.")
-    return await live_voice.mobile(request, live_key())
+    response = await live_voice.mobile(request, live_key())
+    response.body_iterator = _voice_events(request, response.body_iterator, "음성 대화")
+    return response
 
 
 def storage(request: Request) -> MatchStore:
@@ -203,7 +225,8 @@ async def voice(request: Request, match_id: UUID, body: Offer):
         await store.save(conn, match)
     interview = Interview(store, match, request_usage(request))
 
-    return stream(interview.run(body.sdp, live_key(), voice=VOICES[body.voice]))
+    events = interview.run(body.sdp, live_key(), voice=VOICES[body.voice])
+    return stream(_voice_events(request, events, "첫 대화 · 음성"))
 
 
 async def text_events(match: Match, message: Message):
@@ -247,16 +270,17 @@ async def message(request: Request, match_id: UUID, body: Message):
         match.lease = time() + 30
         await store.save(conn, match)
     try:
-        draft, assistant = await compose(
-            request_usage(request),
-            match.agent,
-            match.language,
-            match.remaining(time()),
-            match.draft,
-            match.assistant,
-            body.text,
-            text=True,
-        )
+        with _active(request, "첫 대화 · 글"):
+            draft, assistant = await compose(
+                request_usage(request),
+                match.agent,
+                match.language,
+                match.remaining(time()),
+                match.draft,
+                match.assistant,
+                body.text,
+                text=True,
+            )
     except Exception:
         async with store.locked() as (conn, latest):
             if latest and latest.id == match_id and latest.revision == match.revision:
