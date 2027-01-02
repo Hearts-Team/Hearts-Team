@@ -228,6 +228,8 @@ CREATE SCHEMA runtime AUTHORIZATION hearts_runtime;
 
 프로세스 감시를 사용할 수 없거나 증거를 남기기 전에 원 실행부도 종료되면 미확인 자리는 계속 보류합니다. 과거 기동에 종료 증거를 소급해서 만들지 않습니다. 감시를 시작하려면 원 실행부를 먼저 준비하고 같은 버전의 추가 배정기를 새로 기동하세요.
 
+CI의 `Runtime Queue DB`는 [API 교체 시험](../tests/runtime/queue/test_api_failover.py)에서 구독 중인 API를 강제 종료한 뒤 다른 API에서 같은 로그인과 승인 대기를 이어가는지 확인합니다. [배정 장애 시험](../tests/runtime/queue/test_dispatch_failover.py)에서는 추가 배정기가 DB 잠금을 기다리다 종료되면 원 배정기가 모델을 한 번만 호출하는지 확인합니다. 한쪽 DB 연결만 끊었을 때는 기존 티켓이 유지되고 새 작업이 한 번만 배정되는지 검사합니다.
+
 전체 종료와 기본 모드 복귀 시 새 유입을 막고 기존 업무를 마친 뒤 API, 추가 배정기, 원 실행부 순으로 종료합니다. 원 실행부를 중지하면 모든 API가 영향을 받으며 재시작 후 다시 로그인해야 합니다. 다중 호스트 장애 복구와 모델 처리량 확대는 지원하지 않습니다. [분리 시험](../tests/runtime/queue/test_cluster.py)은 가상 도구와 일회용 PostgreSQL을 사용합니다.
 
 ### 내 활동 보관
