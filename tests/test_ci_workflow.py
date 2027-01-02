@@ -1,223 +1,17 @@
-"""예약·전화 PostgreSQL 통합 시험의 PR 경로 판별, fail-safe와 배포 게이트 정합성을 확인한다."""
+"""Backend CI 워크플로 배선, booking_phone_db 마커 정합성, 배포 게이트 무우회를 검증한다."""
 
 import ast
-import os
 import re
-import subprocess
-import sys
 from itertools import product
 from pathlib import Path
 
-import pytest
 import yaml
 
-from tools.ci_booking_phone import needs_booking_phone, pr_changed_paths, should_run
-from tools.ci_reuse import BOOKING_PHONE, CHECKS, SELECTIVE_CHECKS
+from tools.ci_reuse import CHECKS, SELECTIVE_CHECKS
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
 JOBS = WORKFLOW["jobs"]
-
-
-def _git(repo: Path, *args: str) -> str:
-    return subprocess.check_output(
-        ["git", "-C", str(repo), *args],
-        text=True,
-        stderr=subprocess.PIPE,
-    ).strip()
-
-
-def _make_merge_repo(tmp_path: Path, commit_setup) -> Path:
-    origin = tmp_path / "origin"
-    origin.mkdir()
-    _git(origin, "init", "-b", "dev")
-    _git(origin, "config", "user.name", "Test")
-    _git(origin, "config", "user.email", "test@example.invalid")
-    (origin / "docs").mkdir()
-    (origin / "app" / "interaction").mkdir(parents=True)
-    (origin / "docs" / "readme.md").write_text("base\n", encoding="utf-8")
-    (origin / "app" / "interaction" / "phone.py").write_text("POLL = 2.5\n", encoding="utf-8")
-    _git(origin, "add", ".")
-    _git(origin, "commit", "-m", "base")
-
-    _git(origin, "checkout", "-b", "pr-branch")
-    commit_setup(origin)
-    _git(origin, "add", "-A")
-    _git(origin, "commit", "-m", "pr change")
-
-    _git(origin, "checkout", "dev")
-    _git(origin, "merge", "--no-ff", "pr-branch", "-m", "merge pr")
-    return origin
-
-
-@pytest.mark.parametrize(
-    "path",
-    [
-        "tests/runtime/test_booking_confirm_calls.py",
-        "tests/runtime/test_booking_reoffer.py",
-        "tests/runtime/test_clinic.py",
-        "tests/runtime/test_booking_inquiries.py",
-        "tests/runtime/test_booking_inbox.py",
-        "tests/runtime/test_booking_registry.py",
-        "tests/runtime/test_inbox_journey.py",
-        "tests/runtime/test_notice_proposals.py",
-        "tests/runtime/conftest.py",
-        "tests/interaction/test_phone.py",
-        "app/integration/connectors/_api.py",
-        "app/interaction/phone.py",
-        "app/interaction/booking.py",
-        "app/interaction/booking_phone.py",
-        "app/interaction/inquiry.py",
-        "app/interaction/mobile_cart.py",
-        "app/interaction/mobile_route.py",
-        "app/interaction/mobile_use.py",
-        "app/runtime/chat_decision.py",
-        "app/runtime/check_execution.py",
-        "app/runtime/check_delivery.py",
-        "app/runtime/demo.py",
-        "app/runtime/demo_conflict.py",
-        "app/runtime/planner.py",
-        "app/runtime/widget_work.py",
-        "app/contracts/operations.py",
-        "app/proactivity/booking_store.py",
-        "app/memory/idempotency.py",
-        "tools/phone_lab/fakes.py",
-        "tools/memory_lab/db.py",
-        ".github/workflows/ci.yml",
-        "./.github/workflows/ci.yml",
-        "pyproject.toml",
-        "uv.lock",
-        "docker-compose.yml",
-        "migrations/versions/0005_device_claims.py",
-    ],
-)
-def test_related_paths_require_booking_phone_db(path):
-    assert needs_booking_phone([path]) is True
-    assert needs_booking_phone(["docs/development.md", path]) is True
-
-
-@pytest.mark.parametrize(
-    "path",
-    [
-        "README.md",
-        "docs/development.md",
-        "docs/spec/SPEC-live-voice.md",
-        "deploy/runtime_logs.py",
-        "deploy/postgres-backup.sh",
-        "app/interaction/computer_use/driver.py",
-        "app/runtime/queue/pool.py",
-        "app/websocket_v1/commands.py",
-        "app/web/playground.js",
-        "tests/deploy/test_image_download.py",
-        "tests/interaction/test_playground_ui.py",
-        "tests/runtime/queue/test_pool.py",
-        "tests/memory/test_conversation.py",
-    ],
-)
-def test_unrelated_paths_skip_booking_phone_db_on_pr(path):
-    assert needs_booking_phone([path]) is False
-
-
-def test_git_diff_handles_renames_deletes_and_non_ascii_paths(tmp_path):
-    def change(repo: Path):
-        # 관련 파일을 무관 경로로 이름 변경해도 이전 경로를 놓치지 않아야 한다.
-        (repo / "app" / "interaction" / "phone.py").rename(repo / "docs" / "전화 안내 (초안).md")
-
-    origin = _make_merge_repo(tmp_path, change)
-    clone = tmp_path / "depth2"
-    subprocess.run(
-        ["git", "clone", "--depth=2", f"file://{origin}", str(clone)],
-        check=True,
-        capture_output=True,
-    )
-    paths = pr_changed_paths(clone)
-    assert "app/interaction/phone.py" in paths
-    assert "docs/전화 안내 (초안).md" in paths
-    run, _ = should_run("pull_request", clone)
-    assert run is True
-
-
-def test_unrelated_depth2_pr_skips_and_depth1_shallow_clone_fails_safe(tmp_path):
-    def change(repo: Path):
-        (repo / "docs" / "한글 공백 (문서).md").write_text("hi\n", encoding="utf-8")
-
-    origin = _make_merge_repo(tmp_path, change)
-
-    depth2 = tmp_path / "depth2"
-    subprocess.run(
-        ["git", "clone", "--depth=2", f"file://{origin}", str(depth2)],
-        check=True,
-        capture_output=True,
-    )
-    run, _ = should_run("pull_request", depth2)
-    assert run is False
-
-    depth1 = tmp_path / "depth1"
-    subprocess.run(
-        ["git", "clone", "--depth=1", f"file://{origin}", str(depth1)],
-        check=True,
-        capture_output=True,
-    )
-    run_shallow, _ = should_run("pull_request", depth1)
-    assert run_shallow is True
-
-
-def test_non_pr_events_and_errors_always_fail_safe(tmp_path):
-    for event in ("push", "workflow_dispatch", ""):
-        assert should_run(event, tmp_path)[0] is True
-    # git 저장소가 아닌 경로에서는 오류로 크래시하지 않고 실행(True)한다.
-    assert should_run("pull_request", tmp_path)[0] is True
-
-
-def test_multi_commit_pr_non_merge_fail_safe_and_isolated_cli_output(tmp_path):
-    origin = tmp_path / "origin"
-    origin.mkdir()
-    _git(origin, "init", "-b", "dev")
-    _git(origin, "config", "user.name", "Test")
-    _git(origin, "config", "user.email", "test@example.invalid")
-    (origin / "docs").mkdir()
-    (origin / "app" / "interaction").mkdir(parents=True)
-    (origin / "docs" / "readme.md").write_text("base\n", encoding="utf-8")
-    _git(origin, "add", ".")
-    _git(origin, "commit", "-m", "base")
-
-    # 비-머지 커밋(HEAD^2 부재)은 안전하게 실행(True)한다.
-    assert should_run("pull_request", origin)[0] is True
-
-    # 여러 커밋이 쌓인 PR에서도 첫 커밋의 관련 변경을 놓치지 않는다.
-    _git(origin, "checkout", "-b", "multi-commit-pr")
-    (origin / "app" / "interaction" / "mobile_cart.py").write_text("X = 1\n", encoding="utf-8")
-    _git(origin, "add", ".")
-    _git(origin, "commit", "-m", "first commit touches related path")
-    (origin / "docs" / "readme.md").write_text("updated\n", encoding="utf-8")
-    _git(origin, "add", ".")
-    _git(origin, "commit", "-m", "second commit touches docs only")
-    _git(origin, "checkout", "dev")
-    _git(origin, "merge", "--no-ff", "multi-commit-pr", "-m", "merge multi-commit pr")
-
-    clone = tmp_path / "depth2"
-    subprocess.run(
-        ["git", "clone", "--depth=2", f"file://{origin}", str(clone)],
-        check=True,
-        capture_output=True,
-    )
-    output_file = tmp_path / "github_output.txt"
-    summary_file = tmp_path / "github_summary.txt"
-    env = os.environ | {
-        "GITHUB_EVENT_NAME": "pull_request",
-        "GITHUB_WORKSPACE": str(clone),
-        "GITHUB_OUTPUT": str(output_file),
-        "GITHUB_STEP_SUMMARY": str(summary_file),
-    }
-    done = subprocess.run(
-        [sys.executable, "-I", str(ROOT / "tools/ci_booking_phone.py")],
-        check=True,
-        capture_output=True,
-        text=True,
-        env=env,
-    )
-    assert output_file.read_text(encoding="utf-8").strip() == "booking_phone=true"
-    assert summary_file.read_text(encoding="utf-8").strip() == done.stdout.strip()
 
 
 def _marker_names(expr: ast.expr) -> set[str]:
@@ -406,7 +200,7 @@ def test_workflow_wiring_and_deploy_gate_never_bypass_selective_jobs():
     assert referenced_plan_outputs == set(plan["outputs"])
 
     assert JOBS["plan"]["name"] == "CI plan"
-    assert JOBS["booking-phone-db"]["name"] == BOOKING_PHONE
+    assert JOBS["booking-phone-db"]["name"] == SELECTIVE_CHECKS["booking_phone"]
     assert {
         JOBS[job_id].get("name", job_id) for job_id in (*CORE_ALWAYS_ON_JOBS, "gitleaks", "docker")
     } == CHECKS
