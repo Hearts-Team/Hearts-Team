@@ -2329,7 +2329,7 @@ function openUsage(title, path) {
   tabs.lastElementChild.click();
 }
 
-const repository = "https://github.com/Hearts-Team/Hearts-Team";
+const repository = "https://github.com/Hearts-Team/Iris-Server";
 const stepStatusText = {
   started: "시작", completed: "완료", failed: "실패", cancelled: "취소", interrupted: "중간에 끊김",
   stopped: "중단", throttled: "요청 제한", queue_timeout: "대기 시간 초과", deferred: "보류",

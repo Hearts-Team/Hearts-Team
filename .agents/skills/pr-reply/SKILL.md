@@ -54,7 +54,7 @@ Turn what you found into a check, so that no agent has to judge it again.
 - If it needs judgment, search the earlier answers. When the same problem came up before, propose a rule for `docs/` to the user, and a test for the part code can decide.
 
 ```bash
-gh search prs --repo Hearts-Team/Hearts-Team --match comments "약속과 다름"
+gh search prs --repo Hearts-Team/Iris-Server --match comments "약속과 다름"
 ```
 
 The request is done when the comment is on the PR. Without the comment, the same request comes back at the start of the next session.

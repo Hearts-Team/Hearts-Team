@@ -5,8 +5,8 @@
 최신 `dev`에서 사용자 요청별로 분기합니다. 예시는 면접 일정 변경입니다.
 
 ```bash
-git clone https://github.com/Hearts-Team/Hearts-Team.git
-cd Hearts-Team
+git clone https://github.com/Hearts-Team/Iris-Server.git
+cd Iris-Server
 git switch dev
 git pull --ff-only
 git switch -c feature/reschedule-interview

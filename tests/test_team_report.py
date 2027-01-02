@@ -423,3 +423,44 @@ def test_local_history_older_than_github_is_refused(project, monkeypatch):
     monkeypatch.setattr(team_report, "graphql", lambda _: missing)
     with pytest.raises(team_report.ReportError):
         team_report.dev_tip(REPO)
+
+
+def test_default_repo_and_env_precedence_and_validation(monkeypatch, capsys):
+    seen = []
+
+    def fake_build(repo, days, now):
+        seen.append((repo, days))
+        return {"repo": repo}
+
+    monkeypatch.setattr(team_report, "build", fake_build)
+    monkeypatch.setattr(
+        team_report, "render", lambda report: [f"https://github.com/{report['repo']}/pull/1"]
+    )
+
+    monkeypatch.delenv("GITHUB_REPOSITORY", raising=False)
+    assert team_report.main([]) == 0
+    assert seen[-1] == ("Hearts-Team/Iris-Server", 14)
+    assert "https://github.com/Hearts-Team/Iris-Server/pull/1" in capsys.readouterr().out
+
+    monkeypatch.setenv("GITHUB_REPOSITORY", "custom-org/custom-repo")
+    assert team_report.main([]) == 0
+    assert seen[-1] == ("custom-org/custom-repo", 14)
+    assert "https://github.com/custom-org/custom-repo/pull/1" in capsys.readouterr().out
+
+    assert team_report.main(["--repo", "explicit/repo"]) == 0
+    assert seen[-1] == ("explicit/repo", 14)
+    assert "https://github.com/explicit/repo/pull/1" in capsys.readouterr().out
+
+    before_count = len(seen)
+    for bad in ("Hearts-Team", "a/b/c", ""):
+        with pytest.raises(SystemExit) as exc:
+            team_report.main(["--repo", bad])
+        assert exc.value.code == 2
+        assert "owner/name 모양이어야 한다." in capsys.readouterr().err
+
+    monkeypatch.setenv("GITHUB_REPOSITORY", "")
+    with pytest.raises(SystemExit) as exc:
+        team_report.main([])
+    assert exc.value.code == 2
+    assert "owner/name 모양이어야 한다." in capsys.readouterr().err
+    assert len(seen) == before_count
