@@ -28,12 +28,12 @@ pytestmark = pytest.mark.runtime_db
 
 
 @contextmanager
-def browser(monkeypatch, serve):
+def browser(monkeypatch, serve, *, client_factory=local_client):
     monkeypatch.setenv("HEARTS_BROWSER", "1")
     monkeypatch.setattr(transport, "start_egress", AsyncMock(return_value=None))
     with TemporaryDirectory(dir="/tmp") as tmp:
         monkeypatch.setattr(transport, "SOCKET_DIR", Path(tmp))
-        with local_client() as client:
+        with client_factory() as client:
             server = client.portal.call(asyncio.start_unix_server, serve, Path(tmp) / "worker.sock")
             try:
                 yield client
@@ -47,6 +47,7 @@ class Engine:
         self.actions = []
         self.closed = []
         self.started = Event()
+        self.drop = asyncio.Event()
         self.fault = fault
 
     async def __call__(self, reader, writer):
@@ -61,6 +62,9 @@ class Engine:
             action = json.loads(await reader.readline())
             self.actions.append((hello, action))
             self.started.set()
+            if self.fault == "crash":
+                await self.drop.wait()
+                return
             if self.fault == "loading":
                 await reply(
                     {
