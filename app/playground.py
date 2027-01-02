@@ -135,6 +135,7 @@ class WebConfig(Config):
     read_tools: dict[str, bool]
     runtime_7a: bool
     runtime_read_receipts: bool
+    browser_sessions: bool
 
 
 def shared_access() -> Callable[[HTTPConnection, bool], bool]:
@@ -614,6 +615,9 @@ def install_playground(
             "memory": {"answers": conversation.enabled(), "proposals": conversation.enabled()},
             "runtime_7a": queue_available,
             "runtime_read_receipts": queue_available,
+            "browser_sessions": queue_available
+            and transport.enabled()
+            and request.state.scope.account_id is None,
             "continues_runs": True,
             "location_requests": kakao_local.enabled(),
             "user_id": request.state.scope.user_id,

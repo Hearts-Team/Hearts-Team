@@ -619,6 +619,7 @@ class StartQueue(BaseModel):
     request_id: UUID
     runtime: Literal["7a"]
     agent_loop: Literal["7c", "7c-tools"] | None = None
+    browser_route: Literal["14-8-1"] | None = None
     previous_run_id: UUID | None = None
     llm_gateway: GatewayPolicy | None = None
 
@@ -690,6 +691,13 @@ async def submit_read(body: SubmitRead, request: Request) -> RunView:
 
 
 async def start_queue(body: StartQueue, request: Request) -> RunView:
+    if body.browser_route and (
+        request.url.path != "/runs/queue"
+        or body.mode == "mock"
+        or body.agent_loop == "7c"
+        or request.state.scope.account_id is not None
+    ):
+        raise HTTPException(422, "브라우저 세션은 Playground의 7a 공개 웹 탐색에서만 지원합니다.")
     if body.llm_gateway is not None and body.mode != "openai":
         raise HTTPException(422, "Gateway는 OpenAI 모드에서만 선택할 수 있습니다.")
     return await _start_selected(body, request)
@@ -722,6 +730,7 @@ async def _start_selected(body: StartGateway | StartQueue, request: Request) -> 
         real_tools=real_tools,
         llm_gateway=body.llm_gateway,
         queued=isinstance(body, StartQueue),
+        browser_route=body.browser_route if isinstance(body, StartQueue) else None,
     )
 
 
@@ -763,6 +772,7 @@ async def begin_run(
     real_tools: bool = False,
     llm_gateway: GatewayPolicy | None = None,
     queued: bool = False,
+    browser_route: Literal["14-8-1"] | None = None,
     read_admission: ReadAdmission | None = None,
     android_chat: bool = False,
     chat_round: UUID | None = None,
@@ -854,6 +864,7 @@ async def begin_run(
                     body.mode,
                     body.previous_run_id,
                     getattr(request.state, "usage_key_id", None),
+                    browser_route,
                 )
                 if queued
                 else None
@@ -875,6 +886,7 @@ async def begin_run(
             if (
                 (read_admission is not None and read_admission.run_id != run.id)
                 or run.read_loop != read_loop
+                or run.browser_route != browser_route
                 or (run.tool_read is not None) != real_tools
                 # Android는 큐와 모델 정책을 지정하지 않는다. 재전송에는 최초 배정을 유지한다.
                 or (
@@ -916,6 +928,8 @@ async def begin_run(
     # 재전송이면 그사이 파일이 지워졌어도 처음 접수한 실행을 돌려준다.
     run = accepted_before()
     if run is None and queued:
+        if browser_route and not transport.enabled():
+            raise HTTPException(503, "공개 브라우저를 사용할 수 없습니다.")
         try:
             await _prepare_queue(request.state.storage.turns, request.state.scope)
         except HTTPException:
@@ -1037,6 +1051,7 @@ async def begin_run(
         read_loop=read_loop,
         tool_read=tool_read,
         queued=queued,
+        browser_route=browser_route,
         decision_7c=android_chat and queued and getattr(request.state, "android_decision", False),
         gateway_routes=gateway_routes,
         log_key_id=getattr(request.state, "log_key_id", None),

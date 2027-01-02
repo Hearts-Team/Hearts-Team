@@ -3884,6 +3884,79 @@ def test_queue_requires_server_support_and_never_falls_back_silently(playground)
     assert set(request.value.post_data_json) == {"message", "mode", "request_id"}
 
 
+def test_browser_session_is_opt_in_and_restores_without_resubmitting(playground):
+    from playwright.sync_api import expect
+
+    page, view, _ = playground
+    enable_queue(page, browser_sessions=True, read_tools={"browser": True})
+    reload_playground(page)
+    picker = page.locator("#browserRoute")
+    expect(picker).to_be_hidden()
+    page.locator("#queueRuntime").check()
+    expect(picker).to_be_disabled()
+    page.locator("#mode").select_option("openai")
+    expect(picker).to_have_value("")
+    picker.select_option("14-8-1")
+    page.locator("#readLoop").check()
+    expect(picker).to_be_disabled()
+    expect(picker).to_have_value("")
+    page.locator("#toolsLoop").check()
+    picker.select_option("14-8-1")
+    view.update(runtime="7a", mode="openai", agent_loop="7c-tools", browser_route="14-8-1")
+    posts = []
+
+    def submit(route):
+        posts.append(route.request.post_data_json)
+        route.fulfill(json=view)
+
+    page.route("**/runs/queue", submit)
+    start(page, "https://example.com/ 문서 제목 알려줘")
+    expect(picker).to_be_disabled()
+    reload_playground(page)
+    expect(picker).to_have_value("14-8-1")
+    expect(picker).to_be_disabled()
+    assert page.evaluate("subscriptions") == ["/runs/r1/events"]
+    assert len(posts) == 1 and posts[0]["browser_route"] == "14-8-1"
+    assert posts[0]["runtime"] == "7a" and posts[0]["agent_loop"] == "7c-tools"
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+
+
+def test_browser_retry_does_not_switch_routes_on_config_refresh(playground):
+    from playwright.sync_api import expect
+
+    page, _, _ = playground
+    enable_queue(page, browser_sessions=True)
+    reload_playground(page)
+    page.locator("#queueRuntime").check()
+    page.locator("#mode").select_option("openai")
+    picker = page.locator("#browserRoute")
+    picker.select_option("14-8-1")
+    posts = []
+
+    def fail(route):
+        posts.append(route.request.post_data_json)
+        route.abort()
+
+    page.route("**/runs/queue", fail)
+    page.locator("#question").fill("문서 제목")
+    page.locator("#send").click()
+    expect(page.locator(".answer")).to_contain_text("접수 여부")
+    enable_queue(page, browser_sessions=False)
+    page.evaluate("dispatchEvent(new Event('hearts:config'))")
+    expect(picker).to_be_disabled()
+    expect(picker).to_have_value("14-8-1")
+    page.locator("#question").fill("문서 제목")
+    page.locator("#send").click()
+    expect(page.locator("#hint")).to_contain_text("공개 브라우저 설정 필요")
+    assert len(posts) == 1
+    enable_queue(page, browser_sessions=True)
+    page.evaluate("dispatchEvent(new Event('hearts:config'))")
+    expect(picker).to_be_enabled()
+    page.locator("#send").click()
+    expect(page.locator(".answer").nth(1)).to_contain_text("접수 여부")
+    assert len(posts) == 2 and posts[0] == posts[1]
+
+
 def test_queue_preserves_conversation_and_resumes_question_over_sse(playground):
     from playwright.sync_api import expect
 

@@ -114,6 +114,7 @@ class ResumeWrite:
             or old.bedrock_preset != record.bedrock_preset
             or old.routes != record.routes
             or old.decision_7c != record.decision_7c
+            or old.browser_route != record.browser_route
             or old.queued_previous != record.queued_previous
             or self.pending.status != "pending"
         ):
