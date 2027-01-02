@@ -1,6 +1,7 @@
 """계정·요금제 연동 지점을 임시 원장과 가짜 요금제로 검증한다."""
 
 import asyncio
+import json
 from datetime import UTC, datetime, timedelta
 from threading import Event, get_ident
 from types import SimpleNamespace
@@ -9,9 +10,10 @@ from uuid import uuid4
 
 import pytest
 
+from app.core import budget
 from app.core.budget import NANO, BudgetExceeded, VerifiedCharge
 from app.core.config import OPENAI_MODEL_ID
-from app.core.key_usage import UsageLedger
+from app.core.key_usage import UsageLedger, usage_id
 from app.core.quota import QuotaManager, QuotaSubject
 from app.core.usage import UsageTracker, transmission, using
 
@@ -34,6 +36,26 @@ def test_unresolved_key_owner_blocks_reservations_and_reports(ledger, monkeypatc
         asyncio.run(manager.reserve(subject, run_id=uuid4(), amount=1))
     with pytest.raises(BudgetExceeded, match="^policy_unavailable$"):
         manager.daily_budgets([subject])
+
+
+def test_daily_report_reads_each_shared_limit_once_per_transaction(ledger, monkeypatch):
+    owner, special_id = uuid4(), uuid4()
+    monkeypatch.setenv("HEARTS_LLM_KEY_DAILY_USD", "1")
+    monkeypatch.setenv("HEARTS_LLM_KEY_DAILY_OVERRIDES", json.dumps({str(special_id): "2"}))
+    manager = QuotaManager(person_of=lambda _: owner)
+    first, second = QuotaSubject.key(uuid4()), QuotaSubject.key(uuid4())
+    special = QuotaSubject.key(usage_id(special_id))
+    reads = Mock(wraps=budget._balance)
+    monkeypatch.setattr(budget, "_balance", reads)
+
+    rows = manager.daily_budgets([first, second, special])
+    assert reads.call_count == 2
+    assert rows[first] == rows[second] and rows[first].remaining_usd == 1
+    assert rows[special].remaining_usd == 2
+
+    asyncio.run(manager.reserve(first, run_id=uuid4(), amount=NANO))
+    rows = manager.daily_budgets([second, special])
+    assert rows[second].remaining_usd == 0 and rows[special].remaining_usd == 1
 
 
 def test_late_receipt_updates_the_shared_balance_after_key_rotation(ledger, monkeypatch):
