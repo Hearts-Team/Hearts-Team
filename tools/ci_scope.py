@@ -9,20 +9,6 @@ import subprocess
 from collections.abc import Iterable
 from pathlib import Path
 
-try:
-    from tools.ci_booking_phone import pr_changed_paths
-except ModuleNotFoundError:
-    import importlib.util
-
-    _spec = importlib.util.spec_from_file_location(
-        "ci_booking_phone", Path(__file__).with_name("ci_booking_phone.py")
-    )
-    if _spec is None or _spec.loader is None:
-        raise
-    _module = importlib.util.module_from_spec(_spec)
-    _spec.loader.exec_module(_module)
-    pr_changed_paths = _module.pr_changed_paths
-
 SELECTIVE_KEYS = (
     "memory_db",
     "runtime_db",
@@ -37,7 +23,6 @@ GLOBAL_EXACT = frozenset(
         "pyproject.toml",
         "uv.lock",
         "tools/ci_scope.py",
-        "tools/ci_booking_phone.py",
         "tools/ci_reuse.py",
         "tools/ci_test_report.py",
         "tests/conftest.py",
@@ -301,6 +286,27 @@ def select_jobs(paths: Iterable[str]) -> dict[str, bool]:
         "runtime_queue_db": needs_runtime_queue_db(normalized),
         "browser_agent_ui": needs_browser_agent_ui(normalized),
     }
+
+
+def _git(repo: Path, *args: str) -> bytes:
+    result = subprocess.run(
+        ["git", "-C", str(repo), *args],
+        check=True,
+        capture_output=True,
+        timeout=15,
+    )
+    return result.stdout
+
+
+def pr_changed_paths(repo: Path) -> list[str]:
+    """PR 임시 머지 커밋(HEAD^1..HEAD)의 변경 파일 목록을 읽는다.
+
+    이름 변경 시 이전·새 경로를 모두 검사하고, 공백·비ASCII 경로를 이스케이프 없이 읽는다.
+    """
+    _git(repo, "rev-parse", "--verify", "--quiet", "HEAD^1")
+    _git(repo, "rev-parse", "--verify", "--quiet", "HEAD^2")
+    raw = _git(repo, "diff", "--name-only", "-z", "--no-renames", "HEAD^1", "HEAD")
+    return [entry.decode("utf-8") for entry in raw.split(b"\0") if entry]
 
 
 def _all_true() -> dict[str, bool]:

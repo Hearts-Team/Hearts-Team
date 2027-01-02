@@ -24,7 +24,6 @@ SELECTIVE_CHECKS = {
     "browser_agent_ui": "Browser Agent UI",
     "browser_orders_ui": "Browser Orders UI",
 }
-BOOKING_PHONE = SELECTIVE_CHECKS["booking_phone"]
 SHA = r"[0-9a-f]{40}"
 
 
