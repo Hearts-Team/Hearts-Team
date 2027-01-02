@@ -47,15 +47,22 @@ Pydantic 모델로 데이터 형식을 검증합니다.
 
 | 요청 | 응답과 동작 |
 | --- | --- |
-| GET /api/config | 대상에게만 `match`에 `{"version":1,"seconds":600,"voice":true}`를 줍니다. 로그인 전에는 전체 활성화 시에만 GET /api/runs/match/capabilities에서 같은 공개 설정을 줍니다. |
+| GET /api/config | 대상에게만 `match`에 `{"version":1,"seconds":300,"voice":true}`를 줍니다. 로그인 전에는 전체 활성화 시에만 GET /api/runs/match/capabilities에서 같은 공개 설정을 줍니다. |
 | GET /api/runs/match | `status`는 none, talking, decide, declined, review, done 중 하나입니다. 진행 중이면 id, agent, mode, assistant, seconds_left가 있습니다. |
-| POST /api/runs/match | request_id(UUID), agent(dawnmist, moonhalo, tangerine), language(ko 또는 en), mode(voice 또는 text), consent(true). 재연결과 방식 변경에도 첫 시작 시각부터 600초입니다. |
+| POST /api/runs/match | request_id(UUID), agent(dawnmist, moonhalo, tangerine), language(ko 또는 en), mode(voice 또는 text), consent(true). 재연결과 방식 변경에도 첫 시작 시각부터 최대 300초입니다. 진행 중이던 10분 대화에도 원래 시작 시각을 적용합니다. |
 | POST /api/runs/match/{id}/voice | request_id, consent, sdp(오디오만). 선택 필드 `voice`는 연결마다 `noeul`(기본) 또는 `sandeul`입니다. 다시 연결해도 기존 대화와 종료 시각을 유지합니다. NDJSON의 answer.sdp로 WebRTC를 잇습니다. ready, ping, clock.seconds_left, user.text, assistant.text, verdict.together, end.reason을 보냅니다. |
 | POST /api/runs/match/{id}/messages | request_id, text. 같은 NDJSON으로 다음 질문을 반환합니다. 같은 요청을 재전송해도 새 턴을 만들지 않습니다. |
 | POST /api/runs/match/{id}/decision | `{"together":true}`면 확인 글을 엽니다. false이면 초안을 폐기합니다. 서버는 호칭 외에 사용자 발화로 확인된 내용이 하나라도 있을 때만 결정을 묻습니다. |
 | GET /api/runs/match/{id}/review | 대화 중 준비한 `{"segments":[{"text":"답은 "},{"text":"짧게","fact":"f1"},{"text":" 드릴게요."}]}`를 읽습니다. 공백을 유지합니다. |
 | PUT /api/runs/match/{id}/review | `{"edits":[{"fact":"f1","text":""}]}`처럼 변경분만 보냅니다. 빈 값은 제외하고 수정하지 않은 것은 강조된 원문만 기존 기억으로 옮깁니다. 확인과 초안 삭제는 한 트랜잭션입니다. |
 | GET /api/runs/match/{id}/morning | 삭제한 기억은 빼고 같은 segments 규격으로 인사를 만듭니다. |
+
+[질문 지침](../app/memory/match.py)은 처음 1분은 호칭과 관심사, 이후 75초는 맡길 일, 75초는 선택 기준, 60초는 소통 방식, 마지막 30초는 사용자 질문을 우선합니다. 이미 답한 내용은 건너뛰고 최근 사례를 이어갑니다. 주제별 필수 문항은 없습니다.
+
+- 사용자가 “여기까지”, “여기서 끝내고 싶어요”처럼 대화 전체를 마치자고 하면 바로 마무리합니다. “더 할 말이 없어요”는 종료 의사를 확인합니다. “네”는 직전 질문이 종료 확인일 때만 유효합니다. 그 밖의 표현은 대화 모델이 확인을 제안할 수 있습니다.
+- 글은 메시지 단위로, 음성은 상대가 답하기 시작하거나 입력 자막이 1.8초간 더 들어오지 않을 때 모아서 판단합니다. 음성은 `clock.seconds_left=0`을 보낸 뒤 연결을 닫고 앞선 답의 처리를 기다립니다. 앱은 결과를 받을 때까지 이벤트 스트림을 유지합니다.
+- 시간 만료와 조기 종료 모두 `verdict.together`가 참이면 `decide`, 거짓이면 `declined`입니다. 이름 외에 확인할 내용이 없으면 초안을 버립니다. **저장 없이 나가기**는 남은 시간과 무관하게 `decision`에 false를 보내 초안을 버립니다.
+- 앱과 서버 모두 300초 설정을 지원하는 버전을 함께 배포하세요. 600초만 지원하는 이전 앱은 새 설정에서 첫 대화를 열지 않습니다.
 
 음성과 자막의 보관 범위는 [첫 대화와 기억 확인](privacy.md#ios와-android-첫-대화와-기억-확인)을 따릅니다.
 키를 비워 기능을 중지해도 확정한 기억은 기존 기억 API에서 관리할 수 있습니다.

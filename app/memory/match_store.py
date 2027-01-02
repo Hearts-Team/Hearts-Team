@@ -15,10 +15,8 @@ from app.contracts import Memory
 from app.core.worker import guard_commit
 
 from .extraction import korean_day
-from .match import TOPICS, Agent, Draft, Language
+from .match import SECONDS, TOPICS, Agent, Draft, Language
 from .store import MemoryStore, _lock_key, memory_key
-
-SECONDS = 600
 
 
 class Match(BaseModel):
@@ -29,6 +27,7 @@ class Match(BaseModel):
     mode: Literal["voice", "text"]
     status: Literal["talking", "decide", "declined", "review", "done"] = "talking"
     deadline: float
+    duration: int = SECONDS
     draft: Draft = Field(default_factory=Draft)
     assistant: str = ""
     messages: list[UUID] = Field(default_factory=list)
@@ -40,7 +39,18 @@ class Match(BaseModel):
     completed: float | None = None
 
     def remaining(self, now: float) -> int:
+        if self.status != "talking":
+            return 0
         return min(SECONDS, max(0, ceil(self.deadline - now)))
+
+    @classmethod
+    def restore(cls, value: dict) -> "Match":
+        # Pre-upgrade sessions only stored a ten-minute deadline. Keep the original start.
+        match = cls.model_validate(value)
+        if match.status == "talking":
+            match.deadline -= max(0, value.get("duration", 600) - SECONDS)
+            match.duration = SECONDS
+        return match
 
     def require(self, match_id: UUID, *allowed: str):
         if self.id != match_id:
@@ -96,7 +106,7 @@ class MatchStore:
                     (self.prefix,),
                 )
             ).fetchone()
-            yield conn, Match.model_validate(row["value"]) if row else None
+            yield conn, Match.restore(row["value"]) if row else None
 
     async def save(self, conn, match: Match):
         match.revision += 1

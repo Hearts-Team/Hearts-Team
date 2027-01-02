@@ -18,8 +18,17 @@ from app.core.budget import KST
 from app.core.config import ModelRole, ModelRoutes
 from app.memory import conversation
 from app.memory.extraction import judge
-from app.memory.match import Agent, Language, blocked, compose, opening
-from app.memory.match_store import SECONDS, Match, MatchStore
+from app.memory.match import (
+    END_QUESTION,
+    SECONDS,
+    Agent,
+    Language,
+    blocked,
+    closing_turn,
+    compose,
+    opening,
+)
+from app.memory.match_store import Match, MatchStore
 from app.memory.router import request_usage
 from app.memory.store import MemoryStore
 
@@ -203,17 +212,28 @@ async def message(request: Request, match_id: UUID, body: Message):
     if blocked(body.text) or not body.text.strip():
         raise HTTPException(422, "개인정보를 빼고 입력하세요.")
     async with store.locked() as (conn, match):
-        match = existing(match, match_id, "talking", "decide")
-        if match.mode != "text" or match.lease > time():
+        match = existing(match, match_id, "talking", "decide", "declined")
+        if match.mode != "text":
             raise HTTPException(409, "진행 중인 대화가 있어요.")
-        if not match.remaining(time()):
+        if match.status != "talking":
+            return stream(text_events(match, body))
+        if match.lease > time():
+            raise HTTPException(409, "진행 중인 대화가 있어요.")
+        remaining = match.remaining(time())
+        if remaining and body.request_id in match.messages:
+            return stream(text_events(match, body))
+        intent = closing_turn(match.assistant, body.text)
+        if not remaining or intent == "finish":
             match.finish()
             await store.save(conn, match)
             return stream(text_events(match, body))
-        if body.request_id in match.messages:
-            return stream(text_events(match, body))
         if len(match.messages) >= 80:
             raise HTTPException(429, "대화 입력 한도를 넘었어요.")
+        if intent == "confirm":
+            match.assistant = END_QUESTION[match.language]
+            match.messages.append(body.request_id)
+            await store.save(conn, match)
+            return stream(text_events(match, body))
         match.lease = time() + 30
         await store.save(conn, match)
     try:
