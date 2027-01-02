@@ -242,6 +242,14 @@ def test_local_format_recovery_never_invents_sources():
     assert resolve_answer(plain, ready) == ("본문", [b], b.url)
 
 
+def test_ordinary_answer_loses_only_bold_and_heading_marks():
+    answer = "## 요약\n**서울**은 맑고 **부산**은 흐려요.\n- 2**3**2은 512\n#1 추천\n"
+    code = "```python\n# 주석\nprint(**값**)\n```"
+    assert web_search.without_marks(answer + code) == (
+        "요약\n서울은 맑고 부산은 흐려요.\n- 2**3**2은 512\n#1 추천\n" + code
+    )
+
+
 def test_search_message_is_plain_text():
     text = (
         "## **달의 얼음**\n\n> - **극지방**에 있어요.\n"
