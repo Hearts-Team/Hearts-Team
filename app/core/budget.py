@@ -225,6 +225,9 @@ def read_daily_budgets(path: Path, caps: Iterable[DailyLimit]) -> dict[DailyLimi
     with _transaction(path) as db:
         day = _now().date()
         for cap in caps:
+            # 재발급한 키가 같은 잔액과 한도를 쓰면 이 트랜잭션에서 한 번만 읽는다.
+            if cap in result:
+                continue
             limit = cap.limit
             amount, held = _balance(db, cap.bucket(day))
             result[cap] = DailyBudget(
