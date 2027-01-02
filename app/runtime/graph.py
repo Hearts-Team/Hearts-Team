@@ -89,7 +89,7 @@ from .clarification import (
     clarify,
 )
 from .file_tools import READS, FileInput
-from .routing import history_for_turn, next_turn, should_check_goal
+from .routing import history_for_turn, next_turn
 from .state import AgentState, ReviewState
 from .steps import ToolDispatcher, add_leaf, argument_error, pending_calls, validate_arguments
 from .trace import EventHandler, RunTrace
@@ -263,7 +263,6 @@ class AgentRuntime:
         checkpointer: BaseCheckpointSaver | None = None,
         allow_clarification: bool = False,
         decision_7c: bool = False,
-        goal_check: bool = False,
         check_selection: CheckSelection | None = None,
         check_execution: "CheckExecution | None" = None,
         check_review: Callable[[], ReviewState] | None = None,
@@ -343,7 +342,6 @@ class AgentRuntime:
             and max_model_calls >= 3
         )
         self.decision_7c = decision_7c and self.planning
-        self.goal_check = goal_check and self.planning
         if self.planning:
             if planner.plan_task.name in self.specs:
                 raise ValueError("계획 도구 이름이 중복됩니다.")
@@ -1043,22 +1041,6 @@ class AgentRuntime:
             prompt = messages[0].text + planner.RULES
             if progress := planner.guidance(state):
                 prompt += "\n" + progress
-            # 도구 호출 여부는 응답 뒤에 결정된다. 종료할 때의 지침만 이번 판단에 붙인다.
-            check_goal = (
-                self.goal_check
-                and should_check_goal(self.routes, role, trace.task.goal, state)
-                and not (self.files and self.files.wanted(state["messages"]))
-                and not any(
-                    s["tool"] in READS
-                    or s["tool"] not in self.specs
-                    or self.specs[s["tool"]].needs_approval
-                    for s in state.get("plan", ())
-                )
-            )
-            # 계획 수정과 다음 조회에 각각 한 자리가 필요하다. 기존 조회 안내와 같은 한도를 쓴다.
-            can_replan = not check_goal or self._followup_budget(
-                state, trace, tools=2, choosing=True
-            )
             if self.decision_7c and (
                 review := chat_decision.review(
                     state,
@@ -1066,22 +1048,9 @@ class AgentRuntime:
                     trace,
                     budget=self._followup_budget(state, trace, choosing=True),
                     prompting=True,
-                    replan_budget=can_replan,
                 )
             ):
                 prompt += "\n" + review.guidance
-            if check_goal:
-                prompt += "\n" + planner.GOAL_CHECK
-                if state.get("question_count"):
-                    prompt += planner.ANSWER_CONTEXT
-                if self._followup_budget(state, trace, choosing=True):
-                    prompt += planner.SUPPLEMENT
-                    if not can_replan:
-                        prompt += " 계획 수정 없이 조회 한 번만 가능합니다."
-                    elif state.get("plan"):
-                        prompt += planner.EXTEND_PLAN
-                else:
-                    prompt += " 추가 조회 없이 지금까지 확인한 범위에서 답하세요."
             messages = [SystemMessage(prompt), *messages[1:]]
         if correction := state.get("choice_retry"):
             messages = [SystemMessage(f"{messages[0].text}\n{correction}"), *messages[1:]]

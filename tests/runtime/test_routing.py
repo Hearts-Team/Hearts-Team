@@ -16,7 +16,7 @@ from app.core.config import LUNA_MODEL_ID as LUNA
 from app.core.config import MEMORY_ANSWER_MAX_TOKENS, ModelRole, ModelRoutes
 from app.core.config import OPENAI_MODEL_ID as TERRA
 from app.memory.store import MemoryStore
-from app.runtime import planner, runs
+from app.runtime import runs
 from app.runtime.routing import calculate, greeting_reply
 
 from .api_helpers import stream_result
@@ -69,47 +69,6 @@ def test_single_judgement(client, api, prompt, role, model):
     assert [r["model"] for r in sent] == [model]
     assert usage["roles"][0]["role"] == role
     assert usage["total_requests"] == 1
-    assert (planner.GOAL_CHECK in json.dumps(sent[0], ensure_ascii=False)) == (role == "reason")
-
-
-@pytest.mark.parametrize(
-    ("mode", "goal", "model", "checked"),
-    [
-        ("openai", "2만원 이하 무료배송 샴푸 3개 찾아 줘", TERRA, True),
-        ("openai", "가격, 기능, 단점을 표로 정리해 줘", TERRA, True),
-        ("openai", "오늘 일정 알려 줘", TERRA, False),
-        ("openai", "3개월 이상이 무슨 뜻이야?", TERRA, False),
-        ("openai", "3개 이하가 몇 개야?", TERRA, False),
-        ("openai", "2만원 이하 무료배송 상품 찾아줘", TERRA, True),
-        ("openai", "두 숙소를 비교하고 예약해 줘", TERRA, False),
-        ("luna", "두 정책의 장단점을 비교해 줘", LUNA, False),
-    ],
-)
-def test_goal_check_respects_fixed_model(client, api, monkeypatch, mode, goal, model, checked):
-    monkeypatch.setenv("HEARTS_MAIN_MODEL", mode)
-    sent, replies = api
-    replies.append(response(message("답변"), model=model))
-    assert execute(client, goal)["message"] == "답변"
-    assert [r["model"] for r in sent] == [model]
-    assert json.dumps(sent[0], ensure_ascii=False).count(planner.GOAL_CHECK) == int(checked)
-
-
-def test_voice_planning_does_not_get_text_goal_check(api, reopen, elevenlabs):
-    sent, replies = api
-    replies.append(response(call("ask_user", question="어떤 기간인가요?", options=[])))
-
-    async def scenario():
-        async with reopen() as storage:
-            run = runs.Run(
-                "두 기간을 비교해 줘", "openai", new_scope(), storage=storage, voice=True
-            )
-            await run.worker
-            assert run.view().status == "waiting_clarification"
-            await run.cancel()
-
-    asyncio.run(scenario())
-    assert [r["model"] for r in sent] == [TERRA]
-    assert planner.GOAL_CHECK not in json.dumps(sent, ensure_ascii=False)
 
 
 @pytest.mark.parametrize("memory", ["0", "1"])
@@ -695,7 +654,6 @@ def test_multiple_results_escalate_once_without_losing_tools(client, api):
     )
     result = execute(client, "월요일과 화요일 일정을 알려줘")
     assert [r["model"] for r in sent] == [LUNA, TERRA, TERRA]
-    assert [json.dumps(r, ensure_ascii=False).count(planner.GOAL_CHECK) for r in sent] == [0, 1, 1]
     assert all("get_schedule" in {t["name"] for t in r["tools"]} for r in sent)
     for request in sent[1:]:
         assert "opaque" not in json.dumps(request)
@@ -746,7 +704,6 @@ def test_decision_uses_pinned_routes_after_restore(api, monkeypatch, reopen, gat
             assert len(bank.sent) == 1
             assert restored.view().status == "completed"
             assert [r["model"] for r in sent] == [LUNA, TERRA]
-            assert planner.GOAL_CHECK not in json.dumps(sent, ensure_ascii=False)
 
     asyncio.run(scenario())
 
