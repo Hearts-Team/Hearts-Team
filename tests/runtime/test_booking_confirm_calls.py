@@ -274,7 +274,7 @@ def test_listed_number_is_confirmed_once_and_reported_back(
             assert visit.entry() == visit.saved
         else:
             assert booked["calendar"] == "updated"
-            assert booked["summary"].endswith("Hearts 일정에도 같은 시간으로 표시돼요.")
+            assert booked["summary"].endswith("Iris 일정에도 같은 시간으로 표시돼요.")
             assert visit.moved_to(window)
         # 일정도 서버가 확인한 시각으로 옮겨 남은 판단이 없다. 확정한 시각을 모델에 보내지 않는다.
         assert not api[0]
@@ -492,7 +492,7 @@ def test_two_bookings_are_not_confirmed_at_the_same_time(proxy, kat, api, listed
         done = checkup.outcome("CONFIRMED")
         # 일정에 적지 않은 예약이라 다음 제안의 빈 시간에서는 빠지지 않는다.
         assert done["message"].endswith(
-            "Hearts 일정에는 적지 않았으니 다른 약속을 잡을 때 확인해 주세요."
+            "Iris 일정에는 적지 않았으니 다른 약속을 잡을 때 확인해 주세요."
         )
         # 확정할 수 없게 된 예약 변경은 고정 모델이 문의를 제안한다.
         _model(api)

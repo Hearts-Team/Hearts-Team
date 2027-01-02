@@ -93,7 +93,7 @@ async def setup(storage, task, original, stopped=active):
 
 
 def request():
-    return Task(task_id=uuid4(), scope=new_scope(), source="user", goal="Hearts에 추가해 줘.")
+    return Task(task_id=uuid4(), scope=new_scope(), source="user", goal="Iris에 추가해 줘.")
 
 
 def action_for(task, spec, ref, rows):
@@ -113,7 +113,7 @@ async def invoke(spec, action):
     return await spec.tool.ainvoke({**action.arguments, "action": action})
 
 
-def test_hearts_schedule_approval_is_separate_and_recovers_without_duplicates(calendar):
+def test_iris_schedule_approval_is_separate_and_recovers_without_duplicates(calendar):
     async def scenario():
         task = request()
         venues, spec, ref = await setup(memory_storage(), task, calendar.original)
@@ -122,7 +122,7 @@ def test_hearts_schedule_approval_is_separate_and_recovers_without_duplicates(ca
         rows = venues.confirmed[ref]
         action = action_for(task, spec, ref, rows)
         preview = spec.build_preview(action)
-        assert "Hearts" in preview.title and "알림" in preview.notice
+        assert "Iris" in preview.title and "알림" in preview.notice
         for field, row in zip(preview.fields, rows, strict=True):
             assert row.merchant in field.value and row.location in field.value
             assert f"{row.starts_at:%H:%M}~{row.ends_at:%H:%M}" in field.value
@@ -133,6 +133,7 @@ def test_hearts_schedule_approval_is_separate_and_recovers_without_duplicates(ca
         recovered = await spec.recover(action)
         assert recovered.operation_id == action.operation_id
         assert recovered.outcome == ToolOutcome.SUCCEEDED
+        assert recovered.data["destination"] == "Iris"
         assert recovered.data["device_calendar"] is recovered.data["reminder"] is False
         assert len(recovered.data["entries"]) == 2
         again = action_for(task, spec, ref, rows)
@@ -143,7 +144,7 @@ def test_hearts_schedule_approval_is_separate_and_recovers_without_duplicates(ca
     asyncio.run(scenario())
 
 
-def test_hearts_schedule_rejects_unverified_ids_and_changed_approval(calendar):
+def test_iris_schedule_rejects_unverified_ids_and_changed_approval(calendar):
     async def scenario():
         task = request()
         venues, spec, ref = await setup(memory_storage(), task, calendar.original)
@@ -169,7 +170,7 @@ def test_hearts_schedule_rejects_unverified_ids_and_changed_approval(calendar):
     asyncio.run(scenario())
 
 
-def test_hearts_schedule_rolls_back_on_stop_and_preserves_edited_entries(calendar):
+def test_iris_schedule_rolls_back_on_stop_and_preserves_edited_entries(calendar):
     async def scenario():
         task = request()
         storage = memory_storage()
@@ -203,7 +204,7 @@ def test_hearts_schedule_rolls_back_on_stop_and_preserves_edited_entries(calenda
 
 
 @pytest.mark.runtime_db
-def test_hearts_schedule_reopens_and_verifies_postgres_without_touching_the_original(
+def test_iris_schedule_reopens_and_verifies_postgres_without_touching_the_original(
     reopen, monkeypatch
 ):
     def guard_pool(pool):

@@ -327,7 +327,7 @@ class KatClient:
             version = hashlib.sha256(
                 json.dumps([config, tool], sort_keys=True).encode()
             ).hexdigest()[:16]
-            name = f"Hearts-{version}"
+            name = f"Iris-{version}"
             agents = await self.request("GET", path, params={"direction": "OUTBOUND"})
             agent = next((a for a in agents if a["name"] == name), None)
             if agent is None:

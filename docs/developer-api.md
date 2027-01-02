@@ -1,7 +1,7 @@
 # 공용 개발 서버 API 키
 
 브라우저에서 공용 서버의 `/`을 열고 기존 개인 API 키를 입력한다. Postman과 로컬 스크립트에서는
-같은 키를 `X-API-Key` 헤더로 보낸다. 기존 팀원은 키를 다시 발급받을 필요가 없다.
+같은 키를 `X-API-Key` 헤더로 보낸다. OpenAPI에서 인증 방식 이름은 `IrisKey`다. 기존 팀원은 키를 다시 발급받을 필요가 없다.
 개발자 키는 개인별로 전달하고 앱 소스, 배포 바이너리, URL, 공유 문서에 넣지 않는다.
 
 | 경로 | 필요한 인증 |
@@ -210,7 +210,7 @@ unset key
 종료 후에는 [내 활동](interfaces.md#내-활동)을 `GET /api/runs/activities`로 조회하고 `DELETE /api/runs/activities/{activity_id}`로 한 건씩 삭제한다. 실행 ID와 활동 ID는 서로 다르다. 앱의 여러 최종 사용자가 같은 개발자 키를 공유하면 서버가 이들을 구분할 수 없다. 사용자별 인증이 필요하다.
 SSE는 헤더를 보낼 수 있는 클라이언트로 구독한다. 브라우저의 기본 EventSource에 키를 쿼리로 붙이지 않는다.
 API 클라이언트는 Origin을 생략할 수 있으며, 전송한다면 서버와 같은 HTTPS Origin이어야 한다.
-`mode`를 생략하면 서버의 [기본 대화 모델](../README.md#hearts-agent-playground)을 사용한다. `GET /api/config`의 `default_mode`가 `openai`이면 `openai_model`, `bedrock`이면 `bedrock_model`을 확인한다. `openai_auto`가 참이면 [작업별 모델 선택](development.md#자동-선택)을 사용한다. 이때도 요청의 `mode` 값은 `openai`다. `mode`를 직접 지정할 수도 있다. 두 모드 모두 서버에서 인증을 관리하며 추론 요금이 발생할 수 있다. 모델을 호출하지 않는 연결 시험은 `"mode": "mock"`을 명시한다.
+`mode`를 생략하면 서버의 [기본 대화 모델](../README.md#iris-agent-playground)을 사용한다. `GET /api/config`의 `default_mode`가 `openai`이면 `openai_model`, `bedrock`이면 `bedrock_model`을 확인한다. `openai_auto`가 참이면 [작업별 모델 선택](development.md#자동-선택)을 사용한다. 이때도 요청의 `mode` 값은 `openai`다. `mode`를 직접 지정할 수도 있다. 두 모드 모두 서버에서 인증을 관리하며 추론 요금이 발생할 수 있다. 모델을 호출하지 않는 연결 시험은 `"mode": "mock"`을 명시한다.
 
 SSE에서 `clarification`을 받으면 같은 키로 `GET /api/runs/{run_id}`를 조회한다. `waiting_clarification`이면 [추가 질문](interfaces.md#추가-질문)에 따라 `POST /api/runs/{run_id}/answer`에 `question_id`와 `option_id` 또는 `text`를 보낸다. 이후에는 기존 실행의 이벤트를 계속 구독한다.
 답변 요청의 응답이 끊기거나 503이면 같은 실행을 다시 조회한다. 조회도 503이면 조회만 재시도하고, 기존 질문 ID가 여전히 답변 대기 중일 때만 다시 답한다.
@@ -317,7 +317,7 @@ DEVELOPER_KEYS_ADMIN=<개인별 Basic 계정 중 관리자 한 명의 아이디>
   - `HEARTS_GOOGLE_CLIENT_IDS`: Google Cloud `hearts-dev`의 iOS 클라이언트 ID와 웹 클라이언트 ID(쉼표 구분). Android 앱의 ID 토큰은 앱에 넣은 웹 클라이언트 ID를 `aud`로 쓰므로, Android 클라이언트(패키지 이름·SHA-1 등록용) ID는 넣지 않아도 된다.
   - `HEARTS_GOOGLE_LOGIN_ALLOW`: `이메일=키 소유자 이름` 목록(쉼표 구분). 소유자 이름은 관리자가 발급하던 이름과 같게 두어야 같은 실행 기록을 본다.
   - `HEARTS_GOOGLE_SIGNUP=1`이면 목록에 없는 계정도 첫 로그인 때 개인 키를 받는다. 이때 목록은 생략할 수 있다. 기본값 `0`은 등록된 팀원에게만 발급한다. 설정을 바꾸면 API 컨테이너를 다시 만든다.
-  - 공개 가입자는 이메일이 바뀌어도 같은 Google 계정이면 같은 기록을 본다. 기존 팀원 연결은 우선하므로 목록을 유지하고 공개 가입자의 이메일을 다른 소유자에 연결하지 않는다. 공개 가입자에게는 웹과 API 모두 팀 통계 조회를 허용하지 않는다. 일반 전화에는 팀원과 같은 [발신 규칙](kat-calls.md#hearts-호출-흐름)을 적용한다.
+  - 공개 가입자는 이메일이 바뀌어도 같은 Google 계정이면 같은 기록을 본다. 기존 팀원 연결은 우선하므로 목록을 유지하고 공개 가입자의 이메일을 다른 소유자에 연결하지 않는다. 공개 가입자에게는 웹과 API 모두 팀 통계 조회를 허용하지 않는다. 일반 전화에는 팀원과 같은 [발신 규칙](kat-calls.md#iris-호출-흐름)을 적용한다.
   - 공개 가입을 끄면 목록 밖 계정에 새 키를 발급하지 않는다. 이미 발급된 키는 만료 또는 폐기될 때까지 유효하다. 전체 일일 예산은 그대로 적용되며 개인 한도는 같은 소유자의 모든 키를 합산한다.
 - 기존 프록시를 쓴다면 [Nginx 예시](../deploy/playground.nginx.conf.example)의 `/api/auth/google` 블록을 적용한다. 로그인과 같은 요청 제한을 쓴다.
 - Google Cloud 사용자 유형은 외부로 설정한다. [기본 로그인](https://support.google.com/cloud/answer/15549945?hl=ko)은 `openid email`만 요청하므로 테스트 모드에서도 테스트 사용자 등록이 필요 없다. 캘린더 읽기는 별도로 권한을 요청한다.

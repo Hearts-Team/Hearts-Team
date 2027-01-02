@@ -3465,6 +3465,8 @@ def test_playground_loop_picker_is_explicit_and_restores_the_same_run(playground
 
     page.route("**/runs/read", accept)
     page.route("**/runs", accept)
+    expect(page).to_have_title("Iris Agent Playground")
+    expect(page.locator(".brand")).to_have_text("Iris")
     expect(page.locator("#defaultLoop")).to_be_checked()
     start(page, "월요일 일정")
     emit(page, "result", {"run_id": "r1", "status": "completed", "message": "기존 답변"})
@@ -3550,7 +3552,7 @@ def test_gateway_only_changes_explicit_openai_starts(playground):
     expect(gateway).to_have_value("")
     gateway.select_option("luna")
     page.route("**/config", lambda route: route.fulfill(json={"openai_model": None}))
-    page.evaluate("dispatchEvent(new Event('hearts:config'))")
+    page.evaluate("dispatchEvent(new Event('iris:config'))")
     expect(gateway).to_be_disabled()
     expect(gateway.locator("option:checked")).to_have_text("OpenAI 설정 필요")
 
@@ -3719,7 +3721,7 @@ def test_tools_loop_requires_current_web_capability_and_configured_model(playgro
     expect(page.locator("#send")).to_be_enabled()
 
     config["read_tools"] = {"browser": False, "calendar": False}
-    page.evaluate("dispatchEvent(new Event('hearts:config'))")
+    page.evaluate("dispatchEvent(new Event('iris:config'))")
     expect(tools).to_be_disabled()
     expect(tools).to_be_checked()
     expect(page.locator("#send")).to_be_disabled()
@@ -3871,7 +3873,7 @@ def test_queue_requires_server_support_and_never_falls_back_silently(playground)
     reload_playground(page)
     queue.check()
     page.route("**/config", lambda route: route.fulfill(json={"runtime_7a": False}))
-    page.evaluate("dispatchEvent(new Event('hearts:config'))")
+    page.evaluate("dispatchEvent(new Event('iris:config'))")
     expect(queue).to_be_disabled()
     expect(queue).to_be_checked()
     page.locator("#question").fill("월요일 일정")
@@ -3942,7 +3944,7 @@ def test_browser_retry_does_not_switch_routes_on_config_refresh(playground):
     page.locator("#send").click()
     expect(page.locator(".answer")).to_contain_text("접수 여부")
     enable_queue(page, browser_sessions=False)
-    page.evaluate("dispatchEvent(new Event('hearts:config'))")
+    page.evaluate("dispatchEvent(new Event('iris:config'))")
     expect(picker).to_be_disabled()
     expect(picker).to_have_value("14-8-1")
     page.locator("#question").fill("문서 제목")
@@ -3950,7 +3952,7 @@ def test_browser_retry_does_not_switch_routes_on_config_refresh(playground):
     expect(page.locator("#hint")).to_contain_text("공개 브라우저 설정 필요")
     assert len(posts) == 1
     enable_queue(page, browser_sessions=True)
-    page.evaluate("dispatchEvent(new Event('hearts:config'))")
+    page.evaluate("dispatchEvent(new Event('iris:config'))")
     expect(picker).to_be_enabled()
     page.locator("#send").click()
     expect(page.locator(".answer").nth(1)).to_contain_text("접수 여부")

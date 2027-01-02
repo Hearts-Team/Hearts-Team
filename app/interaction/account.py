@@ -17,7 +17,7 @@ from app.core.developer_keys import digest
 from app.integration.login_email import forget_email
 from app.integration.widget_store import owner_key
 from app.interaction import ai_consent
-from app.interaction.widget_provider import HeartsWidgets
+from app.interaction.widget_provider import IrisWidgets
 from app.runtime.checkpoint import RuntimeStore
 from app.runtime.live_time import live_time_prefix
 from app.runtime.queued_turn import erase_turns
@@ -166,7 +166,7 @@ async def delete_account(request: Request, x_confirm_deletion: Literal["delete"]
         for scope in scopes:
             await request.state.memory_proposals.stop_for_deletion(scope)
             widgets = request.app.state.widget_provider
-            if isinstance(widgets, HeartsWidgets):
+            if isinstance(widgets, IrisWidgets):
                 await widgets.stop_for_deletion(scope)
         async with store.conn.connection() as conn, conn.transaction():
             # SQL 함수가 발급과 같은 잠금을 잡고 키의 소유자·유효성을 재검사한다.

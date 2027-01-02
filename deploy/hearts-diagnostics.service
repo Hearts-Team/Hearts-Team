@@ -1,5 +1,5 @@
 [Unit]
-Description=Forward allowlisted Hearts runtime diagnostics
+Description=Forward allowlisted Iris runtime diagnostics
 After=docker.service network-online.target
 Wants=network-online.target
 StartLimitIntervalSec=0

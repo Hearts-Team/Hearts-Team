@@ -1,4 +1,4 @@
-"""Hearts 일정과 본인이 연결한 Google 일정을 함께 답한다. 실제 계정과 네트워크를 쓰지 않는다."""
+"""Iris 일정과 본인이 연결한 Google 일정을 함께 답한다. 실제 계정과 네트워크를 쓰지 않는다."""
 
 import asyncio
 import json
@@ -73,7 +73,7 @@ def test_google_events_join_in_time_order_without_ids_or_details(monkeypatch):
     )
     shown = ask(monkeypatch, entries, google, for_user=True)
     assert shown.splitlines() == [
-        f"{DAY} Hearts와 Google 일정과 마감 (한국 시간)",
+        f"{DAY} Iris와 Google 일정과 마감 (한국 시간)",
         '종일 · "휴가" · Google',
         '09:00 – 10:00 · "회의" · Google',
         '12:00 – 13:00 · "점심"',
@@ -96,14 +96,14 @@ def test_an_unread_calendar_is_never_an_empty_day(monkeypatch, for_user):
     def answer(google, entries=()):
         return ask(monkeypatch, entries, google, for_user)
 
-    nothing = f"{DAY} Hearts에 저장된 일정이나 마감이 없습니다."
+    nothing = f"{DAY} Iris에 저장된 일정이나 마감이 없습니다."
     assert answer(None) == nothing
 
     async def never_linked(period):
         return None
 
     assert answer(never_linked) == nothing
-    assert answer(reader()) == f"{DAY} Hearts와 Google 캘린더에 일정이나 마감이 없습니다."
+    assert answer(reader()) == f"{DAY} Iris와 Google 캘린더에 일정이나 마감이 없습니다."
     for code in ("revoked", "unavailable"):
         lost = reader(error=ResourceReadError(code))
         assert answer(lost) == f"{nothing}\n{schedule._UNREAD}"

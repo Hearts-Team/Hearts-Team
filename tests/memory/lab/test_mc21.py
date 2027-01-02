@@ -13,6 +13,7 @@ from uuid import uuid4
 import pytest
 
 from app.contracts import Context, Event, Memory, Scope, Task
+from app.memory.extraction import split_day
 from app.runtime.checkpoint import memory_storage
 from tests.memory.lab import bundles
 from tests.memory.test_conversation import Script, said
@@ -65,6 +66,23 @@ def test_the_bundle_is_valid_and_the_question_does_not_hold_the_answer(tmp_path)
     assert {row.text for row in iter_rows(root / QUERIES, QueryRow)} == {pilot.QUESTION}
 
 
+@pytest.mark.parametrize("name", ["Iris", "Hearts"])
+def test_product_adapter_never_learns_the_quoted_answer(name):
+    owner = Scope.model_validate(bundles.scope("one"))
+    model = Script(remember=[said("나는 아침이 좋아"), said("나는 저녁이 좋아")], seen=[])
+    run = Run(run_id="r", resources={"store": memory_storage().store, "model": model})
+    text = f"{name}의 이전 메시지\n> 나는 아침이 좋아\n\n나는 저녁이 좋아"
+
+    async def scenario():
+        async with open_adapter("iris", owner, run) as adapter:
+            event = Event.model_validate(bundles.talk("A", bundles.scope("one"), text))
+            await adapter.ingest(event, at=pilot.START)
+            task = Task(task_id=uuid4(), scope=owner, source="user", goal=pilot.QUESTION)
+            return (await adapter.context(task, at=pilot.START)).memories
+
+    assert [split_day(m.text)[0] for m in asyncio.run(scenario())] == ["나는 저녁이 좋아"]
+
+
 def test_one_open_adapter_can_store_and_then_forget():
     owner = Scope.model_validate(bundles.scope("one"))
     at = pilot.START
@@ -73,7 +91,7 @@ def test_one_open_adapter_can_store_and_then_forget():
     run = Run(run_id="r", resources={"store": store, "model": model})
 
     async def scenario():
-        async with open_adapter("hearts", owner, run) as adapter:
+        async with open_adapter("iris", owner, run) as adapter:
             task = Task(task_id=uuid4(), scope=owner, source="user", goal=pilot.QUESTION)
             first = bundles.talk("A", bundles.scope("one"), "나는 늦은 저녁이 싫어")
             await adapter.ingest(Event.model_validate(first), at=at)
@@ -116,7 +134,7 @@ def answer_inputs(run):
 
 @pytest.fixture
 def play(tmp_path):
-    def run(name="run", restart_after=None, variant="hearts", **bundle):
+    def run(name="run", restart_after=None, variant="iris", **bundle):
         data = pilot.write_bundle(tmp_path / f"{name}-data", **bundle)
         ok = replay.replay(data, tmp_path / name, restart_after, variant, answer=True)
         return ok, tmp_path / name
@@ -130,12 +148,12 @@ def test_pilot_observes_three_people_in_three_implementations(tmp_path):
     command = [sys.executable, "-m", "tools.memory_lab", "pilot", "--run", str(run)]
     done = subprocess.run(command, cwd=db.ROOT, capture_output=True, text=True)
     assert done.returncode == 0, done.stderr
-    assert decisions(run / "hearts") == decisions(run / "recent") == [NO, YES, UNKNOWN]
+    assert decisions(run / "iris") == decisions(run / "recent") == [NO, YES, UNKNOWN]
     assert decisions(run / "none") == [UNKNOWN] * 3
-    assert answer_inputs(run / "hearts") == [[SAID[0]], [SAID[1]], []]
+    assert answer_inputs(run / "iris") == [[SAID[0]], [SAID[1]], []]
     assert {row.status for name in pilot.VARIANTS for row in traces(run / name)} == {"ok"}
 
-    rows = [row for row in traces(run / "hearts") if row.case_id == "person-1"]
+    rows = [row for row in traces(run / "iris") if row.case_id == "person-1"]
     # 저장, 조회, 최종 입력이 같은 키와 원본으로 이어진다. 본인 기억뿐이라 선별 모델은 부르지 않는다.
     store = next(row for row in rows if row.stage == "store").detail.model_extra
     retrieve = next(row for row in rows if row.stage == "retrieve").detail.model_extra
@@ -148,9 +166,9 @@ def test_pilot_observes_three_people_in_three_implementations(tmp_path):
 
     report = json.loads((run / "report/mc21.json").read_text())
     assert report["answered_without_memory"] == [] and report["product_turn_error"] is None
-    hearts, recent = report["variants"]["hearts"], report["variants"]["recent"]
-    assert [person["unobserved"] for person in hearts.values()] == [[]] * 3
-    assert [person["state_changed_by_query"] for person in hearts.values()] == [False] * 3
+    iris, recent = report["variants"]["iris"], report["variants"]["recent"]
+    assert [person["unobserved"] for person in iris.values()] == [[]] * 3
+    assert [person["state_changed_by_query"] for person in iris.values()] == [False] * 3
     # 보이지 않는 단계를 지어내지 않는다.
     assert recent["person-1"]["unobserved"] == ["retrieve", "store"]
     assert recent["person-1"]["state_changed_by_query"] is None
@@ -250,5 +268,5 @@ def test_asking_again_does_not_change_the_answer(tmp_path):
         rows += [row | {"query_id": "again"} for row in rows]
         (data / name).write_text("".join(json.dumps(row) + "\n" for row in rows))
     bundles.seal(data)
-    assert replay.replay(data, tmp_path / "run", variant="hearts", answer=True)
+    assert replay.replay(data, tmp_path / "run", variant="iris", answer=True)
     assert decisions(tmp_path / "run") == [NO, NO, YES, YES, UNKNOWN, UNKNOWN]

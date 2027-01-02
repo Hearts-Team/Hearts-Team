@@ -30,7 +30,7 @@ uv run --locked python -m tools.public_catalog search '인천공항 주차 가�
 uv run --locked python -m tools.public_catalog evaluate
 ```
 
-[Playground](../README.md#hearts-agent-playground)의 OpenAI와 Bedrock 실행에서는 인증키와 승인 ID를 모두 설정해야 공공 조회가 켜진다. 계정이 선택되지 않은 실행에 한해 다음 서버 환경 변수를 읽는다. 키를 소스나 대화에 넣지 않는다.
+[Playground](../README.md#iris-agent-playground)의 OpenAI와 Bedrock 실행에서는 인증키와 승인 ID를 모두 설정해야 공공 조회가 켜진다. 계정이 선택되지 않은 실행에 한해 다음 서버 환경 변수를 읽는다. 키를 소스나 대화에 넣지 않는다.
 
 | 변수 | 동작 |
 | --- | --- |

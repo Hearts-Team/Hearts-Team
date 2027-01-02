@@ -1,6 +1,6 @@
 # Memory & Consistency
 
-The language for how Hearts stores, forgets, and tests what a user said. Write each term in English as spelled here, in Korean text too.
+The language for how Iris stores, forgets, and tests what a user said. Write each term in English as spelled here, in Korean text too.
 
 ## Language
 

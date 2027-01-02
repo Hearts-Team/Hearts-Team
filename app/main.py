@@ -20,7 +20,7 @@ def create_app() -> FastAPI:
         from app.runtime.frontend import create_frontend
 
         return create_frontend()
-    app = FastAPI(title="Hearts")
+    app = FastAPI(title="Iris")
     # Docker 상태 검사는 Playground와 무관하게 같은 경로를 사용한다.
     app.get("/health")(health)
     if mode == "shared":

@@ -170,7 +170,7 @@ def test_text_only_select_then_approve_and_save(monkeypatch, event, calendar, al
             decision = "응 예약해줘" if not index or allow else "아니, 예약하지 마"
             count = len(seen)
             assert (
-                exchange(client, "Hearts의 이전 메시지\n> " + decision + "\n\n알겠어요", run_id)[1]
+                exchange(client, "Iris의 이전 메시지\n> " + decision + "\n\n알겠어요", run_id)[1]
                 == prompt
             )
             repeated = exchange(client, select, run_id)[1]
@@ -214,14 +214,14 @@ def test_text_only_select_then_approve_and_save(monkeypatch, event, calendar, al
         )
         monkeypatch.setattr(runs, "build_model", lambda mode: model)
         run_id, question = exchange(client, "확정한 내용을 내 일정에 추가해 주세요.")
-        assert "Hearts 일정" in question and "알림은 등록하지 않습니다" in question
+        assert "Iris 일정" in question and "알림은 등록하지 않습니다" in question
         assert calendar.inserts == 0
         decision = "일정에 추가해 줘" if allow else "저장하지 마"
         queue("approve" if allow else "reject")
         result = exchange(client, decision, run_id)[1]
         assert "알림도 등록했습니다" not in result
         if allow:
-            assert "Hearts" in result and "성공" in result and "알림은 등록하지 않습니다" in result
+            assert "Iris" in result and "성공" in result and "알림은 등록하지 않습니다" in result
         else:
             assert "거절" in result
         assert post(client, decision).status_code == 409
@@ -454,7 +454,7 @@ def test_booking_receipt_survives_later_decision_or_read_failure(
         else:
             _, text = exchange(client, "아니" if after == "reject" else "응 예약해줘", run_id)
         if after in ("calendar", "disconnect"):
-            assert str(reservation) in text and "Hearts 일정" in text
+            assert str(reservation) in text and "Iris 일정" in text
             count = len(intents[1])
             repeated = exchange(client, "응 예약해줘", run_id)[1]
             assert repeated.startswith(text) and "다른 말" in repeated

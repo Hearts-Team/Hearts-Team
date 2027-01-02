@@ -30,7 +30,7 @@ REASONS = frozenset(
         "InternalServerError ServiceUnavailable Shutdown"
     ).split()
 )
-_sending = ContextVar("hearts_apns_sending", default=False)
+_sending = ContextVar("iris_apns_sending", default=False)
 
 
 def _outside_apns(_record):
@@ -140,7 +140,7 @@ class APNs:
                 },
                 json={
                     "aps": {
-                        "alert": "Hearts에 새 소식이 있어요.",
+                        "alert": "Iris에 새 소식이 있어요.",
                         "sound": "default",
                         "category": "hearts.booking." + push.kind,
                     },

@@ -22,7 +22,7 @@ def hearts_client() -> httpx.Client:
         # 절대 URL이나 리다이렉트로 목적지가 바뀌어도 키를 전달하지 않는다.
         url = request.url
         if url.netloc != SERVER.netloc or url.scheme != "https" or not url.path.startswith("/api/"):
-            raise ValueError("Hearts 공용 서버의 /api/ 경로만 호출할 수 있습니다.")
+            raise ValueError("Iris 공용 서버의 /api/ 경로만 호출할 수 있습니다.")
         request.headers["X-API-Key"] = key
 
     return httpx.Client(

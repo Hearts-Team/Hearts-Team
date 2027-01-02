@@ -74,9 +74,9 @@ _FIELDS = {"문서 제목": title_goal, "설치 명령": installation_goal}
 def _agenda_goal(task: Task, name: str, label: str, day: str) -> ReadGoal:
     def answer(text: str) -> str | None:
         # 본인 표시 전용 연결기의 확인된 날짜와 결과만 인용한다. 실패는 빈 일정이 아니다.
-        if text == f"{day} Hearts에 저장된 일정이나 마감이 없습니다.":
+        if text == schedule.empty_day(day):
             return text
-        prefix = f"{day} Hearts 일정과 마감 (한국 시간)\n"
+        prefix = schedule.display_title(day) + "\n"
         return text if text.startswith(prefix) and text[len(prefix) :].strip() else None
 
     return ReadGoal(

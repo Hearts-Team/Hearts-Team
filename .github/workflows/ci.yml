@@ -482,8 +482,8 @@ jobs:
           with sync_playwright() as pw:
               browser = pw.chromium.launch(chromium_sandbox=True)
               page = browser.new_page()
-              page.set_content("<p>Hearts</p>")
-              assert page.inner_text("p") == "Hearts" and page.screenshot()
+              page.set_content("<p>Iris</p>")
+              assert page.inner_text("p") == "Iris" and page.screenshot()
               browser.close()
           PY
           curl -fsS http://127.0.0.1:8000/health | jq -e '.status == "ok"'

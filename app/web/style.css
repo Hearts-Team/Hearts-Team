@@ -54,7 +54,7 @@ p,small { color:var(--muted); word-break:keep-all }
 .question,.answer { white-space:pre-wrap; word-break:keep-all; overflow-wrap:anywhere; line-height:1.75 }
 .question { background:#f3f4f7; justify-self:end; padding:12px 18px; border-radius:18px 18px 4px; max-width:85% }
 .answer { padding:0 0 12px 40px; position:relative }
-.answer::before { content:"Hearts"; display:block; font-weight:700; margin-bottom:6px }
+.answer::before { content:"Iris"; display:block; font-weight:700; margin-bottom:6px }
 .answer::after { content:""; position:absolute; width:29px; height:29px; left:0; top:0; background:url(heart.svg) center/contain }
 .answer-usage,.answer-metrics { display:flex; flex-wrap:wrap; align-items:center; gap:6px 14px }
 .answer-usage {
@@ -94,8 +94,8 @@ footer { padding:14px 0 22px; text-align:center }
 .loop-options input:disabled:not(:checked) + span { opacity:.52 }
 #queueRuntime:checked + span,#readLoop:checked + span,#toolsLoop:checked + span,#wsTransport:checked + span { color:#b7233a }
 #transportNotice:not(:empty) { margin-bottom:8px; font-size:13px; color:#884109; text-align:left }
-.answer.read-loop::before { content:"Hearts · 7c · 가상 조회" }
-.answer.tools-loop::before { content:"Hearts · 7c · 실제 조회" }
+.answer.read-loop::before { content:"Iris · 7c · 가상 조회" }
+.answer.tools-loop::before { content:"Iris · 7c · 실제 조회" }
 #chat:has(#readLoop:checked,#toolsLoop:checked) #hint { line-height:1.45 }
 @media (max-height:790px) {
   .run-options { margin-bottom:6px }

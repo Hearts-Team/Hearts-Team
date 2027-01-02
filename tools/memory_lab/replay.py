@@ -26,7 +26,7 @@ from app.memory.extraction import EXTRACT_PROMPT
 from app.memory.retrieval import SELECT_PROMPT
 from app.runtime.graph import MEMORY_RULES, READ_PROMPTS
 from tools.memory_lab import db
-from tools.memory_lab.adapters import FACTORIES, Access, Refused
+from tools.memory_lab.adapters import FACTORIES, PRODUCT_VARIANT, Access, Refused
 from tools.memory_lab.schema import (
     EVENTS,
     QUERIES,
@@ -569,8 +569,8 @@ def replay(
     if variant is not None and variant not in FACTORIES:
         raise db.LabError(f"등록하지 않은 구현입니다: {variant}")
     name = variant or "product"
-    if variant == "hearts":
-        # 제품 재생이 곧 hearts다. 저장과 모델 호출까지 관측하는 경로로 보낸다.
+    if variant == PRODUCT_VARIANT:
+        # Iris는 제품 구현이다. 저장과 모델 호출까지 관측하는 경로로 보낸다.
         variant = None
     if variant is not None and restart_after:
         raise db.LabError("--restart-after는 DB에 저장하는 제품 재생에만 쓸 수 있습니다.")

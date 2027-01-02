@@ -428,7 +428,7 @@ class BedrockLimiter:
 def shared_limiter() -> BedrockLimiter:
     # 루프가 직접 보관해야 다른 루프가 호출해도 진행 중인 자리와 429 대기가 유지된다.
     loop = asyncio.get_running_loop()
-    limiter = getattr(loop, "_hearts_bedrock_limiter", None)
+    limiter = getattr(loop, "_iris_bedrock_limiter", None)
     if limiter is None:
         try:
             mode = Allocation(os.getenv("HEARTS_LLM_ALLOCATION", "shared"))
@@ -436,5 +436,5 @@ def shared_limiter() -> BedrockLimiter:
             # 잘못된 배정 설정은 모델 요청을 만들기 전의 정책 보류다.
             raise BudgetExceeded("policy_unavailable") from None
         limiter = BedrockLimiter(policy=Policy(mode))
-        setattr(loop, "_hearts_bedrock_limiter", limiter)
+        setattr(loop, "_iris_bedrock_limiter", limiter)
     return limiter

@@ -159,7 +159,7 @@ def create_app() -> FastAPI:
         if at:
             clock.enter_context(virtual_clock(at))
 
-    app = FastAPI(title="Hearts Memory Playground")
+    app = FastAPI(title="Iris Memory Playground")
     # 화면 파일을 "/"에 연결하기 전에 등록해야 이 경로가 먼저 쓰인다.
     app.include_router(routes)
     install_playground(app, shared=False)

@@ -20,7 +20,7 @@ class ProviderError(ValueError):
 
 @dataclass(slots=True)
 class ApiAttempt:
-    name: Literal["tavily", "exa", "public_data", "odcloud", "hearts_agenda", "google_calendar"]
+    name: Literal["tavily", "exa", "public_data", "odcloud", "iris_agenda", "google_calendar"]
     op: Literal["search", "lookup", "list", "read", "update", "verify"]
     http_status: int | None = None
     empty: bool = False
@@ -35,7 +35,7 @@ class ApiAttempt:
     def response_wait(self, deadline: asyncio.Timeout | None = None):
         """전송을 기다리는 실행에만 하위 단계를 추가한다. 기존 api 기록은 원래 부모에 남긴다."""
         tracker = active_usage.get()
-        if tracker is None or self.name == "hearts_agenda":
+        if tracker is None or self.name == "iris_agenda":
             yield
             return
         if self.name in ("tavily", "exa"):
@@ -85,7 +85,7 @@ class ApiAttempt:
 
     def __exit__(self, exc_type, error, traceback):
         reason = self._failure(error)
-        server = self.name == "hearts_agenda" or reason in {"internal_error", "page_limit"}
+        server = self.name == "iris_agenda" or reason in {"internal_error", "page_limit"}
         status = self.http_status
         has_status = type(status) is int and 100 <= status <= 599
         keep_event(

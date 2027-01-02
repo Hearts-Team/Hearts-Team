@@ -41,9 +41,11 @@ def test_shared_access_without_key_store(shared, monkeypatch):
     ]:
         denied = client.post("/runs", json={"message": "월요일"}, headers=headers | override)
         assert denied.status_code == 403
-    assert "Hearts Agent Playground" in client.get("/", headers=headers).text
+    assert "Iris Agent Playground" in client.get("/", headers=headers).text
     config = client.get("/config", headers=headers)
     assert config.json()["shared"] is True
+    assert "Iris" in config.json()["system_prompt"]
+    assert "Hearts" not in config.json()["system_prompt"]
     assert headers["X-Hearts-Proxy-Key"] not in config.text
     assert config.json()["developer_keys"] is False
     assert client.get(MANAGE, headers=headers).status_code == 404

@@ -63,7 +63,7 @@ async def _browser(stage: str, **options) -> _Result:
         stage
     ]
     data = await run_script(
-        f"Hearts 네이버쇼핑 {label}",
+        f"Iris 네이버쇼핑 {label}",
         script,
         {"stage": stage, **options},
         seconds=75 if stage == "select" else 40,

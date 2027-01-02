@@ -1,4 +1,4 @@
-"""장부에서 확인한 예약만 별도 승인으로 본인의 Hearts 일정에 추가한다."""
+"""장부에서 확인한 예약만 별도 승인으로 본인의 Iris 일정에 추가한다."""
 
 from collections.abc import Callable
 from datetime import datetime
@@ -116,7 +116,7 @@ def agenda_spec(
     def preview(action: Action) -> ApprovalPreview:
         rows = match(action).evidence.rows
         return ApprovalPreview(
-            title=f"Hearts 일정 {len(rows)}건 추가",
+            title=f"Iris 일정 {len(rows)}건 추가",
             fields=tuple(
                 ApprovalField(
                     label=f"일정 {i} (한국 시간)",
@@ -125,8 +125,8 @@ def agenda_spec(
                 )
                 for i, r in enumerate(rows, 1)
             ),
-            notice="원래 약속을 유지하고 Hearts에만 저장합니다. 휴대폰 캘린더와 알림은 등록하지 않습니다.",
-            approve_label="Hearts 일정에 저장",
+            notice="원래 약속을 유지하고 Iris에만 저장합니다. 휴대폰 캘린더와 알림은 등록하지 않습니다.",
+            approve_label="Iris 일정에 저장",
         )
 
     async def apply(action: Action, evidence: _Evidence, *, write: bool) -> ToolResult:
@@ -183,7 +183,7 @@ def agenda_spec(
             operation_id=action.operation_id,
             outcome=ToolOutcome.SUCCEEDED if len(entries) == len(ids) else ToolOutcome.PARTIAL,
             data={
-                "destination": "Hearts",
+                "destination": "Iris",
                 "entries": entries,
                 "device_calendar": False,
                 "reminder": False,
@@ -197,7 +197,7 @@ def agenda_spec(
     async def save_venue_schedule(
         event_ref: str, reservation_ids: list[UUID], *, evidence: _Evidence, action: Action
     ) -> ToolResult:
-        """venue_reservations로 확인한 예약을 별도 승인 후 Hearts 일정에 추가한다. 휴대폰 캘린더 저장과 알림은 지원하지 않는다."""
+        """venue_reservations로 확인한 예약을 별도 승인 후 Iris 일정에 추가한다. 휴대폰 캘린더 저장과 알림은 지원하지 않는다."""
         saved = match(action)
         if (
             event_ref != saved.event_ref
@@ -209,7 +209,7 @@ def agenda_spec(
 
     return ToolSpec(
         tool=save_venue_schedule,
-        display_name="Hearts 일정 저장",
+        display_name="Iris 일정 저장",
         needs_approval=True,
         prepare=prepare,
         target_key=lambda args: ",".join(sorted(args["reservation_ids"])),

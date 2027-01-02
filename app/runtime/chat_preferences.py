@@ -23,7 +23,7 @@ from app.contracts import (
 from app.contracts._base import Contract
 from app.contracts.interfaces import ActionConflict, Arguments, ToolSpec
 from app.core.usage import active_usage
-from app.memory.conversation import enabled
+from app.memory.conversation import QUOTE_HEADER, enabled
 from app.memory.extraction import SEOUL, judge
 from app.memory.personalization import (
     QUESTIONS,
@@ -92,7 +92,7 @@ def reply_text(text: str) -> str | None:
         if not _choices(text):
             return None
         text = text.partition("\n\n")[2].strip()
-    if _PREFIX.strip() in text or "Hearts의 이전 메시지" in text:
+    if _PREFIX.strip() in text or QUOTE_HEADER.search(text):
         return None
     if any(line.lstrip().startswith(">") for line in text.splitlines()):
         return None

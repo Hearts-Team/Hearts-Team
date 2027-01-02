@@ -12,14 +12,14 @@
 
 ## 선택한 예약처 연결
 
-한 계정의 일정 한 건만 연결한다. 사용자 동의와 예약처의 승인된 인터페이스가 모두 필요하다. 아래 계약은 Hearts에서 구현한 요청 형식이다. 임의의 병원이나 KAT가 이 API를 지원한다고 가정하지 않는다.
+한 계정의 일정 한 건만 연결한다. 사용자 동의와 예약처의 승인된 인터페이스가 모두 필요하다. 아래 계약은 Iris에서 구현한 요청 형식이다. 임의의 병원이나 KAT가 이 API를 지원한다고 가정하지 않는다.
 
 서버 밖 비밀 저장소가 제공하는 절대 경로의 JSON 파일을 서버 계정만 읽을 수 있게 한다. `HEARTS_BOOKING_PARTNER_FILE`로 지정하고 서버를 시작한다. Compose는 기본 파일에 `docker-compose.booking.yml`을 추가한다. 실제 사용자 정보나 키를 프로젝트 또는 로그에 쓰지 않는다.
 
 | 필드 | 용도 |
 | --- | --- |
 | owner | 인증된 user_id, assistant_id, account_id가 일치하는 Scope |
-| source_id, source_revision | Hearts 일정의 event_id, revision. 문의처를 저장했다면 갱신된 원본을 사용한다. |
+| source_id, source_revision | Iris 일정의 event_id, revision. 문의처를 저장했다면 갱신된 원본을 사용한다. |
 | destination, number | 승인한 문의처 이름과 허용 목록에 등록된 번호 |
 | origin, clinic, token | 예약처와 합의한 HTTPS 호스트, 지점 ID 및 제한된 접근 토큰 |
 | name, expires_at | 전달에 동의한 이름과 시각대가 포함된 동의 만료 시각 |
@@ -27,7 +27,7 @@
 | original_reservation | 변경할 때 예약처에서 지정한 기존 예약의 참조 |
 | google | 변경할 때만 계정 account_id, 원본 event_id와 etag, 해당 계정의 유효한 token을 지정한다. |
 
-서버는 Google 계정의 기본 캘린더에서 원본 ID와 버전, 시각을 대조하고 후보 구간이 비었는지 조회한다. Hearts의 원본과 Google 원본은 사전에 대응시켜야 한다. 전체 Google 일정을 Hearts로 복제하지 않는다. 시범 설정은 단기 토큰을 전제로 하며 만료 시 새로 연결해야 한다.
+서버는 Google 계정의 기본 캘린더에서 원본 ID와 버전, 시각을 대조하고 후보 구간이 비었는지 조회한다. Iris의 원본과 Google 원본은 사전에 대응시켜야 한다. 전체 Google 일정을 Iris로 복제하지 않는다. 시범 설정은 단기 토큰을 전제로 하며 만료 시 새로 연결해야 한다.
 
 ## 예약처 요청과 재조회
 

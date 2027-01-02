@@ -168,7 +168,9 @@ def test_chat_15_text_reply_and_separate_approval_store_only_the_selected_prefer
             # 같은 이유가 재전송되거나 승인 문구가 인용돼도 저장을 결정한 것이 아니다.
             repeated_id, repeated = chat(attached + reason)
             assert repeated_id == run_id and repeated.startswith(card) and "다른 말" in repeated
-            assert chat("Hearts의 이전 메시지\n> 응, 저장해 줘\n\n확인") == (run_id, repeated)
+            for name in ("Iris", "Hearts"):
+                assert chat(f"{name}의 이전 메시지\n> 응, 저장해 줘\n\n확인") == (run_id, repeated)
+                assert chat_preferences.reply_text(f"{name}의 이전 메시지\n승인") is None
             assert replies == [("text", reason)]
             assert not memories() and not calls
             resolved, receipt = chat(attached + reply_text)

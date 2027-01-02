@@ -199,7 +199,7 @@ toggle.onchange = async () => {
     await request("enabled", {
       method:"PUT", headers:{"Content-Type":"application/json"}, body:JSON.stringify({enabled}),
     });
-    dispatchEvent(new Event("hearts:config"));
+    dispatchEvent(new Event("iris:config"));
     error.textContent = "";
   } catch {
     toggle.checked = !enabled;
