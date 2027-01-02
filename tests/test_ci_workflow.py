@@ -1,7 +1,11 @@
 """Backend CI 워크플로 배선, booking_phone_db 마커 정합성, 배포 게이트 무우회를 검증한다."""
 
 import ast
+import json
+import os
 import re
+import subprocess
+import sys
 from itertools import product
 from pathlib import Path
 
@@ -76,22 +80,6 @@ def _eval_selective_job(event_name: str, selected: str, run_id: str, passed: str
     )
 
 
-def _eval_check_gate(
-    *,
-    event_name: str,
-    run_id: str,
-    plan_result: str,
-    core_result: str,
-    runtime_result: str,
-) -> str:
-    should_run_gate = (event_name == "pull_request" or plan_result == "success") and run_id == ""
-    if not should_run_gate:
-        return "skipped"
-    if plan_result == "success" and core_result == "success" and runtime_result == "success":
-        return "success"
-    return "failure"
-
-
 CORE_ALWAYS_ON_JOBS = (
     "check",
     "check-core",
@@ -109,6 +97,55 @@ DEV_ONLY_SELECTIVE_JOBS = (
     ("browser-orders-ui", "browser_orders_ui"),
 )
 SELECTIVE_JOBS = (*PR_SELECTIVE_JOBS, *DEV_ONLY_SELECTIVE_JOBS)
+
+
+def test_check_requires_every_pr_job_except_explicit_scope_skips():
+    gate = JOBS["check"]
+    mandatory = {"plan", "check-core", "check-runtime", "docker", "gitleaks"}
+    assert set(gate["needs"]) == mandatory | {job for job, _ in PR_SELECTIVE_JOBS}
+    assert " ".join(gate["if"].split()) == (
+        "always() && (github.event_name == 'pull_request' || "
+        "(needs.plan.result == 'success' && needs.plan.outputs.run_id == ''))"
+    )
+    step = gate["steps"][0]
+    assert step["if"] == "always()"
+    assert step["shell"] == "python"
+    assert step["env"]["NEEDS"] == "${{ toJSON(needs) }}"
+
+    scope = {key: "true" for _, key in PR_SELECTIVE_JOBS}
+    needs = {job: {"result": "success"} for job in gate["needs"]}
+    needs["plan"]["outputs"] = scope
+
+    def passed(event="pull_request"):
+        result = subprocess.run(
+            [sys.executable, "-I", "-c", step["run"]],
+            env=os.environ | {"NEEDS": json.dumps(needs), "GITHUB_EVENT_NAME": event},
+            capture_output=True,
+        )
+        return result.returncode == 0
+
+    assert passed()
+    for job in needs:
+        for outcome in ("failure", "cancelled", "skipped"):
+            needs[job]["result"] = outcome
+            assert not passed(), (job, outcome)
+        needs[job]["result"] = "success"
+    for job, key in PR_SELECTIVE_JOBS:
+        del scope[key]
+        needs[job]["result"] = "skipped"
+        assert not passed(), job
+        scope[key] = "false"
+        assert passed(), job
+        needs[job]["result"] = "failure"
+        assert not passed(), job
+        needs[job]["result"] = "skipped"
+    for event in ("push", "workflow_dispatch"):
+        assert not passed(event)
+    scope.clear()
+    for job, _ in PR_SELECTIVE_JOBS:
+        needs[job]["result"] = "success"
+    assert passed("push")
+    assert passed("workflow_dispatch")
 
 
 def _eval_merge_only_job(event_name: str, run_id: str, passed: str) -> bool:
@@ -291,16 +328,6 @@ def test_workflow_wiring_and_deploy_gate_never_bypass_selective_jobs():
     assert check_rt["needs"] == "plan"
     assert check_rt["if"] == "needs.plan.outputs.run_id == ''"
     assert "tests/runtime" in check_rt["steps"][-1]["run"]
-    check_gate = JOBS["check"]
-    assert check_gate["needs"] == ["plan", "check-core", "check-runtime"]
-    assert " ".join(check_gate["if"].split()) == (
-        "always() && (github.event_name == 'pull_request' || needs.plan.result == 'success') && "
-        "needs.plan.outputs.run_id == ''"
-    )
-    assert check_gate["steps"][0]["if"] == "always()"
-    assert 'test "$PLAN_RESULT" = "success"' in check_gate["steps"][0]["run"]
-    assert 'test "$CORE_RESULT" = "success"' in check_gate["steps"][0]["run"]
-    assert 'test "$RUNTIME_RESULT" = "success"' in check_gate["steps"][0]["run"]
 
     chromium_expected = {
         "playground-ui": (
@@ -406,59 +433,6 @@ def test_workflow_wiring_and_deploy_gate_never_bypass_selective_jobs():
             f"(needs.{job_id}.result == 'skipped' && needs.plan.outputs.run_id != '' && "
             f"needs.plan.outputs.{key}_passed == 'true'))"
         ) in deploy_if
-
-    # check 집계 잡 진리표: PR에서는 실패·취소 시 반드시 failure가 되어 브랜치 보호를 우회할 수 없다.
-    for plan_res, core_res, rt_res in product(
-        ("success", "failure", "cancelled"),
-        ("success", "failure", "cancelled", "skipped"),
-        ("success", "failure", "cancelled", "skipped"),
-    ):
-        expected_pr = (
-            "success"
-            if (plan_res, core_res, rt_res) == ("success", "success", "success")
-            else "failure"
-        )
-        assert (
-            _eval_check_gate(
-                event_name="pull_request",
-                run_id="",
-                plan_result=plan_res,
-                core_result=core_res,
-                runtime_result=rt_res,
-            )
-            == expected_pr
-        )
-    for event_name in ("push", "workflow_dispatch"):
-        assert (
-            _eval_check_gate(
-                event_name=event_name,
-                run_id="12",
-                plan_result="success",
-                core_result="skipped",
-                runtime_result="skipped",
-            )
-            == "skipped"
-        )
-        assert (
-            _eval_check_gate(
-                event_name=event_name,
-                run_id="",
-                plan_result="failure",
-                core_result="skipped",
-                runtime_result="skipped",
-            )
-            == "skipped"
-        )
-        assert (
-            _eval_check_gate(
-                event_name=event_name,
-                run_id="",
-                plan_result="success",
-                core_result="cancelled",
-                runtime_result="success",
-            )
-            == "failure"
-        )
 
     # 머지 후 실행 3개 잡 진리표: 모든 PR에서 항상 건너뛰고, push·workflow_dispatch는 미증명 시 반드시 실행한다.
     for run_id, passed in product(("", "12"), ("", "false", "true")):

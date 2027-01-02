@@ -107,7 +107,7 @@ uv run --locked python -m tools.memory_lab db test --workers 4 -- -m "memory_db 
 
 | CI 작업 | PR 실행 | 검사 범위 |
 | --- | --- | --- |
-| `Check core`, `Check runtime`, `check` | 항상 실행 | `Check core`(Ruff, `tests/runtime` 제외 일반 pytest, 백업과 격리 복원)와 `Check runtime`(`tests/runtime` 비-DB pytest)을 병렬 실행하고, 필수 검사 `check`가 두 잡의 성공을 함께 검증 |
+| `Check core`, `Check runtime`, `check` | 항상 실행 | `Check core`(Ruff, `tests/runtime` 제외 일반 pytest, 백업과 격리 복원)와 `Check runtime`(`tests/runtime` 비-DB pytest)을 병렬 실행합니다. PR의 필수 검사 `check`는 두 잡과 `Gitleaks`, `Docker`, 경로에 따라 선택한 DB·UI 검사까지 모두 통과해야 성공합니다. |
 | `Gitleaks`, `Docker` | 항상 실행 | 커밋 내 비밀값, 이미지 빌드, 서비스 기동과 OpenAPI |
 | `Memory DB` | 경로별 선택 | PostgreSQL에서 기억 재생·대화 복구(`memory_db`)와 Proactivity 큐·저장소(`proactivity_db`) 검사 |
 | `Runtime DB` | 경로별 선택 | PostgreSQL에서 실행 승인·알림 제안·복구(`runtime_db and not booking_phone_db`, `queue` 제외) 검사 |
@@ -121,9 +121,10 @@ uv run --locked python -m tools.memory_lab db test --workers 4 -- -m "memory_db 
 
 Ubuntu 러너에서 AppArmor가 사용자 네임스페이스 생성을 제한하면 Chromium 작업(`Playground UI`, `Browser Agent UI`, `Browser Orders UI`)은 [Chromium 안내](https://chromium.googlesource.com/chromium/src/+/main/docs/security/apparmor-userns-restrictions.md)에 따라 설치한 Headless Shell 실행 파일 하나에만 생성 권한을 부여합니다. 워커는 Linux 샌드박스를 켠 채로 실행합니다.
 
-PR에서는 `check`(`Check core`·`Check runtime` 집계), `Gitleaks`, `Docker` 핵심 상시 검사를 항상 실행하고,
+PR에서는 `Check core`, `Check runtime`, `Gitleaks`, `Docker`를 항상 실행하고,
 [경로 판별기](../tools/ci_scope.py)가 변경된 영역과 연결된 PostgreSQL·Chromium 선택 잡 4개(`Memory DB`,
 `Runtime DB`, `Runtime Queue DB`, `Browser Agent UI`)만 함께 실행합니다.
+`check`는 경로 판별기가 명시적으로 제외한 잡만 건너뛸 수 있습니다. DB 시험 중 실패한 사례는 전체 결과를 기다리지 않고 로그에서 `FAILED tests/파일명.py:줄번호`로 찾을 수 있습니다. 나머지 시험은 계속 실행합니다.
 공통 인프라·계약·코어·워크플로가 바뀌었거나 변경 범위를 확인할 수 없으면 4개 선택 잡을 모두 안전하게
 실행합니다. `Booking Phone DB`, `Playground UI`, `Browser Orders UI` 3개 잡은 모든 PR에서 건너뛰고
 `dev`·`main` 푸시 및 수동/자동 머지 실행에서 실행하며, `dev`에서는 통과한 뒤 배포합니다(전환기 PR에서
