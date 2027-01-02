@@ -110,6 +110,11 @@ async def dispatcher(directory):
             workers.stop()
 
 
+def wait_for_turn_end(portal, runs, run_id):
+    # 구독 종료와 로그아웃만 검사할 때는 첫 턴 정산의 마지막 변경 알림과 겹치지 않게 한다.
+    portal.call(until, lambda: runs[UUID(run_id)].worker.done())
+
+
 @pytest.mark.parametrize("action", ["answer", "approve", "reject"])
 def test_api_replacement_and_worker_drain_keep_one_decision(
     owner, postgres, proxy, monkeypatch, action
@@ -134,6 +139,7 @@ def test_api_replacement_and_worker_drain_keep_one_decision(
                 view = second.get(path).raise_for_status().json()
                 assert view["runtime"] == "7a"
                 run_id = view["run_id"]
+                wait_for_turn_end(portal, runs, run_id)
                 with connect(first, SHARED, SESSION) as socket:
                     ids, view_id = snapshot(socket, run_id, view["status"])
                     unsubscribe(socket, ids)
@@ -180,6 +186,7 @@ def test_logout_expiry_and_cancellation_across_connections(
         path = begin(first, request("일정 알려줘"))
         view = wait_for_run(second, path, "waiting_clarification", timeout=10)
         run_id = view["run_id"]
+        wait_for_turn_end(portal, runs, run_id)
         with connect(first, SHARED, SESSION) as socket:
             snapshot(socket, run_id, view["status"])
             assert second.post("/logout", headers=SESSION).status_code == 204
@@ -238,7 +245,7 @@ def test_owner_retires_unreferenced_turn_after_receipt_loss(owner, postgres, pro
 def test_websocket_answer_reconnects_to_its_receipt_on_another_api(
     owner, postgres, proxy, monkeypatch
 ):
-    portal, _, _ = owner
+    portal, _, runs = owner
     body = request("가상 요청")
     with shared_client(proxy) as first, shared_client(proxy) as second:
         first.headers.update(web())
@@ -246,6 +253,7 @@ def test_websocket_answer_reconnects_to_its_receipt_on_another_api(
         path, url, data, model, bank = pending_input(first, body, monkeypatch, "answer")
         waiting = second.get(path).raise_for_status().json()
         answer = command("answer", **data)
+        wait_for_turn_end(portal, runs, waiting["run_id"])
         with connect(first, SHARED, web()) as socket:
             unsubscribe(socket, session(socket, waiting, details=True))
         with connect(second, SHARED, web()) as socket:

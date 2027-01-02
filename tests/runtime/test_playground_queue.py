@@ -35,6 +35,7 @@ from app.runtime.queue.receipts import Intake
 from app.runtime.queued_turn import _Jobs, erase_turns
 from app.runtime.resume_turn import ResumeWrite, WaitConflict
 from app.runtime.worker_turn import TurnLease
+from app.websocket_v1.playground import WINDOW
 from tools.memory_lab import db
 
 from .api_helpers import (
@@ -694,6 +695,29 @@ def test_android_socket_rejects_other_accounts_platforms_and_command_negotiation
                 assert socket.receive()["type"] == "websocket.close"
 
 
+def expect_android_command_rejection(socket, ids, question):
+    # 질문 공개 후 7a 턴 정산이 끝나면 같은 질문 알림이 거절 응답보다 먼저 올 수 있다.
+    # applied 전의 미확인 한도 안에서 같은 구독·질문의 순차 알림만 허용한다.
+    frame = socket.receive_json()
+    for seq in range(1, WINDOW + 1):
+        if frame["type"] != "event":
+            break
+        assert frame == {
+            "type": "event",
+            **ids,
+            "seq": seq,
+            "revision": seq + 1,
+            "kind": "clarification",
+            "data": {
+                "question_id": question["question_id"],
+                "expires_at": datetime.fromisoformat(question["expires_at"]).isoformat(),
+            },
+        }
+        frame = socket.receive_json()
+    assert frame == {"type": "error", "code": "subscription_unavailable", "retryable": False}
+    assert socket.receive()["type"] == "websocket.close"
+
+
 @pytest.mark.runtime_db
 def test_android_subscription_only_observes_original_key_and_resumes_same_run(
     postgres, proxy, engine, monkeypatch, gateway_api, budget_path
@@ -736,6 +760,8 @@ def test_android_subscription_only_observes_original_key_and_resumes_same_run(
             ids, sync = subscribe_app(socket)
             assert sync["view"] == {"status": "waiting_clarification"}
             assert "timeline" not in sync
+            # 대기 상태를 다시 알리는 시점과 읽기 전용 연결의 명령 거절을 겹치게 한다.
+            client.portal.call(client.app_state["runs"][UUID(run_id)].changed.set)
             socket.send_json(
                 {
                     "type": "command",
@@ -746,9 +772,9 @@ def test_android_subscription_only_observes_original_key_and_resumes_same_run(
                     "data": {},
                 }
             )
-            assert socket.receive_json()["code"] == "subscription_unavailable"
-            assert socket.receive()["type"] == "websocket.close"
+            expect_android_command_rejection(socket, ids, waiting["clarification"])
         assert len(sent) == 1
+        assert client.get(path, headers=auth).raise_for_status().json() == waiting
         with connect(client, ANDROID_SOCKET, auth) as socket:
             ids, sync = subscribe_app(socket)
             assert sync["type"] == "sync" and ids.items() <= sync.items()

@@ -201,6 +201,8 @@ CREATE SCHEMA runtime AUTHORIZATION hearts_runtime;
 
 ### 한 호스트에서 API와 7a 배정기 분리
 
+기본 `docker-compose.yml`의 API 컨테이너에는 `HEARTS_RUNTIME_ROLE`과 `HEARTS_RUNTIME_DIR`을 전달하지 않습니다. 아래 두 설정은 분리 시험용 프로세스에 직접 지정합니다.
+
 `HEARTS_RUNTIME_ROLE`을 생략하면 기존 `single` 모드로 동작합니다. 분리 시험은 기존 배포와 겹치지 않는 시험 DB에서 같은 버전과 전용 OS 계정으로 진행하세요. 모든 프로세스에 `PLAYGROUND_MODE=shared`와 같은 `HEARTS_RUNTIME_DIR`을 지정합니다. 이 디렉터리는 신뢰하는 상위 경로 아래 실행 계정만 읽고 쓸 수 있는 짧은 절대 경로(0700)로 미리 만듭니다.
 
 1. [원 실행부](../app/runtime/cluster.py) 하나에 공용 서버 설정, 개발자 키 DB와 Runtime 쓰기 DB를 지정합니다. 로그인 DB 조회, 기존 소유 잠금, 스키마 준비, 복원과 첫 배정기가 모두 필요합니다. 이 프로세스만 통화·제안·정리·Gateway 원장과 원 실행을 관리합니다.
