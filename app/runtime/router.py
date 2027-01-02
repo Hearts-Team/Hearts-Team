@@ -7,6 +7,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import Annotated, Literal, Self
 from uuid import UUID, uuid4
 
@@ -1223,10 +1224,11 @@ async def _mobile_decision[T, R](
 
 @mobile_router.post("/mobile-route", summary="기기 작업 여부 판단")
 async def route_mobile(request: Request, body: RouteRequest) -> MobileRoute:
+    ios = request.headers.get("x-hearts-platform", "").lower() == "ios"
     return await _mobile_decision(
         request,
         body,
-        mobile_route.classify,
+        partial(mobile_route.classify, ios=ios),
         "모바일 요청을 구분하지 못했습니다.",
         "mobile-route",
     )
