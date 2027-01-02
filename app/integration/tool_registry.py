@@ -81,25 +81,26 @@ def _expose_page(item: dict) -> None:
 @cache
 def catalog() -> dict[str, dict]:
     index = {}
-    for line in (CATALOG / "tools.jsonl").read_text(encoding="utf-8").splitlines():
-        item = json.loads(line)
-        if item["name"] in index:
-            raise ValueError("중복 도구 이름")
-        _expose_page(item)
-        index[item["name"]] = item
+    with (CATALOG / "tools.jsonl").open(encoding="utf-8") as lines:
+        for item in map(json.loads, lines):
+            if item["name"] in index:
+                raise ValueError("중복 도구 이름")
+            _expose_page(item)
+            index[item["name"]] = item
     return index
 
 
 @cache
 def vectors() -> dict[str, tuple[float, ...]]:
     index = {}
-    for line in VECTORS.read_text(encoding="utf-8").splitlines():
-        row = json.loads(line)
-        name = row["name"]
-        if name in index or name not in catalog() or row["digest"] != digest(catalog()[name]):
-            raise ValueError("도구와 임베딩이 일치하지 않습니다.")
-        index[name] = titan.validate(row["vector"])
-    if index.keys() != catalog().keys():
+    tools = catalog()
+    with VECTORS.open(encoding="utf-8") as lines:
+        for row in map(json.loads, lines):
+            name = row["name"]
+            if name in index or name not in tools or row["digest"] != digest(tools[name]):
+                raise ValueError("도구와 임베딩이 일치하지 않습니다.")
+            index[name] = titan.validate(row["vector"])
+    if index.keys() != tools.keys():
         raise ValueError("도구 임베딩 누락")
     return index
 
