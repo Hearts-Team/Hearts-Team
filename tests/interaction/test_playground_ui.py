@@ -4184,3 +4184,91 @@ def test_tools_retry_separates_runtime_and_provider_without_gateway(playground):
     assert len({body["request_id"] for _, body in posts[:3]}) == 3
     assert posts[2] == posts[3]
     assert all(body["agent_loop"] == "7c-tools" and "llm_gateway" not in body for _, body in posts)
+
+
+def test_mock_phone_uses_only_the_web_simulator_after_reload(playground):
+    from playwright.sync_api import expect
+
+    page, _, _ = playground
+    enable_queue(page, mock_phone=True, phone_enabled=False)
+    reload_playground(page)
+    picker = page.locator("#phoneRoute")
+    expect(picker).to_be_hidden()
+    page.locator("#queueRuntime").check()
+    expect(picker).to_have_value("")
+    expect(page.locator("#phone")).to_be_hidden()
+    picker.select_option("14-8-2")
+    expect(page.locator("#defaultRuntime")).to_be_disabled()
+    expect(page.locator("#readLoop")).to_be_disabled()
+    view = {
+        "id": "c1",
+        "approval": "pending",
+        "status": "PENDING",
+        "finished": False,
+        "details": {"objective": "가상 문의"},
+        "destination": "01000000000",
+        "phone_route": "14-8-2",
+        "reporting": True,
+        "expires_at": page.evaluate("new Date(Date.now() + 300000).toISOString()"),
+    }
+    posts = []
+
+    def respond(route):
+        path = urlsplit(route.request.url).path
+        if route.request.method == "POST":
+            posts.append(path)
+            if path.endswith("/decision"):
+                view.update(approval="consumed", status="IN_PROGRESS")
+            if path.endswith("/end"):
+                view.update(finished=True, status="CANCELED")
+        route.fulfill(json=view)
+
+    page.route("**/runs/queue/phone**", respond)
+    page.route("**/phone-calls**", respond)
+    page.locator("#question").fill("가상 문의")
+    page.get_by_role("button", name="모의 전화 준비").click()
+    page.get_by_role("button", name="초안 만들기").click()
+    card = page.locator(".phone-card")
+    expect(card).not_to_contain_text("KAT")
+    page.get_by_role("button", name="모의 통화 시작").click()
+    expect(card).to_contain_text("통화 중")
+    reload_playground(page)
+    expect(picker).to_have_value("14-8-2")
+    page.get_by_role("button", name="모의 통화 끊기").click()
+    expect(card).to_contain_text("모의 통화를 중단했습니다")
+    assert posts == [
+        "/runs/queue/phone",
+        "/runs/queue/phone/c1/decision",
+        "/runs/queue/phone/c1/end",
+    ]
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+
+
+def test_mock_phone_chat_preserves_the_route_and_never_falls_back(playground):
+    from playwright.sync_api import expect
+
+    page, view, _ = playground
+    enable_queue(page, mock_phone=True, phone_enabled=True)
+    reload_playground(page)
+    page.locator("#queueRuntime").check()
+    picker = page.locator("#phoneRoute")
+    picker.select_option("14-8-2")
+    page.locator("#question").fill("가상 문의")
+    page.locator("#send").click()
+    expect(page.locator("#hint")).to_contain_text("OpenAI")
+    assert page.evaluate("subscriptions") == []
+    page.locator("#mode").select_option("openai")
+    view.update(runtime="7a", mode="openai", phone_route="14-8-2")
+    posts = []
+
+    def submit(route):
+        posts.append(route.request.post_data_json)
+        route.fulfill(json=view)
+
+    page.route("**/runs/queue", submit)
+    start(page, "가상 문의")
+    expect(picker).to_be_disabled()
+    reload_playground(page)
+    expect(picker).to_have_value("14-8-2")
+    assert len(posts) == 1 and posts[0]["phone_route"] == "14-8-2"
+    assert page.evaluate("subscriptions") == ["/runs/r1/events"]

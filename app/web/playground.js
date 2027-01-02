@@ -6,6 +6,9 @@ const mode = $("#mode");
 const defaultRuntime = $("#defaultRuntime");
 const queueRuntime = $("#queueRuntime");
 const browserRoute = $("#browserRoute");
+const phoneRoute = $("#phoneRoute");
+const mockPhonePath = "/runs/queue/phone";
+const mockNotice = "모의 전화 · 실제로 발신하거나 예약하지 않습니다.";
 const llmGateway = $("#llmGateway");
 const hybridGateway = $("#llmGateway option[value=hybrid]");
 const readLoop = $("#readLoop");
@@ -130,6 +133,13 @@ async function api(path, options) {
 }
 
 function showHint(error = "") {
+  if (!error && phoneRoute.value) {
+    hint.className = "";
+    hint.textContent = !config?.mock_phone || !config?.runtime_7a
+      ? "모의 전화 연결을 확인하세요. 기존 전화로 전환하지 않았습니다."
+      : mockNotice + (mode.value === "mock" ? " ‘모의 전화 준비’를 누르세요. 채팅은 OpenAI 또는 Bedrock이 필요합니다." : " 채팅은 선택한 모델을 사용합니다.");
+    return;
+  }
   if (!error && phoneActive) {
     hint.className = "";
     hint.textContent = "화면을 닫아도 이미 연결된 통화는 계속됩니다.";
@@ -164,7 +174,12 @@ function updateControls() {
   $("#mode option[value=openai]").disabled = toolsLoop.checked && !config?.openai_model;
   $("#mode option[value=bedrock]").disabled = toolsLoop.checked && !config?.bedrock_model;
   const queueReady = config?.runtime_7a === true;
-  defaultRuntime.disabled = busy || phoneActive;
+  const simulated = !!phoneRoute.value;
+  const canSimulate = queueRuntime.checked && queueReady && config?.mock_phone && defaultLoop.checked;
+  $("#phoneOptions").hidden = !queueRuntime.checked && !simulated;
+  phoneRoute.disabled = busy || phoneActive || (!canSimulate && !simulated);
+  phoneRoute.options[0].textContent = canSimulate || simulated ? "기존" : "기존 루프와 7a 필요";
+  defaultRuntime.disabled = busy || phoneActive || simulated;
   queueRuntime.disabled = busy || phoneActive || !queueReady;
   $("#browserOptions").hidden = !queueRuntime.checked;
   const browserReason = browserUnavailable();
@@ -184,13 +199,15 @@ function updateControls() {
   }
   llmGateway.options[0].textContent = mode.value !== "openai" ? "OpenAI 전용" :
     gatewayReady ? "서버 기본" : "OpenAI 설정 필요";
-  defaultLoop.disabled = readLoop.disabled = busy || phoneActive;
-  toolsLoop.disabled = busy || phoneActive || !!unavailable;
+  defaultLoop.disabled = readLoop.disabled = busy || phoneActive || simulated;
+  toolsLoop.disabled = busy || phoneActive || simulated || !!unavailable;
   toolsLoop.parentElement.title = unavailable;
   sseTransport.disabled = wsTransport.disabled = busy || phoneActive;
-  $("#phone").hidden = !defaultLoop.checked || !config?.phone_enabled;
+  $("#phone").hidden = !defaultLoop.checked || (!simulated && !config?.phone_enabled);
+  $("#phone").textContent = simulated ? "모의 전화 준비" : "전화 준비";
+  $("#phone").title = simulated ? mockNotice : "입력한 내용으로 전화 초안 만들기";
   $("#reset").disabled = busy || phoneActive;
-  $("#phone").disabled = busy || phoneActive;
+  $("#phone").disabled = busy || phoneActive || (simulated && !canSimulate);
   input.disabled = busy || phoneActive;
   send.classList.toggle("stop", busy);
   send.setAttribute("aria-label", busy ? "실행 중지" : "전송");
@@ -851,7 +868,8 @@ function showApproval(run, approval) {
   run.pendingCard?.remove();
   run.approvals.add(approval.approval_id);
   const {tool_name, arguments: values, operation_id} = approval.action;
-  const phone = tool_name === "make_phone_call";
+  const simulated = tool_name === "simulate_phone_call";
+  const phone = tool_name === "make_phone_call" || simulated;
   const preview = approvalPreview(approval);
   const card = previewCard("approval", preview);
   run.pendingCard = card;
@@ -863,7 +881,7 @@ function showApproval(run, approval) {
   if (approval.recovery_reason && approval.status === "pending") {
     let warning = "서버 재시작 전 이 작업을 취소했는지 확인할 수 없습니다. 계속 실행할지 다시 선택해 주세요.";
     if (approval.recovery_reason === "unknown_outcome") {
-      warning = phone
+      warning = simulated ? "모의 통화 기록만 확인합니다. 실제로 발신하지 않습니다." : phone
         ? "이미 발신됐을 수 있습니다. 통화 내역을 먼저 확인해 주세요. 재시도를 승인해도 등록된 통화는 다시 걸지 않고 결과만 조회합니다."
         : "이미 처리됐을 수 있습니다. 다시 실행하면 중복될 수 있으니 외부 서비스에서 처리 내역을 먼저 확인해 주세요.";
     }
@@ -881,7 +899,7 @@ function showApproval(run, approval) {
     card.querySelector('[role="alert"]')?.remove();
     state.textContent = preview.title + " · " + text;
     note.textContent = "";
-    if (approved && phone) followCall(run, operation_id, card);
+    if (approved && phone) followCall(run, operation_id, card, simulated);
   };
   run.settleApproval = next => {
     if (next.approval_id !== approval.approval_id || next.status === "pending" || !buttons.isConnected) return;
@@ -970,16 +988,16 @@ function showApproval(run, approval) {
 }
 
 // 승인한 전화는 발신을 시작한 뒤에 통화 기록이 생긴다. 끊기 버튼을 위해 통화 카드도 표시한다.
-async function followCall(run, id, draftCard) {
+async function followCall(run, id, draftCard, simulated) {
   // 실행 결과와 탭에 남은 통화가 같으면 첫 조회가 끝나기 전에도 한 번만 복구한다.
   if (run.calls.has(id)) return;
   run.calls.add(id);
   for (let i = 0; i < 20; i++) {
     try {
-      const call = await api("/phone-calls/" + id);
+      const call = await api((simulated ? mockPhonePath : "/phone-calls") + "/" + id);
       if (current === run) {
         draftCard.remove();
-        showPhone(call, run);
+        showPhone(call, run, simulated);
       }
       return;
     } catch {
@@ -1004,22 +1022,23 @@ const outcomes = {
 const savedCall = "hearts-call" + base;
 let phoneActive = false;
 
-function showPhone(call, run = null) {
+function showPhone(call, run = null, simulated = false) {
+  if (simulated !== (call.phone_route === "14-8-2")) throw new Error("전화 경로를 확인하세요.");
   $("#welcome").hidden = true;
   const card = append($("#history"), "article", "", "phone-card");
   if (run) run.answer.before(card);
-  const path = "/phone-calls/" + call.id;
+  const path = (simulated ? mockPhonePath : "/phone-calls") + "/" + call.id;
   const state = append(card, "strong", "");
   state.setAttribute("role", "status");
   const number = call.destination.replace(/^(02|0[0-9]{2})([0-9]{3,4})([0-9]{4})$/, "$1-$2-$3");
   append(card, "b", number, "phone-destination");
-  append(card, "small", "최대 3분 · 녹음 안 함");
+  append(card, "small", simulated ? mockNotice : "최대 3분 · 녹음 안 함");
   const editor = approvalEditor(card, call.details, phoneInputs);
   const note = append(card, "small", "");
   const buttons = append(card, "div", "", "phone-actions");
-  const approve = append(buttons, "button", "전화 걸기", "outline dial");
+  const approve = append(buttons, "button", simulated ? "모의 통화 시작" : "전화 걸기", "outline dial");
   const decline = append(buttons, "button", "취소", "outline");
-  const end = append(buttons, "button", "전화 끊기", "outline");
+  const end = append(buttons, "button", simulated ? "모의 통화 끊기" : "전화 끊기", "outline");
   const retry = append(buttons, "button", "상태 다시 조회", "outline");
   let timer, version = 0;
   async function update(suffix = "", body) {
@@ -1034,6 +1053,7 @@ function showPhone(call, run = null) {
       const next = await api(path + suffix, suffix ? {
         method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body),
       } : undefined);
+      if (next.id !== call.id || simulated !== (next.phone_route === "14-8-2")) throw new Error("전화 기록이 일치하지 않습니다.");
       if (seq === version) render(next);
     } catch (err) {
       if (seq !== version) return;
@@ -1054,7 +1074,7 @@ function showPhone(call, run = null) {
     }
     phoneActive = !c.finished;
     try {
-      if (phoneActive) sessionStorage.setItem(savedCall, c.id);
+      if (phoneActive) sessionStorage.setItem(savedCall, (simulated ? "mock:" : "") + c.id);
       else sessionStorage.removeItem(savedCall);
     } catch { /* 저장소가 차단돼도 통화 상태와 종료 버튼은 표시한다. */ }
     updateControls();
@@ -1070,9 +1090,14 @@ function showPhone(call, run = null) {
     if (c.end_reason === "MAX_DURATION") state.textContent += " · 시간 제한";
     if (c.end_reason === "CUSTOMER_TERMINATED") state.textContent += " · 직접 종료";
     note.textContent = c.error || (c.result ? outcomes[c.result.outcome] + " · " + c.result.summary :
+      pending && simulated ? mockNotice :
       pending ? "전화 걸기를 누르면 위 내용이 KAT와 Gemini에 전달되고 실제 전화가 걸립니다. 요금이 발생할 수 있습니다." :
       c.status === "COMPLETED" ? "통화가 끝났습니다. 업무 결과는 확인되지 않았습니다." :
       c.finished ? "자동으로 다시 걸지 않습니다." : "통화 상태를 확인하고 있습니다.");
+    if (simulated) {
+      state.textContent = "모의 전화 · " + state.textContent;
+      if (c.status === "CANCELED") note.textContent = "모의 통화를 중단했습니다. 실제 발신은 없습니다.";
+    }
     if (!c.reporting && pending) note.textContent += " 현재 통화 상태만 수신합니다.";
     if (run && !pending && !c.finished) note.textContent += " 실행을 중지해도 발신된 전화는 별도로 끊어야 합니다.";
     if (pending) timer = setTimeout(() => update(), Math.max(1000, Date.parse(c.expires_at) - Date.now() + 500));
@@ -1090,7 +1115,8 @@ function showPhone(call, run = null) {
 }
 
 $("#phone").onclick = () => {
-  const panel = openDialog("전화 준비");
+  const simulated = !!phoneRoute.value;
+  const panel = openDialog(simulated ? "모의 전화 준비" : "전화 준비");
   const draft = append(panel, "form", "", "phone-form");
   const numberLabel = append(draft, "label", "받는 전화번호");
   const number = append(numberLabel, "input", "");
@@ -1099,6 +1125,7 @@ $("#phone").onclick = () => {
   number.maxLength = 32;
   number.required = true;
   number.autocomplete = "off";
+  if (simulated) number.value = "01000000000";
   const taskLabel = append(draft, "label", "부탁할 일");
   const task = append(taskLabel, "textarea", "");
   task.rows = 4;
@@ -1109,7 +1136,7 @@ $("#phone").onclick = () => {
   const error = append(draft, "div", "", "keys-error");
   error.setAttribute("role", "alert");
   draft.oninput = () => { error.textContent = ""; };
-  append(draft, "small", "다음 화면에서 초안을 확인하고 전화 걸기를 누르면 발신합니다.");
+  append(draft, "small", simulated ? mockNotice + " 예시 번호와 가상 내용을 사용하세요." : "다음 화면에서 초안을 확인하고 전화 걸기를 누르면 발신합니다.");
   const submit = append(draft, "button", "초안 만들기", "outline");
   number.focus();
   draft.onsubmit = async event => {
@@ -1124,7 +1151,7 @@ $("#phone").onclick = () => {
     }
     submit.disabled = true;
     try {
-      const call = await api("/phone-calls", {
+      const call = await api(simulated ? mockPhonePath : "/phone-calls", {
         method:"POST", headers:{"Content-Type":"application/json"},
         body:JSON.stringify({phone_number, objective}),
       });
@@ -1132,7 +1159,7 @@ $("#phone").onclick = () => {
       $("dialog").close();
       input.value = "";
       input.style.height = "";
-      showPhone(call);
+      showPhone(call, null, simulated);
     } catch (err) {
       error.textContent = err.message === "요청을 확인해 주세요."
         ? "010, 070 또는 지역번호로 시작하는 국내 번호를 확인해 주세요. 0507·15XX는 지원하지 않습니다."
@@ -1750,6 +1777,10 @@ async function start(message) {
     showHint("7a를 사용할 수 없습니다. 기존 Runtime을 선택하거나 서버 설정을 확인하세요.");
     return;
   }
+  const phone = phoneRoute.value || undefined;
+  if (phone && (!queueRuntime.checked || !config?.mock_phone || !defaultLoop.checked || mode.value === "mock")) {
+    return showHint("모의 전화 채팅에는 7a 기존 루프와 OpenAI 또는 Bedrock이 필요합니다. 수동 모의 전화는 모델 없이 사용할 수 있습니다.");
+  }
   if (toolsLoop.checked && toolsUnavailable()) return showHint();
   if (mode.value !== "mock" && !selectedModel()) {
     showHint(modelHint());
@@ -1766,13 +1797,13 @@ async function start(message) {
   const gateway = (mode.value === "openai" && llmGateway.value) || undefined;
   const loop = $("input[name=loop]:checked").value;
   const body = retry?.message === message && retry.mode === mode.value && current.loop === loop
-    && retry.runtime === runtime && retry.llm_gateway === gateway && retry.browser_route === browser
+    && retry.runtime === runtime && retry.llm_gateway === gateway && retry.browser_route === browser && retry.phone_route === phone
     ? retry : {
       message, mode:mode.value, runtime,
       request_id:(runtime || gateway || toolsLoop.checked) ? requiredRequestId() : crypto.randomUUID?.(),
       previous_run_id:defaultLoop.checked ? answered : undefined,
       llm_gateway:gateway,
-      browser_route:browser,
+      browser_route:browser, phone_route:phone,
       agent_loop:toolsLoop.checked || ((runtime || gateway) && readLoop.checked) ? loop : undefined,
     };
   const run = beginRun(message);
@@ -1852,6 +1883,11 @@ input.onkeydown = event => {
 for (const button of document.querySelectorAll(".prompts button")) {
   button.onclick = () => start(button.textContent.trim());
 }
+phoneRoute.onchange = () => {
+  answered = undefined;
+  updateControls();
+  showHint();
+};
 defaultRuntime.onchange = queueRuntime.onchange = mode.onchange = llmGateway.onchange = () => {
   updateControls();
   showLoop();
@@ -3024,6 +3060,7 @@ async function restoreRun(id) {
   mode.value = state.mode;
   llmGateway.value = state.llm_gateway ?? "";
   browserRoute.value = state.browser_route ?? "";
+  phoneRoute.value = state.phone_route ?? "";
   (state.runtime === "7a" ? queueRuntime : defaultRuntime).checked = true;
   const loop = state.agent_loop === "7c-tools" ? toolsLoop : state.agent_loop === "7c" ? readLoop : defaultLoop;
   loop.checked = true;
@@ -3048,10 +3085,21 @@ try {
   mode.value = config.default_mode;
   $("#phone").hidden = !config.phone_enabled;
   if (previousRun) restoreHint = await restoreRun(previousRun);
-  const previousCall = !busy && config.phone_enabled && storedId(savedCall);
-  if (previousCall && !current?.calls.has(previousCall)) {
-    try { showPhone(await api("/phone-calls/" + previousCall)); }
-    catch { sessionStorage.removeItem(savedCall); restoreHint = "이전 전화 상태는 KAT 콘솔에서 확인하세요."; }
+  const saved = !busy && storedId(savedCall);
+  const simulated = !!saved && saved.startsWith("mock:");
+  const previousCall = simulated ? saved.slice(5) : saved;
+  if (previousCall && (simulated || config.phone_enabled) && !current?.calls.has(previousCall)) {
+    if (simulated) {
+      queueRuntime.checked = defaultLoop.checked = true;
+      phoneRoute.value = "14-8-2";
+    }
+    try {
+      const path = simulated ? mockPhonePath : "/phone-calls";
+      showPhone(await api(path + "/" + encodeURIComponent(previousCall)), null, simulated);
+    } catch (err) {
+      if (!simulated || err.status === 404) sessionStorage.removeItem(savedCall);
+      restoreHint = simulated ? "이전 모의 통화를 확인하지 못했습니다. 실제 발신은 없습니다." : "이전 전화 상태는 KAT 콘솔에서 확인하세요.";
+    }
   }
   $("#logout").hidden = !config.web_session;
   $("#connection").textContent = config.shared ? "공용 개발 서버 연결됨" : "로컬 서버 연결됨";

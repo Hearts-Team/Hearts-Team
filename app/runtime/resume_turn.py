@@ -115,6 +115,7 @@ class ResumeWrite:
             or old.routes != record.routes
             or old.decision_7c != record.decision_7c
             or old.browser_route != record.browser_route
+            or old.phone_route != record.phone_route
             or old.queued_previous != record.queued_previous
             or self.pending.status != "pending"
         ):
