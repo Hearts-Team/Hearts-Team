@@ -7,13 +7,10 @@ from pathlib import Path
 
 import pytest
 
-from tools import ci_booking_phone, ci_scope
+from tools import ci_scope
 from tools.ci_scope import (
-    DB_COMMON_EXACT,
-    DB_COMMON_PREFIXES,
-    GLOBAL_EXACT,
-    GLOBAL_PREFIXES,
     SELECTIVE_KEYS,
+    pr_changed_paths,
     resolve_scope,
     select_jobs,
 )
@@ -83,11 +80,6 @@ def test_unrelated_and_merge_only_paths_skip_all_four_pr_selective_jobs(path):
     assert select_jobs([]) == {key: False for key in SELECTIVE_KEYS}
 
 
-def test_global_and_db_common_constants_stay_in_sync_with_booking_phone():
-    assert GLOBAL_EXACT | DB_COMMON_EXACT <= ci_booking_phone.EXACT_PATHS
-    assert set(GLOBAL_PREFIXES) | set(DB_COMMON_PREFIXES) <= set(ci_booking_phone.PREFIXES)
-
-
 @pytest.mark.parametrize(
     ("path", "expected_true"),
     [
@@ -111,7 +103,6 @@ def test_isolated_domain_changes_trigger_only_matching_selective_jobs(path, expe
         "uv.lock",
         "tests/conftest.py",
         "tools/ci_scope.py",
-        "tools/ci_booking_phone.py",
         "tools/ci_reuse.py",
         "tools/ci_test_report.py",
         "app/__init__.py",
@@ -259,6 +250,9 @@ def test_rename_delete_non_ascii_multi_commit_and_fail_safe_behaviors(tmp_path, 
         check=True,
         capture_output=True,
     )
+    changed = pr_changed_paths(depth2)
+    assert "tests/interaction/computer_use/test_masking.py" in changed
+    assert "docs/화면 마스킹 (초안).md" in changed
     selected, summary = resolve_scope("pull_request", depth2)
     assert selected["browser_agent_ui"] is True
     assert selected["memory_db"] is False
@@ -315,6 +309,7 @@ def _run_isolated_cli(repo: Path, tmp_path: Path, name: str) -> tuple[dict[str, 
     output_file = tmp_path / f"{name}_output.txt"
     summary_file = tmp_path / f"{name}_summary.txt"
     env = os.environ | {
+        "PYTHONPATH": "/nonexistent",
         "GITHUB_EVENT_NAME": "pull_request",
         "GITHUB_WORKSPACE": str(repo),
         "GITHUB_OUTPUT": str(output_file),
@@ -322,6 +317,7 @@ def _run_isolated_cli(repo: Path, tmp_path: Path, name: str) -> tuple[dict[str, 
     }
     done = subprocess.run(
         [sys.executable, "-I", str(ROOT / "tools/ci_scope.py")],
+        cwd=tmp_path,
         check=True,
         capture_output=True,
         text=True,
