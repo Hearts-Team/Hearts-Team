@@ -191,15 +191,30 @@ async def reserve_phone(
         raise Rejected(409, "TOOL_EXPIRED")
 
 
-async def finish_mock_lines(cur):
-    """서버가 발급한 모의 타이머만 종료한다. 조회가 없어도 원 회선을 한 번만 반납한다."""
+async def finish_mock_lines(cur, *, call_id: UUID | None = None):
+    """주기 정리와 배정은 잠긴 회선을 다음에 대조한다. 직접 조회·종료는 원 회선만 기다린다."""
+    if call_id is None:
+        # 회선 한 건의 잠금으로 공통 배정기나 배정 정책 잠금을 붙들지 않는다.
+        # 건너뛴 미반납 회선은 reserve_phone의 한도에 계속 포함된다.
+        await cur.execute(
+            """SELECT r.call_id FROM runtime.rt_resource r
+               JOIN runtime.rt_mock_line m USING(call_id)
+               WHERE r.tool='phone' AND r.started AND r.closed_at IS NULL
+                 AND m.end_at<=clock_timestamp() FOR NO KEY UPDATE OF r SKIP LOCKED"""
+        )
+        keys = [row["call_id"] for row in await cur.fetchall()]
+        if not keys:
+            return
+    else:
+        keys = [call_id]
     await cur.execute(
         """
         UPDATE runtime.rt_resource r SET closed_at=m.end_at,proof_id=gen_random_uuid()
         FROM runtime.rt_mock_line m
-        WHERE r.call_id=m.call_id AND r.tool='phone' AND r.started AND r.closed_at IS NULL
+        WHERE r.call_id=ANY(%s) AND r.call_id=m.call_id AND r.tool='phone' AND r.started AND r.closed_at IS NULL
           AND m.end_at<=clock_timestamp()
-        """
+        """,
+        (keys,),
     )
     if cur.rowcount:
         await notify(cur)
