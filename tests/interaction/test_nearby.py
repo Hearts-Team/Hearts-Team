@@ -438,6 +438,7 @@ def test_location_is_requested_once_and_leaves_no_trace(client, send, monkeypatc
         assert "37.12" not in shown and "127.65" not in shown
     assert nearby.HERE_RULES in str(model.calls)
     assert nearby.MAP_RULES in str(model.calls) and nearby.SHOW_RULES in str(model.calls)
+    assert nearby.MAP_ANSWER in str(model.calls) and nearby.TEXT_RULES not in str(model.calls)
 
 
 def test_current_position_is_drawn_by_the_app_and_requested_once(client, send, monkeypatch):
@@ -551,7 +552,7 @@ def test_app_without_a_map_gets_places_as_text(client, send, monkeypatch):
     asked = str(model.calls)
     assert nearby.TEXT_RULES in asked and nearby.RULES in asked
     assert nearby.MAP_RULES not in asked and nearby.SHOW_RULES not in asked
-    assert nearby.HERE_MAP_RULES not in asked
+    assert nearby.HERE_MAP_RULES not in asked and nearby.MAP_ANSWER not in asked
 
 
 def test_kakao_categories_are_known_codes():
