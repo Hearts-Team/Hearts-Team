@@ -57,6 +57,8 @@ CLEAR_TABLES = (
     "rt_client_command",
     "rt_event",
     "rt_read",
+    "rt_mock_line",
+    "rt_kat_line",
     "rt_resource",
     "rt_ticket",
     "rt_run",

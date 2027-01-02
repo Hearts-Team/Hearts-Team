@@ -29,14 +29,14 @@ def test_only_one_server_can_restore_until_drain_finishes(reopen, monkeypatch):
         assert not model.ainvoke.await_count
 
         app, contender = FastAPI(), FastAPI()
-        contender.state.phone = AsyncMock()
+        contender.state.phone = AsyncMock(calls={})
         draining, finish = asyncio.Event(), asyncio.Event()
 
         async def drain():
             draining.set()
             await finish.wait()
 
-        app.state.phone = AsyncMock()
+        app.state.phone = AsyncMock(calls={})
         app.state.phone.drain.side_effect = drain
 
         async def busy():
@@ -65,6 +65,7 @@ def test_only_one_server_can_restore_until_drain_finishes(reopen, monkeypatch):
         async with router.lifespan(contender) as state:
             contender.state.phone.restore.assert_awaited_once()
             assert seed.id not in state["runs"] and model.ainvoke.await_count == 1
+            assert await state["storage"].store.aget(runs.RUNS, str(seed.id)) is None
 
     asyncio.run(asyncio.wait_for(scenario(), 15))
 

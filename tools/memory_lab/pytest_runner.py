@@ -1,5 +1,6 @@
 """DB 시험의 실제 실행 결과를 확인한다. JUnit 보고서는 pytest가 요청받은 곳에 쓴다."""
 
+import re
 import sys
 from pathlib import Path
 
@@ -22,6 +23,11 @@ class Results:
     def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
         if report.skipped:
             self.skipped += 1
+        elif report.failed:
+            # xdist의 최종 요약 전에 위치만 알린다. nodeid에는 시험 입력값이 들어갈 수 있다.
+            path, line, _ = report.location
+            if line is not None and re.fullmatch(r"tests/(?:[\w-]+/)*test_[\w-]+\.py", path):
+                print(f"FAILED {path}:{line + 1}", file=sys.stderr, flush=True)
         elif report.when == "call" and report.passed:
             self.passed += 1
 
