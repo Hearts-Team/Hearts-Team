@@ -175,6 +175,8 @@ class Conversation:
             max_retries=0,
             timeout=10,
         ) as client:
+            # 휴대폰이 연결 답을 받기 전에는 대화할 수 없으므로 준비 시간만 쓴 것으로 정산한다.
+            self.seconds = MINIMUM_SECONDS
             try:
                 result = await client.live.create(
                     session={
@@ -206,6 +208,8 @@ class Conversation:
                     "max_size": 1024 * 1024,
                 },
             ) as socket:
+                # 이제부터는 종료 사용량을 받아야 정산할 수 있다.
+                self.seconds = None
                 try:
                     yield _line(type="answer", sdp=result.transport.sdp)
                     async for line in self._listen(socket):
