@@ -139,6 +139,13 @@ CREATE TABLE IF NOT EXISTS runtime.rt_mock_line (
     end_at timestamptz NOT NULL,
     cancelled boolean NOT NULL DEFAULT false
 );
+-- 실제 회선은 모의 시계와 분리한다. 승인 기한과 최초 발신 진입만 기록한다.
+CREATE TABLE IF NOT EXISTS runtime.rt_kat_line (
+    call_id uuid PRIMARY KEY REFERENCES runtime.rt_resource ON DELETE CASCADE,
+    reservation uuid NOT NULL UNIQUE,
+    allowed_until timestamptz NOT NULL,
+    entered_at timestamptz
+);
 CREATE INDEX IF NOT EXISTS rt_tools ON runtime.rt_resource(tool) WHERE closed_at IS NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS rt_proof ON runtime.rt_resource(proof_id) WHERE proof_id IS NOT NULL;
 

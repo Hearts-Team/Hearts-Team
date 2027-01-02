@@ -74,7 +74,7 @@ from app.integration.venues import Book, CalendarPlan, Changed
 from app.interaction import nearby, web_search
 from app.interaction.computer_use import transport
 from app.interaction.computer_use.agent import WEB_RULES, browser_spec, build_browser_model
-from app.interaction.phone import PHONE_RULES, PhoneService, phone_tool
+from app.interaction.phone import PHONE_RULES, LineOwner, PhoneService, phone_tool
 from app.interaction.voice import VoiceCharacter, VoiceOutput
 from app.memory import conversation
 from app.memory.evidence import Evidence, MemoryChanged, MemoryInput
@@ -274,7 +274,7 @@ class RunView(BaseModel):
     decision_policy: SkipJsonSchema[Literal["7c"] | None] = Field(
         default=None, exclude_if=lambda v: v is None
     )
-    phone_route: SkipJsonSchema[Literal["14-8-2"] | None] = Field(
+    phone_route: SkipJsonSchema[Literal["14-8-2", "14-8-2-kat"] | None] = Field(
         default=None, exclude_if=lambda v: v is None
     )
     browser_route: SkipJsonSchema[Literal["14-8-1"] | None] = Field(
@@ -326,7 +326,9 @@ class RunRecord(BaseModel):
     worker_outcome: ToolOutcome | None = Field(default=None, exclude_if=lambda v: v is None)
     resume_input: UUID | None = Field(default=None, exclude_if=lambda v: v is None)
     decision_7c: bool = Field(default=False, strict=True, exclude_if=lambda v: not v)
-    phone_route: Literal["14-8-2"] | None = Field(default=None, exclude_if=lambda v: v is None)
+    phone_route: Literal["14-8-2", "14-8-2-kat"] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     browser_route: Literal["14-8-1"] | None = Field(default=None, exclude_if=lambda v: v is None)
     queued_previous: UUID | None = Field(default=None, exclude_if=lambda v: v is None)
     venues: VenueTools | None = Field(default=None, exclude_if=lambda v: v is None)
@@ -613,7 +615,7 @@ class Run:
         tool_read: "PlaygroundRead | None" = None,
         queued: bool = False,
         browser_route: Literal["14-8-1"] | None = None,
-        phone_route: Literal["14-8-2"] | None = None,
+        phone_route: Literal["14-8-2", "14-8-2-kat"] | None = None,
         decision_7c: bool = False,
         gateway_routes: ModelRoutes | None = None,
         files: Sequence[UUID] = (),
@@ -661,7 +663,7 @@ class Run:
             tool_read.received_at if tool_read else record_start or conversation.now()
         )
         self._bind_recorder(self.received_at)
-        if phone_route:
+        if phone_route == "14-8-2":
             # 모의 통화는 실제 기억을 읽거나 학습하지 않으며 다른 대화로 이어 보내지 않는다.
             self._sealed = True
         elif not learn:
@@ -877,7 +879,20 @@ class Run:
             raise ValueError("메모리 전용 조회는 복원할 수 없습니다.")
         if record.resume_input and (not record.worker_turn or record.waiting):
             raise ValueError("잘못된 7a 후속 접수입니다.")
-        if record.phone_route:
+        if record.phone_route == "14-8-2-kat":
+            if (
+                not record.worker_turn
+                or record.mode == "mock"
+                or record.decision_7c
+                or record.task.scope.account_id is not None
+                or record.check
+                or record.voice_character
+                or record.approval
+                and record.approval.action.tool_name == "simulate_phone_call"
+            ):
+                raise ValueError("7a 실제 전화의 원 경로가 일치하지 않습니다.")
+            run.phone_route = record.phone_route
+        elif record.phone_route:
             if (
                 not record.worker_turn
                 or record.mode == "mock"
@@ -2175,7 +2190,7 @@ class Run:
             self.has_file_tools = True
         elif self.files:
             rules.append(file_tools.UNREADABLE_RULES)
-        if self.phone_route:
+        if self.phone_route == "14-8-2":
             from .mock_phone import RULES, simulated_tool
 
             rules.append(RULES)
@@ -2185,7 +2200,13 @@ class Run:
         elif self.mode != "mock" and self.phone:
             rules.append(PHONE_RULES)
             tools.append(
-                phone_tool(self.phone, stopped=self.trace.stop_requested if self.trace else None)
+                phone_tool(
+                    self.phone,
+                    stopped=self.trace.stop_requested if self.trace else None,
+                    line=LineOwner(login=self.usage_key_id, chat=True)
+                    if self.phone_route == "14-8-2-kat"
+                    else None,
+                )
             )
         search = (
             self.mode != "mock"
@@ -2639,7 +2660,7 @@ class Run:
             ToolOutcome.UNKNOWN: "승인한 작업의 처리 결과를 확인할 수 없습니다.",
         }[outcome]
         status = TaskStatus.FAILED if outcome == ToolOutcome.FAILED else TaskStatus.PARTIAL_FAILED
-        if self.phone_route:
+        if self.phone_route == "14-8-2":
             message = "모의 전화 실행입니다. 실제 발신은 없습니다. " + message
         await self._finish(status, message + " 다시 실행하지 않았습니다.")
 
@@ -2887,7 +2908,7 @@ class Run:
                         self.mode != "mock" and conversation.enabled()
                     ):
                         reply, skip_extraction = self._reply_options()
-                    if reply and not self.phone_route and conversation.enabled():
+                    if reply and self.phone_route != "14-8-2" and conversation.enabled():
                         active = await conversation.load_active(
                             self.task, self.storage.store, self.now()
                         )
@@ -2968,7 +2989,7 @@ class Run:
                 self.check is None
                 and self.mode != "mock"
                 and conversation.enabled()
-                and not self.phone_route
+                and self.phone_route != "14-8-2"
                 and self.approval is None
                 and self.clarification is None
             ):

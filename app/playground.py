@@ -87,7 +87,7 @@ from app.memory.router import router as memory_router
 from app.proactivity.mail_run import MailRuns
 from app.proactivity.memory_proposals import MemoryProposals
 from app.proactivity.router import router as proposal_router
-from app.runtime import file_api, mobile, mock_phone, planner
+from app.runtime import file_api, kat_phone, mobile, mock_phone, planner
 from app.runtime import match as first_match
 from app.runtime.check_requests import CheckProviders
 from app.runtime.checkpoint import RuntimeStore
@@ -137,6 +137,7 @@ class WebConfig(Config):
     runtime_read_receipts: bool
     browser_sessions: bool
     mock_phone: bool
+    kat_phone: bool
 
 
 def shared_access() -> Callable[[HTTPConnection, bool], bool]:
@@ -291,6 +292,8 @@ def install_playground(
             "/api/runs/status",
         ):
             return JSONResponse({"detail": "요청 형식을 확인하세요."}, status_code=422)
+        if request.url.path.startswith("/runs/queue/phone-kat"):
+            return JSONResponse({"detail": "실제 전화 입력을 확인하세요."}, status_code=422)
         if request.url.path.startswith("/runs/queue/phone"):
             return JSONResponse({"detail": "모의 전화 입력을 확인하세요."}, status_code=422)
         if request.url.path.startswith("/api/auth/"):
@@ -619,6 +622,9 @@ def install_playground(
             "runtime_7a": queue_available,
             "runtime_read_receipts": queue_available,
             "mock_phone": queue_available and request.state.scope.account_id is None,
+            "kat_phone": queue_available
+            and settings is not None
+            and request.state.scope.account_id is None,
             "browser_sessions": queue_available
             and transport.enabled()
             and request.state.scope.account_id is None,
@@ -748,6 +754,7 @@ def install_playground(
     routes.post("/runs/tools", status_code=202, include_in_schema=False)(start_tools)
     routes.post("/runs/gateway", status_code=202, include_in_schema=False)(start_gateway)
     routes.include_router(mock_phone.router)
+    routes.include_router(kat_phone.router)
     routes.post("/runs/queue", status_code=202, include_in_schema=False)(start_queue)
     routes.post("/runs/queue/prepare", include_in_schema=False)(prepare_read)
     routes.post("/runs/queue/submit", status_code=202, include_in_schema=False)(submit_read)
@@ -823,6 +830,7 @@ def install_playground(
         sockets[scope] += 1
         try:
             socket.state.scope = scope
+            socket.state.usage_key_id = usage_id(key_id) if key_id else None
             await follow_run(socket, allowed, socket.state.ws_commands, command_access)
         finally:
             sockets[scope] -= 1

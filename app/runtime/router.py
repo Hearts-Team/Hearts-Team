@@ -105,6 +105,7 @@ from .checkpoint import (
 )
 from .dashboard import DashboardFilter, Review, aggregate, review_record
 from .file_tools import NO_TEXT
+from .kat_phone import KatLines
 from .queue.commands import Rejected
 from .queue.receipts import Intake, Status
 from .queued_turn import QueueFull, QueueUnavailable, TurnQueue, first_turn_key
@@ -140,6 +141,8 @@ async def lifespan(app: FastAPI):
         )
         if phone:
             await phone.restore(storage.store)
+            if storage.turns:
+                await stack.enter_async_context(KatLines(storage.turns, phone))
         server = await transport.start_egress(transport.SOCKET_DIR) if transport.enabled() else None
         providers = getattr(app.state, "check_providers", None)
         booking = None
@@ -433,7 +436,7 @@ async def _read_run(
         raise HTTPException(404, "실행 기록이 없거나 만료되었습니다.")
     if (
         run is not None
-        and run.chat_only
+        and (run.chat_only or run.phone_route == "14-8-2-kat")
         and run.usage_key_id != getattr(request.state, "usage_key_id", None)
     ):
         raise HTTPException(404, "실행 기록이 없거나 만료되었습니다.")
@@ -622,7 +625,7 @@ class StartQueue(BaseModel):
     runtime: Literal["7a"]
     agent_loop: Literal["7c", "7c-tools"] | None = None
     browser_route: Literal["14-8-1"] | None = None
-    phone_route: Literal["14-8-2"] | None = None
+    phone_route: Literal["14-8-2", "14-8-2-kat"] | None = None
     previous_run_id: UUID | None = None
     llm_gateway: GatewayPolicy | None = None
 
@@ -697,13 +700,18 @@ async def start_queue(body: StartQueue, request: Request) -> RunView:
     if body.phone_route and (
         request.url.path != "/runs/queue"
         or body.agent_loop is not None
+        or "x-mobile-token" in request.headers
         or body.mode == "mock"
         or request.state.scope.account_id is not None
     ):
         raise HTTPException(
             422,
-            "채팅 모의 전화는 Playground의 7a 기존 루프와 OpenAI 또는 Bedrock에서만 지원합니다.",
+            "선택한 전화는 Playground의 7a 기존 루프와 OpenAI 또는 Bedrock에서만 지원합니다.",
         )
+    if body.phone_route == "14-8-2-kat" and (
+        not request.app.state.phone or not request.app.state.phone.lines
+    ):
+        raise HTTPException(503, "7a 실제 KAT 전화를 사용할 수 없습니다.")
     if body.browser_route and (
         request.url.path != "/runs/queue"
         or body.mode == "mock"
@@ -787,7 +795,7 @@ async def begin_run(
     llm_gateway: GatewayPolicy | None = None,
     queued: bool = False,
     browser_route: Literal["14-8-1"] | None = None,
-    phone_route: Literal["14-8-2"] | None = None,
+    phone_route: Literal["14-8-2", "14-8-2-kat"] | None = None,
     read_admission: ReadAdmission | None = None,
     android_chat: bool = False,
     chat_round: UUID | None = None,
@@ -1034,8 +1042,11 @@ async def begin_run(
     previous_visit = None
     # 모델 제공자를 바꾸면 앞에서 주고받은 말을 새 제공자에 보내지 않는다.
     if before and before.task.scope == request.state.scope and before.mode == body.mode:
-        if before.phone_route != phone_route:
-            raise HTTPException(409, "모의 전화 모드를 바꾸면 새 대화로 시작하세요.")
+        if before.phone_route != phone_route or (
+            phone_route == "14-8-2-kat"
+            and before.usage_key_id != getattr(request.state, "usage_key_id", None)
+        ):
+            raise HTTPException(409, "전화 모드를 바꾸면 새 대화로 시작하세요.")
         if before.chat_only and (
             before.usage_key_id != getattr(request.state, "usage_key_id", None)
             or chat_round != before.venues.round_id
@@ -1062,7 +1073,7 @@ async def begin_run(
         request.state.scope,
         voice=body.voice,
         voice_character=body.voice_character,
-        phone=None if phone_route else getattr(request.app.state, "phone", None),
+        phone=None if phone_route == "14-8-2" else getattr(request.app.state, "phone", None),
         storage=storage,
         request_id=body.request_id,
         record_start=started,
