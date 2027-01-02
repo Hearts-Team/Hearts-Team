@@ -899,6 +899,7 @@ def install_playground(
         api.include_router(widget_router)
         api.include_router(inbox.router)
         api.include_router(gmail_mail.router)
+        api.post("/runs/live-voice", tags=["음성 대화"])(first_match.portrait_voice)
         api.include_router(first_match.router)
         api.include_router(endpoints)
         if check_providers is not None:

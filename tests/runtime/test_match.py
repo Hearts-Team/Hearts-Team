@@ -9,6 +9,7 @@ import pytest
 
 from app.core import gateway
 from app.core.developer_keys import issue
+from app.interaction import ai_consent
 from app.memory.extraction import Judgement
 from app.memory.match import (
     END_QUESTION,
@@ -19,6 +20,7 @@ from app.memory.match import (
     closing_turn,
     focus,
     grounded,
+    opening,
     script,
 )
 from app.memory.match_store import Match, MatchStore
@@ -204,8 +206,8 @@ def service(monkeypatch, proxy, engine):
         yield client, scope
 
 
-def start(client, mode):
-    body = dict(request_id=str(uuid4()), agent="tangerine", mode=mode, consent=True)
+def start(client, mode, agent="tangerine"):
+    body = dict(request_id=str(uuid4()), agent=agent, mode=mode, consent=True)
     assert client.post(PATH, json=body | {"consent": False}).status_code == 403
     result = client.post(PATH, json=body).raise_for_status().json()
     assert 299 <= result["seconds_left"] <= 300
@@ -373,12 +375,23 @@ def test_abort_and_discard(service):
 
 @pytest.mark.runtime_db
 @pytest.mark.parametrize("platform", ["ios", "android"])
-@pytest.mark.parametrize("selection", [{}, {"voice": "sandeul"}])
-def test_webrtc_wire_to_prepared_review(service, transport, monkeypatch, platform, selection):
+@pytest.mark.parametrize(
+    "agent, selection, expected",
+    [
+        ("tangerine", {}, "noeul"),
+        ("moonhalo", {"voice": "sandeul"}, "sandeul"),
+        ("dawnmist", {"voice": "haetsal"}, "noeul"),
+        ("berrymilk", {"voice": "haetsal"}, "noeul"),
+        ("sprout", {"voice": "hanul"}, "sandeul"),
+    ],
+)
+def test_webrtc_wire_to_prepared_review(
+    service, transport, monkeypatch, platform, agent, selection, expected
+):
     client, scope = service
     client.headers["X-Hearts-Platform"] = platform
     assert client.get("/api/config").json()["match"] == match.SUPPORT
-    base = start(client, "voice")
+    base = start(client, "voice", agent)
     assert (
         client.post(base + "/voice", json=offer() | {"sdp": "v=0\r\nm=video 0"}).status_code == 422
     )
@@ -401,13 +414,11 @@ def test_webrtc_wire_to_prepared_review(service, transport, monkeypatch, platfor
     assert events[-2]["type"] == "verdict" and events[-2]["together"]
     assert stored(client, scope).draft.facts[0].quote == "수채화"
     assert transport.requests[0]["session"]["store"] is False
-    assert transport.requests[0]["session"]["audio"]["output"]["voice"] == selection.get(
-        "voice", "noeul"
-    )
+    assert transport.requests[0]["session"]["audio"]["output"]["voice"] == expected
     assert transport.requests[0]["session"]["model"] == "gpt-live-1.2"
     (greeting,) = transport.requests[0]["session"]["input"]
     assert greeting["role"] == "developer"
-    assert "반가워요, 귤이에요" in greeting["content"][0]["text"]
+    assert opening(agent, "ko") in greeting["content"][0]["text"]
     assert not any(e["type"] == "session.commentary.append" for e in transport.sent)
     assert any(e["type"] == "session.close" for e in transport.sent)
 
@@ -507,3 +518,80 @@ def test_same_owner_continues_on_other_mobile_platform(service, engine):
     client.headers["X-Hearts-Platform"] = "ios"
     assert client.get(PATH).json()["status"] == "done"
     assert len(client.get("/api/runs/memory").json()["items"]) == 2
+
+
+def test_portrait_names_and_korean_endings():
+    assert "새싹이에요" in opening("sprout", "ko")
+    assert "딸기우유예요" in opening("berrymilk", "ko")
+    assert "Sprout" in opening("sprout", "en")
+    assert "Berry Milk" in opening("berrymilk", "en")
+
+
+LIVE = "/api/runs/live-voice"
+
+
+@pytest.mark.runtime_db
+@pytest.mark.parametrize("platform", ["ios", "android"])
+@pytest.mark.parametrize("name, expected", [("haetsal", "noeul"), ("hanul", "sandeul")])
+def test_portrait_live_is_independent_of_first_chat(service, transport, platform, name, expected):
+    client, scope = service
+    client.headers.update(
+        {"X-Hearts-Platform": platform, "X-Iris-AI-Consent": str(ai_consent.VERSION)}
+    )
+    payload = offer() | {"voice": name}
+    assert client.post(LIVE, json=payload).status_code == 428
+    client.put(
+        "/api/runs/ai-consent", json={"agreed": True, "revision": 0, "version": ai_consent.VERSION}
+    ).raise_for_status()
+    transport.emit("session.started")
+    transport.emit("session.input_transcript.delta", delta="테스트")
+    transport.emit("session.output_transcript.delta", delta="안녕")
+    transport.emit("session.closed", reason="remote_hangup", usage={"seconds": 20})
+    result = client.post(LIVE, json=payload).raise_for_status()
+    assert result.headers["cache-control"] == "no-store"
+    assert result.headers["x-accel-buffering"] == "no"
+    assert [json.loads(row)["type"] for row in result.iter_lines()] == [
+        "answer",
+        "ready",
+        "user",
+        "assistant",
+        "end",
+    ]
+    assert client.post(LIVE, json=payload).status_code == 409
+    assert stored(client, scope) is None
+    (sent,) = transport.requests
+    assert sent["session"]["audio"]["output"]["voice"] == expected
+    assert sent["session"]["model"] == "gpt-live-1.2"
+    assert sent["session"]["store"] is False
+    assert sent["session"]["client"]["data_channel"]["allowed_client_events"] == []
+
+
+@pytest.mark.runtime_db
+def test_portrait_live_rejects_unintended_media_and_unavailable_accounts(
+    service, transport, monkeypatch
+):
+    client, scope = service
+    payload = offer() | {"voice": "haetsal"}
+    assert client.post(LIVE, json=payload).status_code == 428
+    client.headers["X-Iris-AI-Consent"] = str(ai_consent.VERSION)
+    client.put(
+        "/api/runs/ai-consent", json={"agreed": True, "revision": 0, "version": ai_consent.VERSION}
+    ).raise_for_status()
+    for changes, status in (
+        ({"voice": "private"}, 422),
+        ({"consent": False}, 403),
+        ({"sdp": payload["sdp"] + "m=application 9 private"}, 422),
+        ({"sdp": payload["sdp"] + "m=video 9 private"}, 422),
+        ({"sdp": "private" * 12000}, 413),
+    ):
+        result = client.post(LIVE, json=payload | changes)
+        assert result.status_code == status
+        assert "private" not in result.text
+    assert client.post(LIVE, json=offer()).status_code == 422
+    assert client.post(LIVE, headers={"X-Hearts-Platform": "web"}, json=payload).status_code == 404
+    monkeypatch.setenv("HEARTS_MATCH_USER_ID", str(uuid4()))
+    assert client.post(LIVE, json=payload).status_code == 404
+    monkeypatch.setenv("HEARTS_MATCH_USER_ID", str(scope.user_id))
+    monkeypatch.delenv("HEARTS_MATCH_OPENAI_API_KEY")
+    assert client.post(LIVE, json=payload).status_code == 404
+    assert not transport.requests
