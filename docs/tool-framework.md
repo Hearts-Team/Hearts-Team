@@ -1,6 +1,6 @@
 # Hearts 공통 Tool 실행 프레임워크
 
-[PR #53](https://github.com/Hearts-Team/Hearts-Team/pull/53) 기준 · [등록 규격](../app/contracts/interfaces.py) · [실행 경로](../app/runtime/steps.py) · [실제 등록 위치](../app/runtime/runs.py)
+[PR #53](https://github.com/Hearts-Team/Iris-Server/pull/53) 기준 · [등록 규격](../app/contracts/interfaces.py) · [실행 경로](../app/runtime/steps.py) · [실제 등록 위치](../app/runtime/runs.py)
 
 **도구 담당자는 한 번에 수행할 작업과 결과 판정을 구현하고, Runtime은 다음 동작을 언제 실행하고 멈출지 결정합니다.** 새 도구는 `ToolSpec`으로 등록합니다. [그래프](../app/runtime/graph.py)에 도구 이름별 분기를 추가할 필요가 없습니다.
 

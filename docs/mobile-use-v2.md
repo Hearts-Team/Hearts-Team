@@ -340,6 +340,6 @@ uv run --locked pytest -q -s tests/runtime/test_mobile_detail.py
 
 ## 기존 변경과 경계
 
-서버 `7788a6c7`에는 [#314](https://github.com/Hearts-Team/Hearts-Team/pull/314)가 포함됩니다. 클라이언트는 `99c5416` 위에 [#34 최종본 `4a4dd8af`](https://github.com/Hearts-Team/hearts-client/pull/34)의 Android 구현과 테스트를 이식한 v2를 기준으로 합니다. 팀 서명과 로컬 QA 구분을 유지합니다. 실험 범위만 좁히고 이미 구현한 능력을 빼지 않습니다.
+서버 `7788a6c7`에는 [#314](https://github.com/Hearts-Team/Iris-Server/pull/314)가 포함됩니다. 클라이언트는 `99c5416` 위에 [#34 최종본 `4a4dd8af`](https://github.com/Hearts-Team/hearts-client/pull/34)의 Android 구현과 테스트를 이식한 v2를 기준으로 합니다. 팀 서명과 로컬 QA 구분을 유지합니다. 실험 범위만 좁히고 이미 구현한 능력을 빼지 않습니다.
 
 실기기에서는 설치한 APK의 빌드 출처를 먼저 확인합니다. 계승 전 실행이나 한 동작만 허용한 시험을 [실제 앱의 장바구니 검증](spec/SPEC-android-mobile-use.md#통과-기준)으로 세지 않습니다. 실제 목표를 시도할 때는 승인된 범위에서 일반 기기 실행 경로를 사용합니다. 처음 막힌 단계가 다음 개선 대상입니다.

@@ -847,7 +847,7 @@ def main(argv=None):
     parser.add_argument(
         "--repo",
         type=repository,
-        default=os.environ.get("GITHUB_REPOSITORY", "Hearts-Team/Hearts-Team"),
+        default=os.environ.get("GITHUB_REPOSITORY", "Hearts-Team/Iris-Server"),
     )
     parser.add_argument("--json", type=Path)
     args = parser.parse_args(argv)
