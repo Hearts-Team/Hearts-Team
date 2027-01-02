@@ -216,6 +216,31 @@ def sample_report(path):
     return headers, body
 
 
+def test_phone_models_hide_private_text_without_changing_call_data(client, fake):
+    details = {
+        "phone_number": "01000000000",
+        "objective": "가상 문의",
+        "conditions": "가상 조건",
+        "restrictions": "가상 제한",
+    }
+    draft = client.post("/phone-calls", json=details).json()
+    assert draft["details"] == details and not fake.dials
+    path = "/phone-calls/" + draft["id"]
+    client.post(path + "/decision", json={"approve": True}).raise_for_status()
+    headers, report = sample_report(path)
+    client.post("/kat/result", json=report, headers=headers).raise_for_status()
+    fake.state = "COMPLETED"
+    view = phone.CallView.model_validate(client.get(path).json())
+    saved = client.app.state.phone.calls[view.id]
+
+    for model in (view.details, view.result, view, saved):
+        for private in (*details.values(), report["summary"]):
+            assert private not in str(model) and private not in repr(model)
+    assert view.destination == details["phone_number"]
+    assert view.details.model_dump() == saved.approval.action.arguments == details
+    assert view.result.model_dump(mode="json") == report
+
+
 def test_report_auth_and_replay(client, fake):
     path = prepare(client)
     client.post(path + "/decision", json={"approve": True})

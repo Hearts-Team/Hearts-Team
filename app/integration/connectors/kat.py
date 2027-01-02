@@ -86,10 +86,10 @@ class KatSettings:
 
 class CallSpec(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, str_strip_whitespace=True)
-    phone_number: str = Field(min_length=1, max_length=32)
-    objective: str = Field(min_length=1, max_length=1000)
-    conditions: str = Field(default="", max_length=600)
-    restrictions: str = Field(default="", max_length=600)
+    phone_number: str = Field(min_length=1, max_length=32, repr=False)
+    objective: str = Field(min_length=1, max_length=1000, repr=False)
+    conditions: str = Field(default="", max_length=600, repr=False)
+    restrictions: str = Field(default="", max_length=600, repr=False)
 
     @field_validator("phone_number")
     @classmethod
