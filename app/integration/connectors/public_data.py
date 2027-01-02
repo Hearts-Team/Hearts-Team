@@ -26,6 +26,7 @@ _OD_PATHS = {
 }
 MAX_BYTES = 512 * 1024
 # 행안부 미용업 조회는 지역을 좁혀도 첫 응답에 10초 이상 걸릴 수 있다.
+EARTHQUAKES = "15000420"
 _TIMEOUTS = {"/1741000/beauty_salons_v2/info_v2": 16}
 # 식약처 e약은요와 복지 서비스의 여러 줄짜리 안내문은 중간에서 자르지 않는다.
 _LONG_TEXT = {
@@ -51,6 +52,10 @@ def approved_ids() -> set[str]:
     if not os.getenv("PUBLIC_DATA_SERVICE_KEY", "").strip():
         return set()
     return {s.strip() for s in os.getenv("PUBLIC_DATA_API_IDS", "").split(",") if s.strip()}
+
+
+def _today() -> datetime:
+    return datetime.now(timezone(timedelta(hours=9)))
 
 
 def _xml(raw: bytes) -> list[dict[str, str]]:
@@ -166,6 +171,11 @@ def _prepare(item: dict, params: dict) -> partial:
             path = "/1613000/SuburbsBusInfo/GetSuberbsBusTrminlList"
         elif not route <= params.keys():
             raise ValueError("출발 및 도착 터미널 ID가 필요합니다")
+    if sid == EARTHQUAKES:
+        # 기관은 두 날짜를 모두 요구하고 최근 3일만 준다.
+        today = _today()
+        params.setdefault("fromTmFc", (today - timedelta(days=2)).strftime("%Y%m%d"))
+        params.setdefault("toTmFc", today.strftime("%Y%m%d"))
     if req.get("format") == "xml":
         return partial(_get, path, params, xml=True)
     return partial(_get, path, params)
@@ -217,7 +227,7 @@ async def lookup(item: dict, args: dict) -> tuple[str, ToolOutcome]:
     if source["id"] not in approved_ids():
         return failure
     if source["id"] == "15098541" and args.get("depPlandTime"):
-        today = datetime.now(timezone(timedelta(hours=9))).strftime("%Y%m%d")
+        today = _today().strftime("%Y%m%d")
         if args["depPlandTime"] != today:
             return "시외버스는 한국 시간 기준 당일 배차만 제공합니다.", ToolOutcome.UNKNOWN
     key = os.environ["PUBLIC_DATA_SERVICE_KEY"].strip()

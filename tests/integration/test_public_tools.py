@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from datetime import datetime
 from threading import Barrier
 from unittest.mock import ANY, AsyncMock, Mock
 from urllib.parse import parse_qs, urlsplit
@@ -406,3 +407,16 @@ def test_intercity_bus_search_and_schedule_are_separate(configured, monkeypatch)
     for args in ({}, {"depTerminalId": "T1"}, {**trip, "terminalNm": "가상"}):
         assert asyncio.run(tool.ainvoke(call(tool.name, **args))).artifact == ToolOutcome.FAILED
     assert configured.call_count == 2
+
+
+def test_earthquakes_always_send_both_dates(configured, monkeypatch):
+    monkeypatch.setenv("PUBLIC_DATA_API_IDS", public_data.EARTHQUAKES)
+    tool = public_tools.spec("kr_earthquakes").tool
+    configured.return_value = {"body": {"items": [{"loc": "가상 해역", "mt": 2.1}]}}
+    result = asyncio.run(tool.ainvoke(call(tool.name)))
+    assert result.artifact == ToolOutcome.SUCCEEDED
+    sent = configured.call_args.args[1]
+    first, last = (datetime.strptime(sent[name], "%Y%m%d") for name in ("fromTmFc", "toTmFc"))
+    assert (last - first).days == 2
+    asyncio.run(tool.ainvoke(call(tool.name, fromTmFc="20270101")))
+    assert configured.call_args.args[1]["fromTmFc"] == "20270101"
