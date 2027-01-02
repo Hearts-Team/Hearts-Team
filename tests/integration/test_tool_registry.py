@@ -91,6 +91,20 @@ def test_saved_candidates_keep_first_occurrence_without_backfill():
     ]
 
 
+def test_vector_file_checks_every_row_and_requires_all_tools(monkeypatch, tmp_path):
+    path = tmp_path / "vectors.jsonl"
+    with tool_registry.VECTORS.open(encoding="utf-8") as source:
+        row = next(source)
+    monkeypatch.setattr(tool_registry, "VECTORS", path)
+    # 캐시된 실제 카탈로그는 유지하고 임시 파일만 다시 읽는다.
+    path.write_text(row + row, encoding="utf-8")
+    with pytest.raises(ValueError, match="일치하지 않습니다"):
+        vectors.__wrapped__()
+    path.write_text(row, encoding="utf-8")
+    with pytest.raises(ValueError, match="누락"):
+        vectors.__wrapped__()
+
+
 def test_only_valid_catalog_vectors_are_loaded():
     vector = [1.0] + [0.0] * 511
     assert titan.validate(vector) == tuple(vector)
