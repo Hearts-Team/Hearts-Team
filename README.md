@@ -36,32 +36,39 @@ docker compose up --build api
 다른 터미널에서 `curl http://127.0.0.1:8000/health`를 실행하면 `{"status":"ok"}`가 반환됩니다.
 서버를 종료한 뒤에는 `docker compose down`으로 정리합니다.
 
+### 설계·규격
+
 - [모듈 경계와 면접 일정 변경 예시](docs/architecture.md)
+- [공통 데이터와 인터페이스 설계 범위](docs/interfaces.md) · [채팅에 사진과 파일 첨부하기](docs/interfaces.md#채팅-첨부)
 - [새 도구 만들기 · 공통 Tool 실행 프레임워크](docs/tool-framework.md)
-- [Iris 관리자 접속과 배포](docs/dashboard-access.md) · [경로와 단계별 병목](docs/dashboard-records.md) · [AWS 지표와 진단 이벤트](docs/dashboard-aws.md)
-- [내 활동 조회·삭제와 개발자 진단 로그](docs/run-logging.md) · [개선용 사용 기록 찾기](docs/run-logging.md#개선용-사용-기록) · [키별 모델 사용량](docs/run-logging.md#키별-모델-사용량)
+- [새 업무에 기존 도구와 승인 규격 재사용하기](docs/reusable-actions.md)
+- [공공 API 134개 · 도구 검색과 Titan 임베딩](docs/public-api-catalog.md)
+- [기존 Agent Loop로 매장 예약하기 · Android 1.5 채팅과 Hearts 일정](docs/date-course.md)
+- [개인 일정과 알림으로 예약 시간 문의하기](docs/notification-contracts.md) · [문자 알림과 예약처 시범 연결](docs/booking-pilot.md)
+
+### 에이전트·도구·실기기 검증
+
+- [Agent Loop 개발 제안 · 모델이 업무에 숙련되려면 무엇이 필요한가](docs/agent-loop.md)
+- [에이전트의 한 번의 판단 검증](docs/agent-use-validation.md) · [Mobile Use 실기기 확인](docs/mobile-use-v2.md) · [Browser Use 공개 웹 확인](docs/browser-use-v2.md)
 - [모바일 탐색 v1 · 서버 설정과 앱 연동 예시](docs/mobile-use.md) · [Android 배민 담기 목표](docs/intent/android-mobile-use.md)와 [명세](docs/spec/SPEC-android-mobile-use.md)
 - [Iris와 실시간으로 말하면서 일 맡기기 명세](docs/spec/SPEC-live-voice.md) — [Android 로컬 QA에서 대화만 시험하기](tools/phone_lab/README.md#실시간-음성-대화)
-- [Agent Loop 개발 제안 · 모델이 업무에 숙련되려면 무엇이 필요한가](docs/agent-loop.md)
 - [Mobile Use 세션 인계 · Note20에서 앱별 업무 지식 검증하기](docs/mobile-use-handoff.md)
 - [Browser Use 세션 인계 · Chromium 워커에서 사이트별 업무 지식 검증하기](docs/browser-use-handoff.md)
-- [에이전트의 한 번의 판단 검증](docs/agent-use-validation.md) · [Mobile Use 실기기 확인](docs/mobile-use-v2.md) · [Browser Use 공개 웹 확인](docs/browser-use-v2.md)
-- [공공 API 134개 · 도구 검색과 Titan 임베딩](docs/public-api-catalog.md)
-- [공통 데이터와 인터페이스 설계 범위](docs/interfaces.md)
-- [채팅에 사진과 파일 첨부하기](docs/interfaces.md#채팅-첨부)
-- [새 업무에 기존 도구와 승인 규격 재사용하기](docs/reusable-actions.md)
-- [기존 Agent Loop로 매장 예약하기 · Android 1.5 채팅과 Hearts 일정](docs/date-course.md)
-- [개인 일정과 알림으로 예약 시간 문의하기](docs/notification-contracts.md)
-- [문자 알림과 예약처 시범 연결](docs/booking-pilot.md)
 - [실제 주문과 Google 조회](tools/real_order/README.md) · [확정한 의도](docs/intent/real-e2e.md) · [전체 통과 기준](docs/spec/capability-map.md) — Android QA와 내 PC만 사용합니다. [발표용 시연](tools/phone_lab/README.md#제안함-실험)에 실제 계정을 넣지 마세요.
   - 명세 초안: [주문 조회](docs/spec/SPEC-order-read.md) · [선제 알림](docs/spec/SPEC-delivery-alert.md) · [반품 화면](docs/spec/SPEC-return-preview.md) · [AI 통화](docs/spec/SPEC-ai-call.md)
-- Memory & Consistency: [요구사항](docs/memory-requirements.md) · [실험 설계안](docs/memory-experiments.md) · [마일스톤과 이슈 초안](docs/memory-milestones.md) · [실험과 이슈 작성 사례](docs/goal-issue-research.md)
-- [Memory & Consistency 용어](docs/memory-glossary.md)
+
+### 기억·보안·개인정보
+
+- Memory & Consistency: [요구사항](docs/memory-requirements.md) · [실험 설계안](docs/memory-experiments.md) · [마일스톤과 이슈 초안](docs/memory-milestones.md) · [실험과 이슈 작성 사례](docs/goal-issue-research.md) · [용어](docs/memory-glossary.md)
 - [개인정보 처리 현황 · 저장, 전송, 삭제와 개인정보위 안내서 기준](docs/privacy.md)
 - 보안 설계안 v0.4 · [승인 모드와 운영 기준](docs/security-v0.4.md) · [LLM Gateway와 WebSocket 인계](docs/security-gateway-handoff.md) · [검증과 적용 조건](docs/security-validation.md)
+
+### 개발·운영·지표
+
 - [Python 개발 환경, 테스트, 브랜치 사용법](docs/development.md)
-- [기능별 병목과 배포 전후 변화, 주간 개발 보고](docs/team-metrics.md)
-- [이슈별로 제품 결과·개발 도구 사용량·사람의 공수 기록하기](docs/work-log.md)
+- [Iris 관리자 접속과 배포](docs/dashboard-access.md) · [경로와 단계별 병목](docs/dashboard-records.md) · [AWS 지표와 진단 이벤트](docs/dashboard-aws.md)
+- [내 활동 조회·삭제와 개발자 진단 로그](docs/run-logging.md) · [개선용 사용 기록 찾기](docs/run-logging.md#개선용-사용-기록) · [키별 모델 사용량](docs/run-logging.md#키별-모델-사용량)
+- [기능별 병목과 배포 전후 변화, 주간 개발 보고](docs/team-metrics.md) · [이슈별로 제품 결과·개발 도구 사용량·사람의 공수 기록하기](docs/work-log.md)
 - [Runtime 모델 비교 · Terra, Luna, Nova 2 Lite](docs/runtime-benchmark.md)
 
 ## Hearts Agent Playground
