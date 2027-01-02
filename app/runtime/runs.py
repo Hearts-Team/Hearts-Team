@@ -2696,6 +2696,17 @@ class Run:
                         await self._agent_failed(exc)
                 lease.require(not self.expired)
             except asyncio.CancelledError:
+                if self._end_lease is lease and self._commit is not None:
+                    # 종료 저장은 shield로 보호된다. 배정기 연결이 끊겨도 이 티켓이
+                    # 시작한 저장과 정리까지 마쳐야 원 실행부의 작업이 끝난다.
+                    cleanup = asyncio.gather(self._commit, return_exceptions=True)
+                    while not cleanup.done():
+                        try:
+                            await asyncio.shield(cleanup)
+                        except asyncio.CancelledError:
+                            continue
+                    if self.result is not None and not self.expired:
+                        return
                 if not self.suspending and not self._cancellation:
                     raise WaitConflict from None
                 raise
