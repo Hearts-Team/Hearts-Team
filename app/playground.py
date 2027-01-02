@@ -208,6 +208,9 @@ def install_playground(
     trusted = shared_access() if shared else None
     dashboard = dashboard_access.DashboardAccess() if shared else None
     engine = key_database() if shared else None
+    cluster = getattr(app.state, "cluster", None)
+    if cluster and engine is None:
+        raise RuntimeError("분리 실행에는 공용 로그인 DB가 필요합니다.")
     app.state.person_of = KeyPeople(engine) if engine is not None else None
     admin = os.getenv("DEVELOPER_KEYS_ADMIN", "").strip() if engine is not None else ""
     team_usage_key_id = os.getenv("HEARTS_TEAM_USAGE_KEY_ID", "").strip().lower()
@@ -487,6 +490,8 @@ def install_playground(
 
     @app.middleware("http")
     async def check_access(request: Request, call_next):
+        if cluster and not await cluster.available(request):
+            return unavailable()
         is_dashboard = request.headers.get("host") == dashboard_access.HOST
         if is_dashboard:
             if not dashboard or not dashboard_access.permitted(request):
@@ -540,7 +545,10 @@ def install_playground(
             # Google이 서명한 토큰을 경로 안에서 확인한다.
             return await call_next(request)
         elif shared and request.scope["path"] == "/health" and request.method == "GET":
-            return await call_next(request)
+            response = await call_next(request)
+            if cluster:
+                response.headers["X-Hearts-Runtime"] = cluster.version
+            return response
         elif trusted is not None:
             try:
                 response = await shared_request(request, call_next)
@@ -660,6 +668,9 @@ def install_playground(
     async def playground_lifespan(app: FastAPI):
         try:
             async with AsyncExitStack() as stack:
+                if cluster:
+                    # 키 원장이 실제로 읽히는지 확인한 뒤에만 원 실행을 복원한다.
+                    await run_in_threadpool(session_owner, engine, UUID(int=0))
                 state = await stack.enter_async_context(lifespan(app))
                 storage = state["storage"]
                 proposals = MemoryProposals(
@@ -733,6 +744,8 @@ def install_playground(
     @routes.websocket("/runs/ws")
     async def watch(socket: WebSocket):
         # HTTP 미들웨어는 소켓에 적용되지 않는다. 수락 전에 웹과 같은 신원을 확인한다.
+        if cluster and not await cluster.available(socket):
+            return await socket.close(code=1013)
         headers = socket.headers
         if (
             socket.scope.get("query_string")
@@ -782,6 +795,8 @@ def install_playground(
             return await socket.close(code=1013)
 
         async def allowed():
+            if cluster and not await cluster.available(socket):
+                return False
             if key_id is None:
                 return True
             with accounts.enter(identity[1], False):
@@ -823,6 +838,8 @@ def install_playground(
         @api.websocket("/runs/ws")
         async def watch_android(socket: WebSocket):
             # WebSocket은 HTTP 미들웨어를 거치지 않는다. 웹 세션·Basic과 섞지 않는다.
+            if cluster and not await cluster.available(socket):
+                return await socket.close(code=1013)
             headers = socket.headers
             if (
                 not android_socket_user
@@ -859,6 +876,8 @@ def install_playground(
                 return await socket.close(code=1013)
 
             async def allowed():
+                if cluster and not await cluster.available(socket):
+                    return False
                 with accounts.enter(key.owner, False):
                     return await run_in_threadpool(session_owner, engine, key.id) == key.owner
 
