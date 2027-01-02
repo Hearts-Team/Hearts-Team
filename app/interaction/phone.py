@@ -115,7 +115,7 @@ class Report(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     operationId: UUID
     outcome: Literal[*OUTCOMES]
-    summary: str = Field(min_length=1, max_length=2000)
+    summary: str = Field(min_length=1, max_length=2000, repr=False)
 
 
 def _dated(value):
@@ -216,7 +216,7 @@ class CallView(BaseModel):
     id: UUID
     approval: ApprovalStatus
     expires_at: datetime
-    destination: str
+    destination: str = Field(repr=False)
     details: CallSpec
     status: str
     max_seconds: int = MAX_SECONDS
@@ -235,7 +235,8 @@ class CallView(BaseModel):
 class Call(BaseModel):
     """통화 한 건의 기록. 값이 바뀔 때마다 PhoneService가 저장한다."""
 
-    approval: Approval
+    # 승인안에는 전화번호와 통화 내용을 담은 원래 인자도 들어 있다.
+    approval: Approval = Field(repr=False)
     group: int | None = None
     agent: int | None = None
     receipt: Receipt | None = None
