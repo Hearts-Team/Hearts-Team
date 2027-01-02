@@ -10,7 +10,7 @@ from app.contracts.interfaces import ActionConflict
 from app.contracts.task import Scope
 from app.memory.idempotency import PersistentOperationStore, action_digest
 
-from . import external, model_wait, views
+from . import external, features, model_wait, views
 from .commands import (
     Done,
     External,
@@ -76,13 +76,18 @@ async def locked(cur, ticket, *, recovery=False):
     row = await one(
         cur,
         """
-        SELECT *,lease_until>clock_timestamp() AS valid FROM runtime.rt_ticket
+        SELECT *,lease_until>clock_timestamp() AS valid,
+            EXISTS(SELECT FROM runtime.rt_feature f WHERE f.claim_id=h.claim_id AND f.consumed)
+                AS used_feature
+        FROM runtime.rt_ticket h
         WHERE claim_id=%s AND run_id=%s FOR UPDATE
         """,
         (ticket.claim_id, ticket.run_id),
     )
     if not row or ticket_of(row) != ticket or row["released"]:
         return None, None
+    if row["used_feature"] or run["resume_call_id"]:
+        await features.load_results(cur, run, ticket)
     return run, row
 
 
@@ -446,6 +451,7 @@ class JobQueue(Commands):
             model_result_id=model_wait.restore(run, ticket, spec),
         )
         spec.require(scope, producer, "input", work.input_id)
+        features.recheck(spec, work, run)
         for proof in run["retry_proofs"]:
             spec.require(scope, producer, "proof", proof)
         if producer == Producer.SCHEDULE:
@@ -559,6 +565,13 @@ class JobQueue(Commands):
                 if recorded:
                     outcome = recorded.result
                 spec.validate(work, producer, outcome)
+                if isinstance(outcome, model_wait.ModelPause) and any(
+                    item["claim_id"] == ticket.claim_id
+                    and item["model_call_id"] == outcome.model_call_id
+                    for item in run.get("feature_results", ())
+                ):
+                    # 직접 응답이 먼저 확정됐다. 늦은 인계로 그 Worker의 완료를 막지 않는다.
+                    return False
                 operation, digest, targets = None, None, None
                 if isinstance(outcome, Wait) and outcome.reason == "approval":
                     operation = uuid4()
