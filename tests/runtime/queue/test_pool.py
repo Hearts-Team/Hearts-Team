@@ -191,7 +191,65 @@ def test_missing_commit_reply_never_reinvokes_handler(reopen, monkeypatch, stage
     asyncio.run(check())
 
 
-def test_drain_committed_claim_and_resume_same_run_on_next_boot(reopen, monkeypatch):
+@pytest.mark.parametrize("stage", ["policy", "assigned"])
+def test_stop_during_claim_leaves_uncommitted_job_for_another_pool(reopen, stage):
+    async def check():
+        calls = []
+        start = asyncio.Event()
+
+        async def execute(work, access):
+            calls.append(work.ticket)
+            return Done(result_id=uuid4())
+
+        async with database(reopen, handlers(execute)) as (a, b):
+            scope = actor()
+            run = await submit(b, scope)
+
+            async def candidates():
+                await start.wait()
+                return [run.run_id]
+
+            a.candidates = candidates
+            async with running(a) as first:
+                async with b.transaction() as cur:
+                    job = await one(cur, "SELECT job_id FROM runtime.rt_run")
+                    if stage == "policy":
+                        await jobs.policy(cur)
+                    else:
+                        # 티켓과 배정 차례를 쓴 뒤 마지막 이벤트를 기록할 때 멈춘다.
+                        await cur.execute("LOCK TABLE runtime.rt_event IN SHARE MODE")
+                    start.set()
+                    while not await one(
+                        cur,
+                        """SELECT 1 FROM pg_locks WHERE NOT granted
+                        AND pg_backend_pid() = ANY(pg_blocking_pids(pid))""",
+                    ):
+                        await asyncio.sleep(0.01)
+                    first.stop()
+
+            assert not calls
+            async with b.transaction() as cur:
+                assert not await one(cur, "SELECT 1 FROM runtime.rt_ticket")
+                assert not await one(cur, "SELECT 1 FROM runtime.rt_turn")
+                assert (await jobs.policy(cur))["dispatch"] == 0
+                assert (
+                    await one(
+                        cur,
+                        "SELECT job_id FROM runtime.rt_run WHERE state='ready' AND generation=0",
+                    )
+                    == job
+                )
+            assert await b.events(scope, run.run_id) == [{"seq": 1, "event": "accepted"}]
+            async with running(b) as second:
+                assert (await until(b, scope, run, "ended")).outcome == "succeeded"
+            assert len(calls) == 1 and calls[0].instance_id == second.instance_id
+            assert calls[0].job_id == job["job_id"]
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("lost_reply", [False, True])
+def test_drain_committed_claim_and_resume_same_run_on_next_boot(reopen, monkeypatch, lost_reply):
     async def check():
         seen = []
 
@@ -209,9 +267,11 @@ def test_drain_committed_claim_and_resume_same_run_on_next_boot(reopen, monkeypa
 
             async def pause(*args, **kwargs):
                 ticket = await original(*args, **kwargs)
-                if ticket:
+                if ticket and not committed.is_set():
                     committed.set()
                     await deliver.wait()
+                    if lost_reply:
+                        raise psycopg.OperationalError("lost commit reply during shutdown")
                 return ticket
 
             monkeypatch.setattr(a, "claim", pause)
