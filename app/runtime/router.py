@@ -554,12 +554,14 @@ async def start_run(body: StartRun, request: Request) -> RunView:
 
         if reply := await text_request(request, body):
             return reply
-    # 설치된 Android 앱의 일반 채팅 모양만 받는다. 제안·음성·파일·기기 작업은 그대로 둔다.
+    # 일반 채팅에도 앱이 지도 표시 가능 여부와 위치 사용 허용 여부를 보낸다.
+    # 좌표는 실행 중 별도 요청으로만 받는다. 음성·파일·기기 작업 등은 기존 경로를 유지한다.
     android_chat = (
         getattr(request.state, "mobile_api", False)
         and request.headers.getlist("x-hearts-platform") == ["android"]
         and body.request_id is not None
-        and body.model_fields_set <= {"message", "request_id", "previous_run_id"}
+        and body.model_fields_set
+        <= {"message", "request_id", "previous_run_id", "can_show_map", "location"}
     )
     return await begin_run(body, request, android_chat=android_chat)
 

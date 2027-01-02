@@ -837,6 +837,9 @@ def test_android_queue_filters_the_client_before_requiring_postgres(
         body = android_request()
         assert client.post("/api/runs", headers=ANDROID, json=body).status_code == 401
         assert client.post("/api/runs", headers=auth, json=body).status_code == 503
+        # 위치 사용과 지도 표시는 독립적인 선택 필드다. DB가 없으면 직접 실행하지 않는다.
+        for options in ({"location": True}, {"location": False, "can_show_map": False}):
+            assert client.post("/api/runs", headers=auth, json=body | options).status_code == 503
         assert (
             client.post(
                 "/api/runs", headers=auth, json=body | {"files": [str(uuid4())]}
@@ -849,6 +852,8 @@ def test_android_queue_filters_the_client_before_requiring_postgres(
             ("llm_gateway", "luna"),
             ("decision_policy", "7c"),
             ("decision_7c", True),
+            ("can_show_map", "true"),
+            ("location", 1),
         ):
             assert (
                 client.post("/api/runs", headers=auth, json=body | {field: value}).status_code
@@ -865,6 +870,9 @@ def test_android_queue_filters_the_client_before_requiring_postgres(
             (auth, {"mode": "openai"}),
             (auth, {"request_id": None}),
             (auth, {"voice": False}),
+            (auth, {"can_show_map": True, "mode": "openai"}),
+            (auth, {"can_show_map": True, "location": True, "voice": False}),
+            (key | {"X-Hearts-Platform": "ios"}, {"can_show_map": True}),
         ):
             replies.append(response(message("정상 응답")))
             reply = client.post("/api/runs", headers=headers, json=android_request(**change))
@@ -895,9 +903,57 @@ def test_android_all_requires_explicit_opt_in(
 
 
 @pytest.mark.runtime_db
-@pytest.mark.parametrize("all_decisions", [False, True])
+@pytest.mark.parametrize("location", [False, True])
+def test_android_map_chat_keeps_queue_and_location_permission(
+    postgres, proxy, engine, monkeypatch, gateway_api, budget_path, location
+):
+    android_auto(monkeypatch, True)
+    monkeypatch.setenv(ANDROID_7C_ALL, "1")
+    monkeypatch.setenv(ANDROID_7B, str(scope_for("api", "dev1").user_id))
+    monkeypatch.setenv("KAKAO_REST_API_KEY", "offline-test")
+    sent, replies = gateway_api
+    answer = "지도에 표시했습니다." if location else "현재 위치 사용을 허용해 주세요."
+    replies.extend(
+        [
+            response(model_call("show_current_location"), model=LUNA_MODEL_ID),
+            response(message(answer), model=LUNA_MODEL_ID),
+        ]
+    )
+    body = android_request(message="지금 내 위치를 지도에 보여 줘", can_show_map=True)
+    if location:
+        body["location"] = True
+    with shared_client(proxy) as client:
+        auth = ANDROID | {"X-API-Key": issue(client)["api_key"]}
+        start = client.post("/api/runs", headers=auth, json=body).raise_for_status().json()
+        assert start.get("runtime") == "7a" and start.get("decision_policy") == "7c"
+        path = "/api/runs/" + start["run_id"]
+        if location:
+            run = client.app_state["runs"][UUID(start["run_id"])]
+            client.portal.call(until, lambda: run.location_request)
+            timeline = client.get(path + "/timeline", headers=auth).raise_for_status().json()
+            request_id = timeline["view"]["location_request"]["request_id"]
+            point = {"request_id": request_id, "latitude": 37.123456, "longitude": 127.654321}
+            assert client.post(path + "/location", headers=auth, json=point).status_code == 204
+        final = wait_for_run(client, path, "completed", headers=auth, timeout=10)
+        events = client.get(path + "/events", headers=auth).text
+        retry = client.post("/api/runs", headers=auth, json=body).raise_for_status().json()
+        for view in (final, stream_result(events), retry):
+            assert view["run_id"] == start["run_id"]
+            assert view["runtime"] == "7a" and view["decision_policy"] == "7c"
+            assert view["llm_gateway"] == "auto" and "agent_loop" not in view
+            assert ("nearby_map" in view) == location
+        assert events.count("event: location_request\n") == int(location)
+        assert final["summary"]["tool_calls"] == 1 and len(sent) == 2
+    assert_completed_turns(postgres, body, 1)
+
+
+@pytest.mark.runtime_db
+@pytest.mark.parametrize(
+    ("all_decisions", "options"),
+    [(False, {}), (True, {}), (False, {"can_show_map": True})],
+)
 def test_android_7c_read_decisions_follow_owner_or_all_users(
-    postgres, proxy, engine, monkeypatch, gateway_api, budget_path, run_logs, all_decisions
+    postgres, proxy, engine, monkeypatch, gateway_api, budget_path, run_logs, all_decisions, options
 ):
     android_auto(monkeypatch, True)
     if all_decisions:
@@ -905,7 +961,7 @@ def test_android_7c_read_decisions_follow_owner_or_all_users(
     monkeypatch.setenv(ANDROID_7C, str(scope_for("api", "dev1").user_id))
     monkeypatch.setattr(runs.Run, "_tools", lambda self: ([reader(lookup)], []))
     sent, replies = gateway_api
-    body = android_request()
+    body = android_request(**options)
     with shared_client(proxy) as client:
         for owner in ("dev1", "dev2"):
             enabled = all_decisions or owner == "dev1"
@@ -1032,11 +1088,25 @@ def test_android_all_routes_both_owners_and_keeps_same_request_id_separate(
 
 @pytest.mark.runtime_db
 @pytest.mark.parametrize(
-    ("initial", "later"),
-    [("", None), ("luna", None), ("", "luna"), ("luna", ""), ("luna", "terra"), ("", "auto")],
+    ("initial", "later", "options"),
+    [
+        ("", None, {}),
+        ("luna", None, {}),
+        ("", "luna", {}),
+        ("luna", "", {}),
+        ("luna", "terra", {}),
+        ("", "auto", {}),
+        # 앞 대화가 만료돼도 지도 옵션과 이전 실행 ID는 원래 턴에서 복원한다.
+        pytest.param(
+            "luna",
+            "auto",
+            {"previous_run_id": str(UUID(int=1)), "can_show_map": True, "location": True},
+            id="map-follow-up",
+        ),
+    ],
 )
 def test_android_queue_reuses_the_original_run_and_sse_after_config_change(
-    postgres, proxy, engine, monkeypatch, gateway_api, budget_path, initial, later
+    postgres, proxy, engine, monkeypatch, gateway_api, budget_path, initial, later, options
 ):
     sent, replies = gateway_api
     android_gateway(monkeypatch, initial)
@@ -1051,7 +1121,7 @@ def test_android_queue_reuses_the_original_run_and_sse_after_config_change(
         ]
     )
     monkeypatch.setenv(ANDROID_USER, str(scope_for("api", "dev1").user_id))
-    body = android_request()
+    body = android_request(**options)
     with shared_client(proxy) as client:
         auth = ANDROID | {"X-API-Key": issue(client)["api_key"]}
         other = ANDROID | {"X-API-Key": issue(client, "dev2")["api_key"]}
@@ -1087,6 +1157,9 @@ def test_android_queue_reuses_the_original_run_and_sse_after_config_change(
         assert resumed.get("llm_gateway") == (initial or None)
         assert resumed.get("decision_policy") == policy
         assert resumed["clarification"] == waiting["clarification"]
+        restored = client.app_state["runs"][UUID(run_id)]
+        assert restored.can_show_map == body.get("can_show_map", False)
+        assert restored.location == body.get("location", False)
         assert client.post("/api/runs", headers=auth, json=changed).status_code == 409
         answer = {"question_id": waiting["clarification"]["question_id"], "text": "화요일"}
         assert client.post(path + "/answer", headers=auth, json=answer).status_code == 200

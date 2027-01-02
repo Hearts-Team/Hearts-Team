@@ -607,7 +607,7 @@ Hearts 자체 할 일을 [서버 DB](../app/integration/widget_store.py)에 저�
 
 ### Android 일반 채팅에서 7a 시험하기
 
-[서버 설정](development.md#android-채팅의-7a-배정)에 따라 인증된 API 사용자 전체 또는 한 계정에 적용합니다. 대상 사용자가 보낸 요청에 `X-Hearts-Platform: android` 헤더가 하나일 때, `message`와 유효한 `request_id`만 보내거나 `previous_run_id`를 함께 보내는 일반 채팅을 7a로 시작합니다. 플랫폼 표시는 기기 인증 수단이 아닙니다. 같은 계정의 다른 키로도 이 요청 형식을 보내면 대상입니다.
+[서버 설정](development.md#android-채팅의-7a-배정)에 따라 인증된 API 사용자 전체 또는 한 계정에 적용합니다. 대상 사용자가 `X-Hearts-Platform: android` 헤더 하나와 `message`, 유효한 `request_id`를 보내면 일반 채팅을 7a로 시작합니다. 선택 필드로 `previous_run_id`, `can_show_map`, `location`을 함께 보낼 수 있습니다. 지도 표시가 가능해도 기기 위치는 `location=true`이고 [현재 위치가 필요할 때](#주변-장소-찾기)만 별도로 요청합니다. 플랫폼 표시는 기기 인증 수단이 아닙니다. 같은 계정의 다른 키로도 이 요청 형식을 보내면 대상입니다.
 
 - 전체 적용 시 새 OpenAI 일반 채팅의 응답에 `runtime=7a`와 `llm_gateway=auto`가 함께 표시됩니다. 한 계정만 지정한 경우 해당 사용자의 [Gateway 정책](development.md#android-채팅의-7a-배정)이 설정됐을 때만 `llm_gateway`(`auto`, `luna`, `terra`)를 표시합니다. 정책 적용에 필요한 OpenAI 키가 없거나 역할 설정이 충돌하면 새 실행을 만들지 않고 422를 반환합니다. Bedrock은 Gateway 정책을 바꾸지 않습니다.
 - 앱은 기존 Agent Loop, SSE, 조회·답변·승인·취소 API를 사용합니다. 파일, 음성, 기기 작업, 명시적 모델 지정과 제안 처리는 기존 경로를 유지합니다. `/api/runs` 본문에서 Runtime·Agent Loop·Gateway를 고를 수 없습니다.
