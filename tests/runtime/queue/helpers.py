@@ -41,7 +41,8 @@ def handlers(execute=complete, *, authorize=lambda *_: True, model=None):
 async def clear(queue):
     async with queue.transaction() as cur:
         await cur.execute("""
-            TRUNCATE runtime.rt_external,runtime.rt_signal,runtime.rt_cancel,
+            TRUNCATE runtime.rt_feature,runtime.rt_feature_reply,runtime.rt_feature_inbox,
+                runtime.rt_external,runtime.rt_signal,runtime.rt_cancel,
                 runtime.rt_view_event,runtime.rt_view,runtime.rt_receipt,runtime.rt_model_wait,
                 runtime.rt_follow,runtime.rt_effect,
                 runtime.rt_dependency, runtime.rt_wait, runtime.rt_client_command,

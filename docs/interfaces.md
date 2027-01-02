@@ -1202,3 +1202,13 @@ data: {"run_id":"…","search":{"query":"서울 날씨","sources":[{"title":"예
 원 접수와 확정 상태, Memory의 최종 결과를 읽는 `inspect`와 `receive`가 일치할 때만 새 Job을 한 번 준비합니다. 알림을 받은 `reconcile`과 주기적인 `sweep`은 같은 대기의 다음 조회 시각과 남은 횟수를 공유합니다. 최초 대조는 즉시 하고 다음 시각 전의 중복 통지는 조회 기회를 쓰지 않습니다.
 
 재개 Job은 `rt_run.resume_call_id`와 `rt_model_wait.next_job`을 양방향으로 확인합니다. 원 티켓·대기 열·접수와 확정 결과가 다르거나 대기가 유실되면 해당 재개를 차단합니다. 새 작업자는 `Work.model_result_id` 또는 `resume(queue,ticket)`으로 확인합니다. 취소는 대기를 닫고 늦은 결과로 재개하지 않습니다. 실제 Gateway와 Memory 등록, 비용 보류 해제, 외부 송신과 정산은 별도 연동 검증 전입니다. 지원 근거가 없는 기능을 다른 모델 경로로 대체하지 않습니다.
+
+### 기능 서버 명령과 결과 전달
+
+[내부 명령](../app/runtime/queue/features.py)은 서버가 등록한 로컬 서비스와 동일 PostgreSQL의 [전달 기록](../app/runtime/queue/features.sql)을 사용합니다. [Memory 예시](../app/runtime/queue/feature_memory.py)는 합성 참조로 비교하는 경로입니다. 앱과 Playground의 기본 처리기에 등록하지 않습니다. 공개 HTTP·WebSocket 명령을 추가하지 않으며 별도 호스트 전송과 서비스 인증서 배포는 지원하지 않습니다.
+
+1. 조회는 `Handler.feature_read`, 선택은 `Handler.memory_select`에 등록합니다. 등록한 객체와 서비스 ID·경로 세대, 실제 사용자·비서·선택 계정이 일치해야 합니다. `allowed`는 원 입력과 버전·현재 위임을, `candidates`는 유효한 전체 후보를, `original`은 같은 접수와 시도에 대해 승인된 원 결과를 대조합니다. 동기 조회이며 확인할 수 없을 때는 거부합니다. 별도 중지 권한 `may_stop`은 결과 열람을 허용하지 않습니다.
+2. Worker의 `access.feature(command_id, request)`는 원 업무·Run·Job·티켓·분기, 입력·목표·계약 버전, 예약과 기한을 먼저 저장합니다. 동일 요청의 재전달은 원 명령만 돌려줍니다. `accept`는 접수와 예약 사용을 묶고 `start`의 최초 성공만 실행 함수를 호출합니다. 응답을 잃으면 `status`로 원 접수·진입·결과 통지 여부를 확인합니다. 예약 사용으로 승인이나 외부 변경 권한을 얻지 않습니다.
+3. 단기 `Lookup`은 모델을 호출하지 않습니다. `direct`는 현재 티켓에서 한 번만 참조를 받습니다. `selection_required`이면 별도 판단 구간에서 `ModelPause`와 새 명령 ID를 사용합니다. 인계할 때는 같은 `ModelPause`를 반환합니다. `admit`은 이미 시작한 원 명령만 연결합니다. 선택 서비스가 판단과 전송을 맡고 Runtime은 같은 모델을 다시 호출하지 않습니다.
+4. `finish`는 결과와 발신할 사건을 함께 저장합니다. `deliver`는 같은 영수증·사건을 수신함에 한 번 연결하고 대조 시각을 앞당깁니다. 전달 응답을 잃으면 동일 사건만 다시 전달할 수 있습니다. 조기 결과는 인계 직후 읽고 통지가 없어도 기존 대기 재조회 한도에서 원 결과를 대조합니다. 필수·보조 번호, 최초 후보 전체와 원장 근거가 모두 맞아야 재개합니다. 상충하는 결과는 덮어쓰지 않습니다.
+5. 취소는 신규 진입을 닫습니다. 이미 시작해 결과가 없는 명령은 `stop_pending`으로 확인하고 원 담당의 종료 증거가 있을 때만 `stopped`로 정리합니다. 정상 결과나 중지 근거가 없는 실행은 정리 대상에서 제외합니다. [두 연결과 WorkerPool 비교 시험](../tests/runtime/queue/test_features.py)은 모의 선택만 호출합니다. 실제 Memory 저장소·Gateway·브라우저·전화의 동작은 그대로입니다.

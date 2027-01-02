@@ -16,6 +16,7 @@ from app.contracts.task import Scope
 from app.runtime.events import RunEvent
 
 if TYPE_CHECKING:
+    from .features import Command, Lookup, Service
     from .model_wait import Adapter
 
 
@@ -196,6 +197,7 @@ class Access:
     model: Callable[[UUID], Awaitable[UUID]] | None = None
     start_change: Callable[[], Awaitable[ExecutionClaim]] | None = None
     record_tool_result: Callable[[ToolResult], Awaitable[None]] | None = None
+    feature: "Callable[[UUID, Lookup | ModelPause], Awaitable[Command]] | None" = None
 
 
 @dataclass(frozen=True)
@@ -217,6 +219,7 @@ class Handler:
     memory_select: "Adapter | None" = None
     # 새 최종안의 소유 범위와 원 카드·버전 연결을 담당 기능에서 대조한다.
     authorize_edit: Callable[[Scope, UUID, UUID, UUID], bool] | None = None
+    feature_read: "Service | None" = None
 
     def __post_init__(self):
         if not self.producers or self.version < 1 or not self.tools <= set(Tool):
