@@ -12,6 +12,7 @@ import pytest
 from sqlalchemy import create_engine
 
 from app.core.developer_keys import issue
+from app.integration import login_email
 from app.integration.gmail_mail import GmailMail, RecentMail
 from app.interaction import ai_consent
 from app.playground import scope_for
@@ -71,6 +72,13 @@ def test_erasure_and_reports(proxy, monkeypatch):
     with shared_client(proxy) as client:
         login(client, {"api_key": b.api_key})
         for token in (a, other):
+            client.portal.call(
+                login_email.remember_email,
+                client.app_state["storage"],
+                db,
+                token,
+                "verified@example.invalid",
+            )
             response = client.put(
                 "/api/runs/ai-consent",
                 headers=key(token),
@@ -114,7 +122,13 @@ def test_erasure_and_reports(proxy, monkeypatch):
             item = RecentMail(subject="fake", sender="fake", received_at=datetime.now(UTC))
             mail._recent[scope.user_id, scope.assistant_id] = deque([item])
         client.app.state.gmail_mail = mail
+        storage = client.app_state["storage"]
+        assert set(client.portal.call(login_email.load_emails, storage, [one, two])) == {one, two}
         assert client.delete(DELETE, headers=key(a) | CONFIRM).status_code == 204
+        client.portal.call(login_email.remember_email, storage, db, a, "late@example.invalid")
+        assert client.portal.call(login_email.load_emails, storage, [one, two]) == {
+            two: "verified@example.invalid"
+        }
         kept = scope_for("api", two)
         assert conn.execute(
             "SELECT prefix FROM runtime.store WHERE prefix LIKE 'ai_consent.%'"

@@ -42,13 +42,13 @@ server {
         proxy_pass http://127.0.0.1:8000/dashboard/index.html;
     }
 
-    location ~ "^/(?:index[.]html|dashboard[.]css|(?:dashboard|analysis|shared|trace|cloud|operations)[.]js)$" {
+    location ~ "^/(?:index[.]html|dashboard[.]css|(?:dashboard|analysis|shared|trace|cloud|operations|accounts)[.]js)$" {
         limit_except GET { deny all; }
         rewrite ^/(.*)$ /dashboard/$1 break;
         proxy_pass http://127.0.0.1:8000;
     }
 
-    location ~ "^/admin/(?:runs/(?:dashboard(?:/aws|/usage)?|metrics|records/[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})|developer/answer-reports)$" {
+    location ~ "^/admin/(?:runs/(?:dashboard(?:/aws|/usage|/accounts)?|metrics|records/[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})|developer/answer-reports)$" {
         limit_except GET { deny all; }
         rewrite ^/admin(/.*)$ $1 break;
         proxy_pass http://127.0.0.1:8000;

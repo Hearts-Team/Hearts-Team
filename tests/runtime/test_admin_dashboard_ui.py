@@ -5,22 +5,26 @@ import time
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 
 from app.core.dashboard_access import HOST, ORIGIN
+from app.core.developer_keys import issue as issue_key
+from app.core.developer_keys import keys
+from app.core.key_usage import Counts, today, usage_id
 from app.runtime import run_records
 
-from .api_helpers import issue, login, shared_client, web
+from .api_helpers import expire_keys, issue, login, shared_client, wait_for_run, web
 from .run_helpers import new_scope
 
 PAGE = "/dashboard/index.html"
 SCRIPT = "/dashboard/dashboard.js"
 AWS = "/runs/dashboard/aws"
 USAGE = "/runs/dashboard/usage"
+ACCOUNTS = "/runs/dashboard/accounts"
 INSPECT = "/runs/dashboard/inspect"
 HEADER = "Cf-Access-Jwt-Assertion"
 EMAIL = "operator@example.invalid"
@@ -153,12 +157,21 @@ def test_operator_usage_has_no_names_or_key_material_and_no_admin_writes(dashboa
 
 
 def test_basic_session_and_api_key_never_grant_access(dashboard):
-    paths = (PAGE, SCRIPT, "/runs/dashboard", AWS, USAGE, INSPECT)
+    paths = (
+        PAGE,
+        SCRIPT,
+        "/runs/dashboard",
+        AWS,
+        USAGE,
+        INSPECT,
+        ACCOUNTS,
+        "/dashboard/accounts.js",
+    )
     for path in paths:
         for name in ("dev1", "dev2"):
             assert dashboard.get(path, headers=web(name)).status_code == 403
     issued = issue(dashboard, "dev1")
-    for path in (PAGE, SCRIPT, AWS, USAGE, INSPECT):
+    for path in (PAGE, SCRIPT, AWS, USAGE, INSPECT, ACCOUNTS, "/dashboard/accounts.js"):
         response = dashboard.get("/api" + path, headers={"X-API-Key": issued["api_key"]})
         assert response.status_code == 404
     login(dashboard, issued)
@@ -286,3 +299,70 @@ def test_inspector_persists_and_audits_only_consented_reads(
             assert client.get(inspect, headers=viewer).status_code == 404
     finally:
         asyncio.run(cleanup())
+
+
+def test_live_accounts_join_keys_runs_and_cost_without_raw_identifiers(dashboard, engine, key):
+    allowed = signed(key)
+    client = dashboard
+    assert client.get(ACCOUNTS, headers=allowed).json()["accounts"] == []
+    assert client.get("/dashboard/accounts.js", headers=allowed).status_code == 200
+    assert client.get(ACCOUNTS, headers=ADMIN).status_code == 403
+    assert client.post(ACCOUNTS, headers=allowed).status_code == 404
+    first = issue(client, "alpha")
+    second = issue(client, "alpha")
+    apple = issue_key(engine, "apple:" + "f" * 64)
+    expire_keys(engine, keys.c.id == UUID(first["id"]))
+    for kid, n in [(UUID(first["id"]), 1), (UUID(second["id"]), 2), (apple.id, 90)]:
+        client.app_state["storage"].usage.record(
+            usage_id(kid),
+            today(),
+            "test",
+            "test",
+            Counts(requests=n, inputs=n, cost_nano=n * 10**7),
+        )
+
+    owner = {"X-API-Key": second["api_key"]}
+    reply = client.post("/api/runs", headers=owner, json={"message": "일정 알려줘", "mode": "mock"})
+    path = "/api/runs/" + reply.raise_for_status().json()["run_id"]
+    wait_for_run(client, path, "waiting_clarification", headers=owner)
+
+    def roster():
+        response = client.get(ACCOUNTS, headers=allowed)
+        assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+        for secret in ["일정 알려줘", "alpha", apple.developer, first["id"], second["api_key"]]:
+            assert secret not in response.text
+        rows = response.json()["accounts"]
+        assert len(rows) == 2
+        return {r["provider"]: r for r in rows}
+
+    rows = roster()
+    assert rows["apple"]["current"] == []
+    row = rows["team"]
+    assert row["email"] is None and row["has_access"] and row["last_used_at"]
+    assert len(row["current"]) == 1 and row["current"][0]["status"] == "waiting_answer"
+    assert row["current"][0]["channel"] == "app"
+    assert "recent" not in row and "usage" not in row
+    detail = client.get(ACCOUNTS, params={"account": row["id"]}, headers=allowed).json()
+    assert detail["usage"]["requests"] == 3
+    assert detail["usage"]["known_cost_usd"] == 0.03
+    assert detail["recent"] == [] and not detail["history_available"]
+    assert client.get(ACCOUNTS + "?account=alpha", headers=allowed).status_code == 404
+    client.post(path + "/cancel", headers=owner).raise_for_status()
+    wait_for_run(client, path, "cancelled", headers=owner)
+    expire_keys(engine, keys.c.id == UUID(second["id"]))
+    after = roster()["team"]
+    assert after["id"] == row["id"] and not after["has_access"] and not after["current"]
+
+
+def test_email_outage_keeps_live_status_private(dashboard, key, monkeypatch):
+    from psycopg import OperationalError
+
+    issue(dashboard, "alpha")
+    monkeypatch.setattr(
+        "app.dashboard_accounts.load_emails",
+        AsyncMock(side_effect=OperationalError("sensitive detail")),
+    )
+    result = dashboard.get(ACCOUNTS, headers=signed(key))
+    assert result.json()["email_error"]
+    assert result.json()["accounts"][0]["email"] is None
+    assert "sensitive detail" not in result.text

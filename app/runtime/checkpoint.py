@@ -260,6 +260,10 @@ class Storage:
     evidence_listeners: list[Callable[[Scope], None]] = field(
         default_factory=list, repr=False, compare=False
     )
+    # Run을 만들지 않는 앱 대화의 처리 중 상태만 해당 서버 메모리에 둔다.
+    live_conversations: dict[object, tuple[Scope, str, datetime]] = field(
+        default_factory=dict, repr=False, compare=False
+    )
 
     def refresh_widgets(self, scope: Scope) -> None:
         if event := self.widget_events.get(scope):

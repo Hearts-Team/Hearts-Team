@@ -7,7 +7,7 @@
 1. Cloudflare Access에서 관리자 호스트 전체에 대해 허용 목록에 등록된 개별 이메일만 인증합니다.
 2. Cloudflare Tunnel이 같은 서버의 `127.0.0.1:8789`로 전달합니다. 이 포트에는 새 인바운드 보안 그룹 규칙을 만들지 않습니다. [전용 Nginx](../deploy/dashboard.nginx.conf.example)는 다른 호스트, 허용 목록에 없는 경로와 메서드를 거부합니다. 앱 쿠키, API 키, Basic 인증 및 인증 사용자 힌트는 제거합니다.
 3. [서버](../app/core/dashboard_access.py)가 각 요청의 프록시 키와 Access 애플리케이션 토큰 서명, 발급자, 애플리케이션 대상, 유효 시간, 사용자 식별자, 이메일을 검사합니다. 인증서 조회에 실패하고 유효한 캐시도 없으면 거부합니다. 이메일 헤더 하나만으로 허용하지 않습니다.
-4. 통과한 사람은 [실행 기록](dashboard-records.md)을 조회하고 메모와 검토를 추가할 수 있습니다. 신고는 읽기만 가능하며 키 사용량에는 키 ID와 이름이 없습니다. 키 발급·폐기, 신고 삭제, 실행 명령은 허용하지 않습니다. 기존 Basic 관리자용 CLI는 별도의 기존 경로를 사용합니다.
+4. 통과한 사람은 [실행 기록](dashboard-records.md)을 조회하고 메모와 검토를 추가할 수 있습니다. 신고는 읽기만 가능하며 키 사용량에는 키 ID와 이름이 없습니다. [계정 활동](dashboard-records.md#계정-활동)에서 계정 가명과 확인된 로그인 이메일, 현재 작업 상태와 계정별 비용을 조회할 수 있습니다. 키 발급·폐기, 신고 삭제, 실행 명령은 허용하지 않습니다. 기존 Basic 관리자용 CLI는 별도의 기존 경로를 사용합니다.
 5. 프록시한 응답에는 동의한 대화, 도구 입력과 신고 내용 등 민감한 정보가 포함될 수 있습니다. Cloudflare는 관리자 로그인 이메일과 프록시 트래픽을 처리합니다. 관리자 도메인은 캐시 우회로 설정하고 요청 본문, 쿠키, 인증 헤더와 응답을 로그나 분석 도구에 남기지 않습니다. 접속 권한이 있는 사람만 원문을 확인합니다.
 
 ## 연결 순서
@@ -26,6 +26,8 @@
 4. `/etc/nginx/hearts-proxy-key.conf`의 프록시 키가 기존 서버 설정과 맞는지 확인합니다. [전용 설정](../deploy/dashboard.nginx.conf.example)을 `/etc/nginx/conf.d/hearts-dashboard.conf`에 설치하고 `nginx -t`가 성공한 뒤에만 다시 읽습니다. 루프백에서 Host를 `admin.heyiris.xyz`로 보낸 요청은 토큰 없이는 403, 다른 Host는 404여야 합니다. 기존 앱의 상태 확인도 반복합니다.
 5. [전용 터널](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/get-started/create-remote-tunnel/)을 만들고 서버에서 전용 커넥터를 구동합니다. 터널 인증 정보는 서버에 제한된 권한으로 보관하고 Git, 작업 로그, SSM 명령 본문, 채팅에 넣지 않습니다. Access 정책이 적용된 뒤에만 `admin.heyiris.xyz`를 `http://127.0.0.1:8789`로 연결합니다. HTTP Host Header는 포트 없이 `admin.heyiris.xyz`입니다. 원본 IP를 가리키는 공개 DNS 레코드는 만들지 않습니다.
 6. 외부 시크릿 창에서 페이지와 `/admin/runs/dashboard` 모두 인증 전에는 데이터를 반환하지 않는지 확인합니다. 허용한 계정의 PIN 로그인 후에만 화면과 API가 열리고, 미허용 계정은 거절돼야 합니다. 키 관리와 신고 삭제는 허용된 계정에서도 막혀야 합니다. 로그아웃 뒤 재요청도 확인합니다. 실제 PIN, 토큰, 원문은 테스트 보고서에 넣지 않습니다.
+
+계정 활동을 배포할 때 전용 Nginx 허용 목록에 `/accounts.js`와 `/admin/runs/dashboard/accounts`를 반영합니다. 두 경로의 GET은 인증 전 차단되고 허용된 관리자만 사용할 수 있어야 합니다. 목록과 선택한 계정의 상세 조회 모두 저장하지 않도록 캐시를 우회합니다. 응답이나 주소를 로그로 수집하지 않습니다.
 
 테스트 원문 설정을 사용하려면 [관리자 전용 Nginx](../deploy/dashboard.nginx.conf.example)의 정확한 경로 `/admin/runs/dashboard/inspect`도 반영합니다. 대시보드 사용자는 설정을 조회할 수 있고, 서버가 확인한 Access 이메일이 지정한 소유자와 일치하는 경우에만 변경할 수 있습니다. [끄는 방법](dashboard-records.md#테스트-중-실패지연-원문-보기)을 참고하세요.
 

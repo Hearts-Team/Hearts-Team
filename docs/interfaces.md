@@ -11,6 +11,7 @@ Pydantic 모델로 데이터 형식을 검증합니다.
 | 도구 추가, 공통 승인 카드, 단계형 조회 | [도구 추가](#도구-추가) · [공통 승인 카드](#공통-승인-카드) |
 | 실행 이벤트와 채팅 위젯 규격 | [Agent 실행 이벤트](#agent-실행-이벤트) · [채팅 위젯](#채팅-위젯) |
 | Playground 실행 API, 채팅 첨부, 음성·웹 탐색 | [Playground 실행 API](#playground-실행-api) · [채팅 첨부](#채팅-첨부) |
+| 관리자 계정 모니터링 | [계정별 상태·최근 작업과 비용](#관리자-계정-활동) |
 | KAT 전화 대행과 7a 공통 Runtime 대기열 | [선택 기능 · KAT 전화 대행](#선택-기능--kat-전화-대행) · [공통 Runtime 대기열](#공통-runtime-대기열) |
 
 [실제 주문과 Google 조회](../tools/real_order/README.md#앱과-pc의-통신)는 Android QA와 한 PC에서만 쓰는 별도 규격입니다. [네이버쇼핑 한 개 담기](../tools/real_order/README.md#네이버쇼핑에서-한-개만-담기)는 이 규격에서 다른 기능과 분리해 실행합니다. 공용 서버의 로그인, 기기 조작, 승인, 실제 전화 규격에는 이 경로가 없습니다.
@@ -1242,3 +1243,7 @@ data: {"run_id":"…","search":{"query":"서울 날씨","sources":[{"title":"예
 5. 취소는 신규 진입을 닫습니다. 이미 시작해 결과가 없는 명령은 `stop_pending`으로 확인하고 원 담당의 종료 증거가 있을 때만 `stopped`로 정리합니다. 정상 결과나 중지 근거가 없는 실행은 정리 대상에서 제외합니다. [두 연결과 WorkerPool 비교 시험](../tests/runtime/queue/test_features.py)은 모의 선택만 호출합니다.
 
 [Playground 공개 브라우저](../app/runtime/browser_session.py)는 `Handler.browser`에 별도로 등록합니다. 7a가 원 실행과 도구 호출 순번으로 명령을 고정하고 같은 호스트의 [워커](../app/interaction/computer_use/worker.py)와 Unix 소켓 하나를 연결합니다. 최초 시작을 확인한 뒤 세션을 요청합니다. 1번 규격의 준비 응답을 받은 뒤에만 해당 영수증과 단계 순번을 붙여 조작합니다. 판단과 관찰 검증은 기존 Runtime이 담당합니다. 워커는 기존 경로와 공용 잠금을 공유하고 호출별로 새 공개 컨텍스트를 엽니다. 종료를 확인한 결과만 채택하며 취소하면 이후 관찰을 버립니다. 시작 기록 후 첫 프레임을 보내기 전에 취소하면 원 예약 ID를 미송신 근거로 남깁니다. 전송을 시도한 뒤에는 워커의 종료 확인이 필요합니다. 워커 버전 불일치나 연결 단절 시 기존 경로로 재전송하거나 새 세션에서 과거 조작을 재생하지 않습니다. [회귀 시험](../tests/runtime/queue/test_browser_session.py)
+
+## 관리자 계정 활동
+
+전용 관리자 호스트의 `GET /admin/runs/dashboard/accounts`는 `as_of`, `accounts`, `email_error`를 반환합니다. 행마다 관리자 화면 전용 `id`, `provider`, `email`(없으면 null), `created_at`, `last_used_at`, `has_access`, `current`가 있습니다. 현재 작업은 `channel`, `status`, `action`, `at`만 포함합니다. 같은 경로에 `?account=<id>`를 붙이면 선택한 계정의 `id`, `recent`, `history_available`, `usage`를 반환합니다. [상태와 집계 기준](dashboard-records.md#계정-활동) 및 [접근 경계](dashboard-access.md)를 따릅니다. 일반 앱 API와 공개 명세에 등록하지 않습니다.
