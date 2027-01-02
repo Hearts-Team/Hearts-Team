@@ -1,4 +1,4 @@
-"""Hearts 발신 제안, 일회성 승인, 통화 상태와 업무 결과를 분리한다."""
+"""Iris 발신 제안, 일회성 승인, 통화 상태와 업무 결과를 분리한다."""
 
 import asyncio
 import logging

@@ -649,7 +649,7 @@ def render(report):
     def count(value, past):
         return f"{value} ({value - past:+d})" if report["comparable"] else value
 
-    yield "# Hearts 개발 병목"
+    yield "# Iris 개발 병목"
     yield ""
     yield (
         f"{now['start']} ~ {now['end']}, 한국 날짜 {report['days']}일. "

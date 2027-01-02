@@ -32,7 +32,7 @@ from .test_file_budget import FakeFiles, stored
 ASK = "이게 뭐야?"
 TOOLS = {"find_files", "open_file", "delete_files"}
 OWNER = new_scope()
-QUOTE = "Hearts의 이전 메시지\n> 계약서에 QUOTED-ANSWER라고 적혀 있어요\n\n"
+QUOTE = "Iris의 이전 메시지\n> 계약서에 QUOTED-ANSWER라고 적혀 있어요\n\n"
 
 
 @pytest.fixture
@@ -410,7 +410,7 @@ def test_automatic_routing_keeps_every_chat_role_on_openai(monkeypatch):
         ModelRoutes.load("openai")
 
 
-@pytest.mark.parametrize("quote", ["", QUOTE])
+@pytest.mark.parametrize("quote", ["", QUOTE, QUOTE.replace("Iris", "Hearts")])
 @pytest.mark.parametrize("words", ["이 컵은 내가 아끼는 거야", NO_TEXT])
 def test_memory_is_chosen_only_from_the_typed_words(monkeypatch, lab, quote, words):
     monkeypatch.setenv("HEARTS_MEMORY", "1")
@@ -429,15 +429,15 @@ def test_memory_is_chosen_only_from_the_typed_words(monkeypatch, lab, quote, wor
     async def scenario(client, active, storage):
         await send(client, active, quote + words, **attach(photo, note))
         text, blocks = seen(model)
-        # 답하는 모델에는 인용까지 그대로 보낸다.
-        assert text.startswith(quote + words)
+        # 기존 앱의 인용도 내용은 보존하고 머리말만 바꾼다.
+        assert text.startswith((QUOTE if quote else "") + words)
         assert "BODY-B" in text and blocks == ["image_url"]
         assert await MemoryStore(storage.store, OWNER).load() == {}
 
     talk(monkeypatch, model, scenario)
     # 앱이 대신 넣은 문장에는 사용자가 한 말이 없어 고르기를 요청하지 않는다.
     own = words if quote else None
-    expected = [] if words == NO_TEXT else [(quote + words, own)]
+    expected = [] if words == NO_TEXT else [((QUOTE if quote else "") + words, own)]
     assert [(message, spoken) for message, spoken, _ in heard] == expected
     for *_, everything in heard:
         for marker in ("NAME-", "SUMMARY-", "SAID-", "BODY-", "땅콩"):

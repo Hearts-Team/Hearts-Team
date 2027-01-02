@@ -71,7 +71,7 @@ async def _read[Result: (_Inbox, _Agenda)](
     uid: int, email: str, source: str, model: type[Result]
 ) -> Result | None:
     frame = await run_script(
-        f"Hearts {source} 읽기 전용 확인", _SCRIPT, {"uid": uid, "email": email, "source": source}
+        f"Iris {source} 읽기 전용 확인", _SCRIPT, {"uid": uid, "email": email, "source": source}
     )
     if frame is None:
         return None

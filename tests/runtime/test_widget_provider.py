@@ -33,7 +33,7 @@ from app.contracts.widget import (
 )
 from app.integration.connectors.widget_calendar import Appointment
 from app.integration.widget_store import NAMESPACE, load_record, owner_key, save_record
-from app.interaction.widget_provider import HeartsWidgets
+from app.interaction.widget_provider import IrisWidgets
 from app.interaction.widgets import Widgets, collection, snapshot
 from app.memory.store import MemoryStore
 from app.runtime.checkpoint import memory_storage
@@ -61,7 +61,7 @@ async def opened(storage, *, clock=lambda: NOW, runs=None, handler=None):
         raise AssertionError("unexpected network")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler or no_network)) as http:
-        provider = HeartsWidgets(storage, runs or {}, http, clock=clock)
+        provider = IrisWidgets(storage, runs or {}, http, clock=clock)
         try:
             yield provider
         finally:

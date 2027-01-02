@@ -29,7 +29,7 @@ const readPrompts = [
 ];
 
 const readTools = [
-  {key:"calendar", name:"Hearts에 저장된 내 일정", example:"내일 내 일정 알려줘"},
+  {key:"calendar", name:"Iris에 저장된 내 일정", example:"내일 내 일정 알려줘"},
   {key:"browser", name:"공개 HTTPS 문서의 제목과 설치 명령(실행 안 함)", example:"https://example.com/ 문서 제목 알려줘"},
 ];
 
@@ -2838,7 +2838,7 @@ $("#settings").onclick = () => {
     : "앞의 답에 30분 안에 이어 말할 수 있습니다. 새 대화를 시작하면 앞의 답을 넘기지 않습니다.");
 };
 // 화면 밖에서 서버 설정을 바꾼 경우 안내를 다시 맞춘다.
-addEventListener("hearts:config", async () => {
+addEventListener("iris:config", async () => {
   try {
     config = await api("/config");
     showLoop();

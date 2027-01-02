@@ -17,7 +17,7 @@ if len(hosts) != 1 or not ipaddress.IPv4Address(hosts[0]).is_global:
 url = "https://" + hosts[0] + "/kat/result"
 print("결과 수신 주소", url, flush=True)
 
-# 활성 설정 중 Hearts 서버 한 개만 선택하고 기존 인증 규칙을 그대로 사용한다.
+# 활성 설정 중 Iris 서버 한 개만 선택하고 기존 인증 규칙을 그대로 사용한다.
 dump = subprocess.check_output(["nginx", "-T"], text=True)
 files = re.findall(r"(?m)^# configuration file (/etc/nginx/[^\n]+):$", dump)
 matches = []
@@ -27,7 +27,7 @@ for name in files:
     if "hearts-proxy-key.conf" in text and "server_name " + hosts[0] + ";" in text:
         matches.append((path, text))
 if len(matches) != 1:
-    raise SystemExit("Hearts Nginx 설정 파일을 한 개로 특정할 수 없습니다.")
+    raise SystemExit("Iris Nginx 설정 파일을 한 개로 특정할 수 없습니다.")
 conf, before = matches[0]
 if (before.count("server {") != 1 or "phone-calls" in before or "/kat/result" in before
         or "http://127.0.0.1:8000/health;" not in before or before.count("location = /health {") != 1):

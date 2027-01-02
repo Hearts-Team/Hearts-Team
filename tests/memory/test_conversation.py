@@ -228,7 +228,7 @@ def test_forgetting_needs_an_explicit_request():
     assert pick("커피 얘기 잊어 줘", records=[old], forget=[1, 1, 9, 0], asked=True).forget == [0]
 
 
-QUOTE = "Hearts의 이전 메시지\n> 계약서의 위약금은 300만 원이에요\n\n"
+QUOTE = "Iris의 이전 메시지\n> 계약서의 위약금은 300만 원이에요\n\n"
 
 
 @pytest.mark.parametrize(
@@ -237,14 +237,14 @@ QUOTE = "Hearts의 이전 메시지\n> 계약서의 위약금은 300만 원이�
         (QUOTE + "이걸로 할게", "이걸로 할게"),
         (QUOTE + "첫 줄\n\n둘째 줄", "첫 줄\n\n둘째 줄"),
         (QUOTE + "\n빈 줄로 시작", "\n빈 줄로 시작"),
-        ("Hearts의 이전 메시지\n> \n\n좋아", "좋아"),
+        ("Iris의 이전 메시지\n> \n\n좋아", "좋아"),
         (f"{_PREFIX}여행 계획 — 바다\n\n{QUOTE}좋아", f"{_PREFIX}여행 계획 — 바다\n\n좋아"),
         # 앱이 맨 앞에 붙인 한 덩어리만 뺀다. 직접 쓴 글은 비슷해도 남긴다.
         (QUOTE + QUOTE + "좋아", QUOTE + "좋아"),
         ("이거 봐\n" + QUOTE + "좋아", None),
-        ("Hearts의 이전 메시지\n계약서 얘기\n\n좋아", None),
-        ("Hearts의 이전 메시지\n> 첫 줄\n> 둘째 줄\n\n좋아", None),
-        ("Hearts의 이전 메시지\n> 답이 없는 인용", None),
+        ("Iris의 이전 메시지\n계약서 얘기\n\n좋아", None),
+        ("Iris의 이전 메시지\n> 첫 줄\n> 둘째 줄\n\n좋아", None),
+        ("Iris의 이전 메시지\n> 답이 없는 인용", None),
         ("> 계약서\n\n좋아", None),
         (f"{_PREFIX}여행 계획 — 바다\n\n좋아", None),
         ("그냥 하는 말", None),
@@ -252,6 +252,16 @@ QUOTE = "Hearts의 이전 메시지\n> 계약서의 위약금은 300만 원이�
 )
 def test_only_the_quote_added_by_the_app_is_removed(message, words):
     assert own_words(message) == (message if words is None else words)
+
+
+def test_only_the_app_quote_header_changes_for_the_model():
+    preferences = f"{_PREFIX}여행 계획 — 바다\n\n"
+    body = "> Hearts 프로젝트\n\nHearts의 이전 메시지라는 표현이 맞아?"
+    for name in ("Iris", "Hearts"):
+        message = preferences + f"{name}의 이전 메시지\n" + body
+        assert conversation.model_message(message) == preferences + "Iris의 이전 메시지\n" + body
+        assert own_words(message) == preferences + body.split("\n\n")[1]
+        assert conversation.model_message("예시\n" + message) == "예시\n" + message
 
 
 def test_quoted_answers_are_never_saved_and_spans_stay_exact(reopen):

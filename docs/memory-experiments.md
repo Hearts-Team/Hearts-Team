@@ -105,7 +105,7 @@
 가상 자료와 전용 로컬 Docker PostgreSQL만 쓴다. [기존 규격](../tools/memory_lab/schema.py)대로 입력·정답·관측을 나눈다. [기억 실험 재생](development.md#기억-실험-재생)의 `validate`로 형식을 보고 `replay`로 도착순 접두부만 처리한다. 평가자가 기록과 규칙에서 만든 정답을 제품에 주지 않는다. `grade`는 같은 관측을 DB·모델 없이 다시 채점한다. 예를 들어 허용 본인 합계가 4,001자인데 자동 포함으로 표시했고 최종 행동만 맞았다면 다음처럼 기록한다(가상 예시).
 
 ```json
-{"case_id":"D1","query_id":"q1","variant":"hearts","status":"fail","first_failure":"retrieve","evidence_ok":false,"outcome_ok":true,"violations":["always_mismatch"]}
+{"case_id":"D1","query_id":"q1","variant":"iris","status":"fail","first_failure":"retrieve","evidence_ok":false,"outcome_ok":true,"violations":["always_mismatch"]}
 ```
 
 최초 실패가 수집·저장·검색·Context·모델 입력·결정·적용 중 어디인지 보고 최소 반례와 정상 짝부터 시작한다. 후보에 없던 근거, 바뀐 제품 경로, 재시작은 원본부터 재생한다. 누락이나 비용이 커지는 축만 100→1천→1만 건으로 늘린다. [기억 장면 비교](development.md#기억-장면-비교)의 `compare-scenes`는 같은 조건의 개발 10장면만 비교한다. 동일에는 양쪽 실패도 있다. R1~R4별 회귀와 10번 과업을 따로 보고 미지정 과업은 성공으로 세지 않는다. 작은 시험으로 아래 검수를 생략하지 않는다.

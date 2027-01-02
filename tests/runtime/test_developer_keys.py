@@ -284,6 +284,7 @@ def test_public_schema_only_describes_developer_routes(client, proxy):
     )
 
     doc = response.json()
+    assert doc["info"]["title"] == "Iris Agent API"
     schemas = doc["components"]["schemas"]
     view = schemas["RunView"]["properties"]
     assert "llm_gateway" not in view and "llm_gateway" not in schemas["StartRun"]["properties"]
@@ -301,8 +302,8 @@ def test_public_schema_only_describes_developer_routes(client, proxy):
     assert "503" in public["/api/runs/{run_id}/answer"]["post"]["responses"]
     assert "503" in public["/api/runs/{run_id}"]["get"]["responses"]
     assert set(public) == {p for p in client.app.openapi()["paths"] if p.startswith("/api/")}
-    assert doc["security"] == [{"HeartsKey": []}]
-    scheme = doc["components"]["securitySchemes"]["HeartsKey"]
+    assert doc["security"] == [{"IrisKey": []}]
+    scheme = doc["components"]["securitySchemes"]["IrisKey"]
     assert (scheme["type"], scheme["in"], scheme["name"]) == ("apiKey", "header", "X-API-Key")
     assert not any("key" in name.lower() for name in doc["components"]["schemas"])
     assert client.get("/api/config").status_code == 401

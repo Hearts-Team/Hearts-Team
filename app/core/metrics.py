@@ -96,7 +96,7 @@ STEPS = {
     "tool.venue_reservations": Step("매장 장부 조회", "Runtime", internal=True),
     "tool.reserve_venue": Step("시연 매장 예약", "Runtime", internal=True),
     "tool.prepare_venue_calendar": Step("캘린더 미리보기", "Runtime", internal=True),
-    "tool.save_venue_schedule": Step("Hearts 일정 저장", "Runtime", internal=True),
+    "tool.save_venue_schedule": Step("Iris 일정 저장", "Runtime", internal=True),
     "tool.remember_preference": Step("선호 기억", "Runtime"),
     "tool.change_setting": Step("설정 변경", "Runtime"),
     "tool.find_files": Step("파일 찾기", "Runtime", internal=True),

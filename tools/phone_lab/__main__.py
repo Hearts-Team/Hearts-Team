@@ -94,7 +94,7 @@ def _serve(
         from app.runtime import live_voice as voice
 
         # Register before the static mount. The normal shared API never serves this trial.
-        app = FastAPI(title="Hearts")
+        app = FastAPI(title="Iris")
         app.get("/health")(health)
         voice.install(app, directory)
         install_playground(app, shared=True)

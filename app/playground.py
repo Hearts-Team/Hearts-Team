@@ -81,7 +81,7 @@ from app.interaction.booking_partner import Partner
 from app.interaction.computer_use import transport
 from app.interaction.computer_use.agent import WEB_DESCRIPTION
 from app.interaction.router import widget_router
-from app.interaction.widget_provider import HeartsWidgets
+from app.interaction.widget_provider import IrisWidgets
 from app.memory import conversation
 from app.memory.router import router as memory_router
 from app.proactivity.mail_run import MailRuns
@@ -721,7 +721,7 @@ def install_playground(
                 else:
                     async with httpx.AsyncClient(timeout=5, trust_env=False) as http:
                         lab = getattr(app.state, "journey_lab", None)
-                        provider = HeartsWidgets(
+                        provider = IrisWidgets(
                             storage, state["runs"], http, extra_work=lab.widget if lab else None
                         )
                         app.state.widget_provider = provider
@@ -936,6 +936,6 @@ def __getattr__(name: str) -> FastAPI:
     """공용 서버는 install_playground만 가져온다. 로컬 진입점에서만 앱을 만든다."""
     if name != "app":
         raise AttributeError(name)
-    app = FastAPI(title="Hearts Agent Playground")
+    app = FastAPI(title="Iris Agent Playground")
     install_playground(app, shared=False)
     return app

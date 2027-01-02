@@ -113,13 +113,13 @@ FORM_FIELDS = """el => {
 
 @dataclass
 class SearchFields:
-    """The page's own form values from before Hearts typed. They never leave the worker."""
+    """The page's own form values from before Iris typed. They never leave the worker."""
 
     name: str = ""
     charset: str = "utf-8"
     own: list[tuple[str, str]] = field(default_factory=list)
     buttons: list[tuple[str, str]] = field(default_factory=list)
-    address: str = ""  # The address of the page just before Hearts typed.
+    address: str = ""  # The address of the page just before Iris typed.
 
     @classmethod
     async def read(cls, ref: Target):
@@ -130,7 +130,7 @@ class SearchFields:
         return cls(data["name"], data["charset"], own, buttons, ref.frame.url)
 
     async def edited(self, node: ElementHandle):
-        """Hearts changed this one field, so its new value is expected in the request."""
+        """Iris changed this one field, so its new value is expected in the request."""
         data = await node.evaluate(FORM_FIELDS)
         name = data["name"]
         self.own = [pair for pair in self.own if pair[0] != name]

@@ -84,7 +84,7 @@ class InquiryResources:
         self.conflict_revision = conflict_revision
         self.now = now
         self.account = AccountChoice(
-            account_id=agenda.account, label="Hearts 일정", writable_fields=()
+            account_id=agenda.account, label="Iris 일정", writable_fields=()
         )
         self.selected = owner.model_copy(update={"account_id": agenda.account})
         period = receipt.periods.original

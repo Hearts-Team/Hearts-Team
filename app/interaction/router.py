@@ -26,7 +26,7 @@ from app.contracts.widget import (
     WidgetUnavailable,
 )
 
-from .widget_provider import HeartsWidgets
+from .widget_provider import IrisWidgets
 from .widgets import Widgets, collection, detail, snapshot
 
 
@@ -87,7 +87,7 @@ async def widgets(session: Session) -> WidgetSnapshot:
     "/preferences", summary="본인의 위젯 우선순위와 시간대", response_model_exclude_none=True
 )
 async def read_preferences(session: Session) -> WidgetPreferences:
-    if not isinstance(session.provider, HeartsWidgets):
+    if not isinstance(session.provider, IrisWidgets):
         raise HTTPException(503, "선호 설정을 확인할 수 없습니다.")
     return await session.provider.preferences(session.scope)
 
@@ -96,7 +96,7 @@ async def read_preferences(session: Session) -> WidgetPreferences:
     "/preferences", summary="위젯 우선순위와 시간대 변경", response_model_exclude_none=True
 )
 async def update_preferences(session: Session, body: WidgetPreferences) -> WidgetPreferences:
-    if not isinstance(session.provider, HeartsWidgets):
+    if not isinstance(session.provider, IrisWidgets):
         raise HTTPException(503, "선호 설정을 확인할 수 없습니다.")
     return await session.provider.preferences(session.scope, body)
 
@@ -105,7 +105,7 @@ async def update_preferences(session: Session, body: WidgetPreferences) -> Widge
 async def connect_calendar(
     session: Session, request: Request, timezone: WidgetTimeZone | None = None
 ) -> WidgetSnapshot:
-    if not isinstance(session.provider, HeartsWidgets):
+    if not isinstance(session.provider, IrisWidgets):
         raise HTTPException(404, "일정 연결을 사용할 수 없습니다.")
     # 헤더 원문은 FastAPI 검증 오류나 Swagger의 URL과 예시에 남기지 않는다.
     tokens = request.headers.getlist("x-calendar-access-token")
@@ -122,7 +122,7 @@ async def connect_calendar(
 
 @widget_router.delete("/calendar", summary="이 계정의 일정 읽기 연결 해제")
 async def disconnect_calendar(session: Session) -> WidgetSnapshot:
-    if not isinstance(session.provider, HeartsWidgets):
+    if not isinstance(session.provider, IrisWidgets):
         raise HTTPException(404, "일정 연결을 사용할 수 없습니다.")
     return snapshot(await session.provider.calendar(session.scope, None))
 

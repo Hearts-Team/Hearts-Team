@@ -44,7 +44,7 @@ class Lab:
     """사례 하나의 입력, 정답, 정상 관측. 바꿀 지점은 이름으로 찾는다."""
 
     def __init__(self, scene, *said, expected, evidence=(), select=(), **rules):
-        self.scene, self.variant = scene, "hearts"
+        self.scene, self.variant = scene, "iris"
         self.events = [(talk(name, owner, text, at), at) for name, owner, text, at, *_ in said]
         self.asked = query("case", "q", ME, len(said), T2, "부탁해")
         key = {"case_id": "case", "query_id": "q"}
@@ -704,7 +704,7 @@ CASES_BY_NAME = {
 }
 
 
-def save(tmp_path, *labs, variant="hearts"):
+def save(tmp_path, *labs, variant="iris"):
     """사례 이름과 관측을 한 묶음과 한 실행으로 쓴다."""
     files = {name: [] for name in FILES}
     rows = []
@@ -835,7 +835,7 @@ def test_an_external_source_is_counted_as_unsupported(tmp_path):
 
 def test_the_matrix_reports_every_injection_of_the_run(tmp_path):
     labs = [(name, make(name)) for name in CASES_BY_NAME]
-    labs = [(name, lab) for name, lab in labs if lab.variant == "hearts"]
+    labs = [(name, lab) for name, lab in labs if lab.variant == "iris"]
     data, run = save(tmp_path, *labs)
     rows = []
     for name, _ in labs:
@@ -868,7 +868,7 @@ def test_a_plain_run_claims_no_injection_and_hides_the_variant(tmp_path):
     assert review["reason"] == "ambiguous_answer"
     assert sorted(review["context_ids"]) == sorted(uid(name) for name in "ABC")
     text = json.dumps(report, ensure_ascii=False)
-    assert "hearts" not in text and "가람" not in text and NEW not in text
+    assert "iris" not in text and "가람" not in text and NEW not in text
 
 
 def snapshot(*roots):
@@ -984,7 +984,7 @@ def piloted(tmp_path_factory):
 @pytest.mark.parametrize(
     ("variant", "expected"),
     [
-        ("hearts", [("pass", None)] * 3),
+        ("iris", [("pass", None)] * 3),
         ("none", [("fail", "context"), ("fail", "context"), ("pass", None)]),
         ("recent", [("pass", None)] * 3),
     ],
@@ -1021,7 +1021,7 @@ def test_private_files_do_not_change_what_the_product_does(tmp_path):
 
     code = (
         "import sys; from pathlib import Path; from tools.memory_lab.replay import replay; "
-        "sys.exit(not replay(Path(sys.argv[1]), Path(sys.argv[2]), variant='hearts', answer=True))"
+        "sys.exit(not replay(Path(sys.argv[1]), Path(sys.argv[2]), variant='iris', answer=True))"
     )
     seen = []
     for name in ("original", "changed"):

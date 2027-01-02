@@ -87,21 +87,21 @@ class Config(BaseModel):
 
 
 def developer_schema(api: APIRouter) -> dict:
-    docs = FastAPI(title="Hearts Agent API", version="dev", description=DESCRIPTION)
+    docs = FastAPI(title="Iris Agent API", version="dev", description=DESCRIPTION)
     docs.include_router(api)
     schema = docs.openapi()
     if not schema["paths"] or not all(path.startswith("/api/") for path in schema["paths"]):
         raise ValueError("공용 API 경로를 확인하세요.")
-    schema["servers"] = [{"url": "/", "description": "Hearts 공용 개발 서버"}]
+    schema["servers"] = [{"url": "/", "description": "Iris 공용 개발 서버"}]
     schema["components"]["securitySchemes"] = {
-        "HeartsKey": {
+        "IrisKey": {
             "type": "apiKey",
             "in": "header",
             "name": "X-API-Key",
             "description": "발급받은 개인 키 전체를 입력하세요. Bearer 접두어는 사용하지 않습니다.",
         }
     }
-    schema["security"] = [{"HeartsKey": []}]
+    schema["security"] = [{"IrisKey": []}]
     for path, method in (
         ("/api/runs", "post"),
         ("/api/runs/{run_id}", "get"),

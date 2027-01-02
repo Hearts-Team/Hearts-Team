@@ -1,4 +1,4 @@
-"""휴대폰 시험에서만 쓰는 예약처. 예약 기록을 Hearts와 따로 보관하고 2시간 뒤 지운다."""
+"""휴대폰 시험에서만 쓰는 예약처. 예약 기록을 Iris와 따로 보관하고 2시간 뒤 지운다."""
 
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta

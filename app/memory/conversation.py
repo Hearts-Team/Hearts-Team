@@ -68,11 +68,25 @@ UNFINISHED_NOTICE = (
 )
 
 
-# 앱이 답장 앞에 붙이는 Hearts의 말. iOS, Android, 웹의 requestText가 한 줄로 만들어 같은 형식으로 보낸다.
-# 기기의 선호가 그보다 앞에 올 수 있다. 선호는 그대로 두고 인용만 뺀다.
+# 기존 iOS·Android의 requestText도 읽는다. 기기의 선호 뒤에 붙은 한 줄 인용만 구분한다.
+QUOTE_HEADER = re.compile(r"(?:Iris|Hearts)의 이전 메시지")
 _QUOTED = re.compile(
-    r"((?:관련 선호\(참고용, 현재 요청 우선\)\n(?:[^\n]+\n)+\n)?)Hearts의 이전 메시지\n> [^\n]*\n\n"
+    r"((?:관련 선호\(참고용, 현재 요청 우선\)\n(?:[^\n]+\n)+\n)?)"
+    rf"(?P<header>{QUOTE_HEADER.pattern})\n> [^\n]*\n\n"
 )
+
+
+def model_message(message: str) -> str:
+    """모델에 보일 앱 인용 표지만 통일한다. 인용 내용과 사용자가 직접 쓴 글은 보존한다."""
+    if quoted := _QUOTED.match(message):
+        return quoted[1] + "Iris의 이전 메시지" + message[quoted.end("header") :]
+    return message
+
+
+def model_task(task: Task) -> Task:
+    """요청 중복 확인에 쓰는 원문을 바꾸지 않고 모델에 전달할 업무를 만든다."""
+    goal = model_message(task.goal)
+    return task if goal == task.goal else task.model_copy(update={"goal": goal})
 
 
 def own_words(message: str) -> str:

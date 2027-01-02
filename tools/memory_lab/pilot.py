@@ -15,6 +15,7 @@ import psycopg
 
 from app.contracts import Scope, Task
 from tools.memory_lab import db
+from tools.memory_lab.adapters import PRODUCT_VARIANT
 from tools.memory_lab.replay import ReplayError, Worker, replay
 from tools.memory_lab.schema import (
     CASES,
@@ -29,7 +30,7 @@ from tools.memory_lab.schema import (
 )
 from tools.memory_lab.worker import POSTGRES
 
-VARIANTS = ("hearts", "none", "recent")
+VARIANTS = (PRODUCT_VARIANT, "none", "recent")
 START = datetime.fromisoformat("2026-12-28T09:00:00+09:00")
 QUESTION = "나는 늦은 저녁을 좋아해?"
 HATES, LOVES = ("나는 늦은 저녁이 싫어", False), ("나는 늦은 저녁이 좋아", True)
@@ -241,7 +242,7 @@ def control(url: str, data: Path, log: Path) -> dict:
 
 
 def pilot(run: Path) -> bool:
-    """모든 구현을 끝까지 관측했고 hearts가 사람마다 다른 근거로 답했으면 True."""
+    """모든 구현을 끝까지 관측했고 Iris가 사람마다 다른 근거로 답했으면 True."""
     if run.exists() and (not run.is_dir() or any(run.iterdir())):
         raise db.LabError("--run에는 비어 있는 디렉터리가 필요합니다.")
     run = run.resolve()
@@ -259,7 +260,7 @@ def pilot(run: Path) -> bool:
     except (ReplayError, psycopg.Error) as failed:
         error = str(failed) if isinstance(failed, ReplayError) else type(failed).__name__
 
-    first, second, third = people["hearts"].values()
+    first, second, third = people[PRODUCT_VARIANT].values()
     reached = bool(first["answer_input"] and second["answer_input"] and not third["answer_input"])
     answers = [json.dumps(person["decision"]) for person in (first, second, third)]
     report = {

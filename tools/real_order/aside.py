@@ -10,7 +10,7 @@ async def run_script(
     title: str, script: bytes, options: dict, *, seconds: int = 25
 ) -> bytes | None:
     # Aside may exit successfully after a REPL error and can print account details to stdout.
-    marker = f"HEARTS_{secrets.token_hex(16)}:"
+    marker = f"IRIS_{secrets.token_hex(16)}:"
     request = json.dumps({**options, "marker": marker}).encode("ascii")
     env = {
         key: os.environ[key]

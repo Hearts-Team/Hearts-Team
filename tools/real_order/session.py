@@ -518,7 +518,7 @@ class Session:
                 self._start("주문과 기억을 대조하고 있어요.", self._consider)
             case "shown":
                 _required(proposal).shown = True
-                self._note("앱이 별도의 Hearts 알림이 표시됐다고 알림")
+                self._note("앱이 별도의 Iris 알림이 표시됐다고 알림")
                 self._note("실제 휴대폰인지 에뮬레이터인지는 서버가 확인할 수 없음")
             case "resume":
                 self._proposal = None
@@ -652,7 +652,7 @@ class Session:
         self._opened = True
         self._message = (
             "PC 브라우저에서 본인 계정으로 로그인하고 확인할 주문의 상세 화면을 열어 주세요. "
-            "로그인하는 동안 Hearts는 화면을 읽지 않아요."
+            "로그인하는 동안 Iris는 화면을 읽지 않아요."
         )
 
     async def _confirm(self) -> Order | None:
@@ -713,7 +713,7 @@ class Session:
             uuid4(), utcnow() + NOTICE_TTL, order_text, google=suggestion is not None
         )
         # 알림을 누르기 전에는 주문과 메일의 내용을 보내지 않는다.
-        self._message = "Hearts 알림을 눌러 이어서 확인해 주세요."
+        self._message = "Iris 알림을 눌러 이어서 확인해 주세요."
 
     async def _resume(self, proposal: _Proposal) -> None:
         order = None
@@ -728,7 +728,7 @@ class Session:
         parts = []
         if order and proposal.order_text:
             self._engaged = self._proof.alerted = True
-            self._note("Hearts 알림을 누른 뒤 같은 계정의 같은 주문임을 확인함")
+            self._note("Iris 알림을 누른 뒤 같은 계정의 같은 주문임을 확인함")
             parts += [_describe(order), proposal.order_text]
         if proposal.google:
             facts = await self._read_google()
@@ -786,7 +786,7 @@ class Session:
                 "접수, 결제와 판매자 연락은 하지 않아요. AI 통화는 앞서 원한다고 하셨을 때만 제안해요."
             )
         elif not self._engaged:
-            self._message = "주문에 관한 요청은 배송 뒤 Hearts 알림을 눌러 이어 주세요."
+            self._message = "주문에 관한 요청은 배송 뒤 Iris 알림을 눌러 이어 주세요."
         elif not self._confirmed:
             self._message = "먼저 PC에서 고른 주문을 다시 확인해 주세요."
         else:
@@ -1050,7 +1050,7 @@ class Session:
             parts.append("AI와만 통화했고 판매자에게는 연락하지 않았어요.")
 
         steps = {
-            "배송 뒤 Hearts의 별도 알림": proof.alerted,
+            "배송 뒤 Iris의 별도 알림": proof.alerted,
             "모델이 고른 반품 화면 도구": proof.asked,
             "모델이 고른 화면 이동": proof.navigated,
             "제출 직전 반품 화면": proof.reached,

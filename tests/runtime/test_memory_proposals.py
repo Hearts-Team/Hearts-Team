@@ -115,6 +115,7 @@ class Model:
     def __init__(self, *answers):
         self.answers = list(answers)
         self.sent = []
+        self.instructions = []
         self.usage = []
         self.ready = asyncio.Event()
         self.ready.set()
@@ -125,6 +126,7 @@ class Model:
 
     async def ainvoke(self, messages, **options):
         await verify_evidence()  # transmission이 SDK 호출 직전에 하는 확인
+        self.instructions.append(messages[0].text)
         self.sent.append(messages[-1].text)
         self.usage.append(active_usage.get())
         await self.ready.wait()
@@ -231,6 +233,9 @@ def test_only_the_users_own_ordinary_memories_are_sent(lab):
             await one.remember(said(split))
             assert await one.check() == ()
             (sent,) = one.model.sent
+            (rules,) = one.model.instructions
+            assert "개인 비서 Iris" in rules
+            assert "Hearts" not in rules + sent
             # 줄바꿈이 있는 기억도 한 항목이다.
             assert "\n1. 금요일마다 2. 모임이 있어\n" in sent
             private = [await one.key(split), str(one.scope.user_id)]

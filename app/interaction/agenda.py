@@ -14,7 +14,7 @@ from app.integration.agenda import Agenda, AgendaConflict
 
 router = APIRouter(
     prefix="/calendar/events",
-    tags=["Hearts 일정"],
+    tags=["Iris 일정"],
     responses={
         404: {"description": "존재하지 않거나 다른 소유자의 일정"},
         409: {"description": "다른 버전이 저장됨"},
