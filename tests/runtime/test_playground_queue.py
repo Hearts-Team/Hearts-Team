@@ -38,16 +38,8 @@ from .run_helpers import DATABASE, Bank, call, question, script, use
 from .test_playground_websocket import connect, result, snapshot
 
 QUEUE = "/runs/queue"
-
-QUEUE = "/runs/queue"
-PREPARE = QUEUE + "/prepare"
-
 PREPARE = QUEUE + "/prepare"
 SUBMIT = QUEUE + "/submit"
-
-SUBMIT = QUEUE + "/submit"
-READ = {"message": "월요일 일정", "mode": "mock", "runtime": "7a", "agent_loop": "7c"}
-
 READ = {"message": "월요일 일정", "mode": "mock", "runtime": "7a", "agent_loop": "7c"}
 UNKNOWN = {"state": "unknown_outcome"}
 
@@ -602,22 +594,10 @@ def gateway_api(api, monkeypatch):
 
 
 ANDROID = {"X-Hearts-Platform": "android"}
-
-ANDROID = {"X-Hearts-Platform": "android"}
-ANDROID_ALL = "HEARTS_ANDROID_7A_ALL"
-
 ANDROID_ALL = "HEARTS_ANDROID_7A_ALL"
 ANDROID_7B = "HEARTS_ANDROID_7B_USER_ID"
-
-ANDROID_7B = "HEARTS_ANDROID_7B_USER_ID"
-ANDROID_SOCKET = f"wss://{HOST}/api/runs/ws"
-
 ANDROID_SOCKET = f"wss://{HOST}/api/runs/ws"
 ANDROID_7C_ALL = "HEARTS_ANDROID_7C_ALL"
-
-ANDROID_7C_ALL = "HEARTS_ANDROID_7C_ALL"
-ANDROID_7C = "HEARTS_ANDROID_7C_USER_ID"
-
 ANDROID_7C = "HEARTS_ANDROID_7C_USER_ID"
 ANDROID_USER = "HEARTS_ANDROID_7A_USER_ID"
 

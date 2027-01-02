@@ -48,7 +48,6 @@ from ..test_playground_queue import (
     resume_snapshot,
     turns,
 )
-from ..test_playground_queue import gateway_api as gateway_api
 from ..test_playground_queue import postgres as postgres
 from .helpers import complete, database
 from .test_recovery import expire
