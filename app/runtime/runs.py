@@ -2137,13 +2137,17 @@ class Run:
             tools.append(ToolSpec(tool=tool, needs_approval=False, display_name="웹 검색"))
         if self.mode != "mock" and self.task.scope.account_id is None and kakao_local.enabled():
             here = nearby.HERE_RULES if self.location else nearby.ASK_RULES
-            maps = nearby.MAP_RULES + nearby.SHOW_RULES if self.can_show_map else nearby.TEXT_RULES
+            maps = (
+                nearby.MAP_RULES + nearby.SHOW_RULES + nearby.HERE_MAP_RULES
+                if self.can_show_map
+                else nearby.TEXT_RULES
+            )
             rules.append(maps + nearby.RULES + here)
+            # 여러 도구가 위치를 써도 앱에는 한 번만 요청한다.
+            locate = nearby.once(self._locate if self.location else None)
             tools.append(
                 ToolSpec(
-                    tool=nearby.nearby_tool(
-                        self._locate if self.location else None, self._nearby_found
-                    ),
+                    tool=nearby.nearby_tool(locate, self._nearby_found),
                     needs_approval=False,
                     display_name="주변 장소 찾기",
                 )
@@ -2154,6 +2158,13 @@ class Run:
                         tool=nearby.map_tool(self._nearby_found),
                         needs_approval=False,
                         display_name="지도에 보여 주기",
+                    )
+                )
+                tools.append(
+                    ToolSpec(
+                        tool=nearby.here_tool(locate, self._nearby_found),
+                        needs_approval=False,
+                        display_name="현재 위치 보여 주기",
                     )
                 )
         if self.mode != "mock" and transport.enabled():

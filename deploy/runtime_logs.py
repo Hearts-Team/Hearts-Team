@@ -44,7 +44,7 @@ LABELS = {
     "tool_name": frozenset(
         (
             "browser_use find_nearby_places get_schedule make_phone_call other public_data "
-            "show_on_map update_calendar_event web_search"
+            "show_current_location show_on_map update_calendar_event web_search"
         ).split()
     ),
     "model_id": frozenset(

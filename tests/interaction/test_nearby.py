@@ -12,8 +12,9 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
+from pydantic import ValidationError
 
-from app.contracts import ToolOutcome
+from app.contracts import MapPlace, MapPoint, NearbyMap, ToolOutcome
 from app.integration.connectors import kakao_local
 from app.interaction import nearby
 from app.playground import app
@@ -296,6 +297,56 @@ def test_tells_the_model_about_places_with_the_same_name(send):
     assert shown[0]["same_name"] == ["가상2시", "가상3시", "가상4시"]
 
 
+def here(locate, found=None):
+    spec = nearby.here_tool(locate, found)
+    result = asyncio.run(
+        spec.ainvoke({"name": spec.name, "args": {}, "type": "tool_call", "id": "1"})
+    )
+    return result.text, result.artifact
+
+
+def test_shows_only_the_users_own_position(send):
+    maps = []
+    text, outcome = here(AsyncMock(return_value=HERE), maps.append)
+    assert (text, outcome) == (nearby.HERE_SHOWN, ToolOutcome.SUCCEEDED)
+    shown = maps[0].shown("지도에 보여 드렸어요.")
+    # 좌표는 앱이 이미 알고 있으므로 결과에 넣지 않는다.
+    assert shown.places == () and shown.center is None
+    assert "37" not in text + maps[0].model_dump_json() + shown.model_dump_json()
+    send.assert_not_awaited()
+
+
+@pytest.mark.parametrize("locate", [None, AsyncMock(return_value=None)])
+def test_unknown_position_makes_no_map(send, locate):
+    maps = []
+    assert here(locate, maps.append) == (nearby.HERE_UNKNOWN, ToolOutcome.FAILED)
+    assert not maps
+
+
+def test_places_around_the_user_replace_the_bare_position():
+    station = MapPlace(
+        name="가상역",
+        latitude=HERE[0],
+        longitude=HERE[1],
+        url="https://place.map.kakao.com/1",
+    )
+    bare = nearby.Found(center=None, places=[], here=True)
+    around = nearby.Found(center=None, places=[station])
+    chosen = nearby.Found(center=None, places=[station], chosen=True)
+    nothing = nearby.Found(center=None, places=[])
+    # 주변을 찾은 지도에는 앱이 사용자의 위치도 그린다.
+    assert bare.merged(around) is around and around.merged(bare) is around
+    # 이름으로 고른 장소의 지도에는 사용자의 위치가 없으므로 나중에 부른 것을 따른다.
+    assert bare.merged(chosen) is chosen and chosen.merged(bare) is bare
+    assert bare.merged(nothing) is bare
+
+
+def test_a_map_without_places_has_no_center():
+    center = MapPoint(name="가상역", latitude=HERE[0], longitude=HERE[1])
+    with pytest.raises(ValidationError):
+        NearbyMap(center=center, places=())
+
+
 def test_two_searches_share_one_location_request(send):
     locate = AsyncMock(return_value=HERE)
     send.return_value = found()
@@ -333,7 +384,8 @@ def test_off_without_a_key(client, monkeypatch):
     monkeypatch.delenv("KAKAO_REST_API_KEY", raising=False)
     config = client.get("/config").json()
     assert config["location_requests"] is False
-    assert not {"find_nearby_places", "show_on_map"} & {t["name"] for t in config["tools"]}
+    names = {"find_nearby_places", "show_on_map", "show_current_location"}
+    assert not names & {t["name"] for t in config["tools"]}
 
 
 def begin(client, monkeypatch, *replies, **body):
@@ -386,6 +438,44 @@ def test_location_is_requested_once_and_leaves_no_trace(client, send, monkeypatc
         assert "37.12" not in shown and "127.65" not in shown
     assert nearby.HERE_RULES in str(model.calls)
     assert nearby.MAP_RULES in str(model.calls) and nearby.SHOW_RULES in str(model.calls)
+
+
+def test_current_position_is_drawn_by_the_app_and_requested_once(client, send, monkeypatch):
+    send.return_value = found()
+    model, path = begin(
+        client,
+        monkeypatch,
+        tool("show_current_location"),
+        tool("find_nearby_places", query="카페", radius_m=500),
+        AIMessage(content="지금 계신 곳을 지도에 표시했어요."),
+        location=True,
+        can_show_map=True,
+    )
+    request = wait_for_request(client, path)
+    body = {"request_id": request["request_id"], "latitude": HERE[0], "longitude": HERE[1]}
+    assert client.post(path + "/location", json=body).status_code == 204
+    result = wait_for_run(client, path, "completed")
+    assert result["nearby_map"]["places"] == [] and not result["nearby_map"].get("center")
+    events = client.get(path + "/events").text
+    assert events.count("event: location_request\n") == 1
+    timeless = re.sub(r"\d{4}-\d\d-\d\dT[\d:.]+", "", events)
+    for shown in (timeless, str(model.calls), json.dumps(result)):
+        assert "37.12" not in shown and "127.65" not in shown
+    assert nearby.HERE_MAP_RULES in str(model.calls) and nearby.HERE_SHOWN in str(model.calls)
+
+
+def test_position_without_permission_points_to_the_setting(client, send, monkeypatch):
+    model, path = begin(
+        client,
+        monkeypatch,
+        tool("show_current_location"),
+        AIMessage(content="개인정보 메뉴에서 현재 위치를 켜 주세요."),
+        can_show_map=True,
+    )
+    result = wait_for_run(client, path, "completed")
+    assert "nearby_map" not in result and nearby.HERE_UNKNOWN in str(model.calls)
+    assert "event: location_request\n" not in client.get(path + "/events").text
+    send.assert_not_awaited()
 
 
 @pytest.mark.parametrize("declined", [True, False])
@@ -461,6 +551,7 @@ def test_app_without_a_map_gets_places_as_text(client, send, monkeypatch):
     asked = str(model.calls)
     assert nearby.TEXT_RULES in asked and nearby.RULES in asked
     assert nearby.MAP_RULES not in asked and nearby.SHOW_RULES not in asked
+    assert nearby.HERE_MAP_RULES not in asked
 
 
 def test_kakao_categories_are_known_codes():

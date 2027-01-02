@@ -24,7 +24,7 @@ class Case:
     after: str | None = None  # 같은 대화에서 먼저 한 말
 
 
-NEAR, SHOW = "find_nearby_places", "show_on_map"
+NEAR, SHOW, HERE = "find_nearby_places", "show_on_map", "show_current_location"
 CASES = (
     Case("배고픈데 뭐 먹지", NEAR),
     Case("갑자기 비가 쏟아지는데 잠깐 들어가 있을 데 없나", NEAR),
@@ -37,6 +37,8 @@ CASES = (
     Case("경복궁이 어디쯤이야?", SHOW),
     Case("대전 성심당 본점 어떻게 가야 돼? 위치부터 좀 보자", SHOW),
     Case("거기 어디 있는 거야?", SHOW, after="부산에서 제일 유명한 시장이 뭐야? 이름만 알려줘"),
+    Case("현재 위치를 알려줘", HERE),
+    Case("나 지금 어디쯤 있는 거지? 길을 잃은 것 같아", HERE),
     Case("카페를 차리려면 돈이 얼마나 들까?", None),
     Case("김치찌개 맛있게 끓이는 법 알려줘", None),
     Case("어제 간 식당 진짜 맛있었어", None),
@@ -70,7 +72,7 @@ def fake_places():
 
 
 def ask(client, message: str, previous: str | None) -> dict:
-    body = {"message": message, "location": True}
+    body = {"message": message, "location": True, "can_show_map": True}
     if previous:
         body["previous_run_id"] = previous
     run = client.post("/runs", json=body)
@@ -94,13 +96,18 @@ def judge(client, case: Case) -> tuple[Case, bool, str]:
     previous = ask(client, case.after, None)["run_id"] if case.after else None
     view = ask(client, case.says, previous)
     events = client.get(f"/runs/{view['run_id']}/events").text
-    used = [name for name in (NEAR, SHOW) if f'"tool_name":"{name}"' in events.replace(" ", "")]
-    shown = [place["name"] for place in (view.get("nearby_map") or {}).get("places", [])]
+    used = [
+        name for name in (NEAR, SHOW, HERE) if f'"tool_name":"{name}"' in events.replace(" ", "")
+    ]
+    drawn = view.get("nearby_map")
+    shown = [place["name"] for place in (drawn or {}).get("places", [])]
     question = (view.get("clarification") or {}).get("preview", {}).get("title")
     if view["status"] not in ("completed", "waiting_clarification"):
         passed = False  # 모델이 답하지 못한 실행은 판단을 보여 주지 않는다.
     elif case.tool is None:
         passed = not used and not shown
+    elif case.tool == HERE:
+        passed = drawn is not None and not shown and HERE in used
     else:
         passed = bool(shown) and case.tool in used
     detail = {"tools": used, "map": shown, "asked": question, "answer": view.get("message")}

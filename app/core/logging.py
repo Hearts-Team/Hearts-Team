@@ -29,6 +29,7 @@ _TOOLS = {
     "web_search",
     "find_nearby_places",
     "show_on_map",
+    "show_current_location",
     "browser_use",
     "make_phone_call",
     "update_calendar_event",
