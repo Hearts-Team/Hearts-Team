@@ -2,7 +2,7 @@
 
 **같은 도구로 같은 제한을 지키고 같은 근거로 결과를 확인할 수 있으면 업무가 바뀌어도 호출 규격을 유지한다.** 모델은 조회와 다음 도구를 선택한다. 서버는 승인할 수 있는 값과 실행 권한을 정하고 제공자는 실제 전송과 원본 검증을 맡는다.
 
-[PR #145](https://github.com/Hearts-Team/Hearts-Team/pull/145)의 앱 규격과 [PR #146](https://github.com/Hearts-Team/Hearts-Team/pull/146)의 예약 예시는 유지한다. 공통 코드는 [Agent Loop](../app/runtime/graph.py)와 메모리 체크포인트에서 가상 제공자로 검증한다. 공용 서버에서는 [개인 일정 기반 문의와 푸시](kat-calls.md#예약-제안에서-가능한-시간만-문의하기)를 연결한다.
+[PR #145](https://github.com/Hearts-Team/Iris-Server/pull/145)의 앱 규격과 [PR #146](https://github.com/Hearts-Team/Iris-Server/pull/146)의 예약 예시는 유지한다. 공통 코드는 [Agent Loop](../app/runtime/graph.py)와 메모리 체크포인트에서 가상 제공자로 검증한다. 공용 서버에서는 [개인 일정 기반 문의와 푸시](kat-calls.md#예약-제안에서-가능한-시간만-문의하기)를 연결한다.
 
 ## 어디까지 재사용할까
 

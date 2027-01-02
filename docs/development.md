@@ -5,8 +5,8 @@
 최신 `dev`에서 사용자 요청별로 분기합니다. 예시는 면접 일정 변경입니다.
 
 ```bash
-git clone https://github.com/Hearts-Team/Hearts-Team.git
-cd Hearts-Team
+git clone https://github.com/Hearts-Team/Iris-Server.git
+cd Iris-Server
 git switch dev
 git pull --ff-only
 git switch -c feature/reschedule-interview
@@ -222,7 +222,7 @@ CREATE SCHEMA runtime AUTHORIZATION hearts_runtime;
    ```
 
 3. [추가 배정기](../app/runtime/peer.py)는 같은 `RUNTIME_DATABASE_URL`을 지정하고 `uv run --locked python -m app.runtime.peer`로 시작합니다. 배정기마다 최대 3개의 DB 연결을 추가합니다. 새 기동 ID와 처리기 버전을 등록하고 `tickets.sock`으로 원 실행부와 대조합니다. 배정기는 공유 DB에서 직접 선점하고 원 실행부는 그 티켓으로 모델·도구를 실행하고 정산합니다. 전체 미반납 한도는 8건입니다.
-4. 배정기 하나를 교체할 때는 그 프로세스에만 SIGTERM을 보냅니다. 신규 선점을 중지하고 기존 티켓을 반납한 뒤 정상 종료합니다. DB나 소켓이 끊겨 응답을 확인하지 못한 티켓은 계속 한도에 포함됩니다. 추가 배정기와 소유자 쪽 해당 실행이 모두 끝났다는 감독 근거, 임대 만료, 원 티켓 일치가 필요합니다. 연결 종료만으로 회수하지 마세요.
+4. 배정기 하나를 교체할 때는 그 프로세스에만 SIGTERM을 보냅니다. 배정기는 종료 요청을 받으면 DB 잠금을 기다리던 선점을 중지하고 커밋 요청 전인 배정은 되돌립니다. 커밋 응답을 잃으면 같은 선점 ID로 결과를 확인합니다. 확정된 티켓은 처리와 반납을 마친 뒤 정상 종료합니다. DB나 소켓이 끊겨 응답을 확인하지 못한 티켓은 계속 한도에 포함됩니다. 추가 배정기와 소유자 쪽 해당 실행이 모두 끝났다는 감독 근거, 임대 만료, 원 티켓 일치가 필요합니다. 연결 종료만으로 회수하지 마세요.
 
 전체 종료와 기본 모드 복귀 시 새 유입을 막고 기존 업무를 마친 뒤 API, 추가 배정기, 원 실행부 순으로 종료합니다. 원 실행부를 중지하면 모든 API가 영향을 받으며 재시작 후 다시 로그인해야 합니다. 다중 호스트 장애 복구와 모델 처리량 확대는 지원하지 않습니다. [분리 시험](../tests/runtime/queue/test_cluster.py)은 가상 도구와 일회용 PostgreSQL을 사용합니다.
 

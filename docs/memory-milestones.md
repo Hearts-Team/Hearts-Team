@@ -4,7 +4,7 @@
 
 ## 다음에 확인할 문제
 
-**먼저 바뀐 경로의 회귀 시험을 쓴다.** [#193](https://github.com/Hearts-Team/Hearts-Team/pull/193)에서 MC-07·19의 삭제 반례를 막았다. [격리 시험과 남은 검증](memory-experiments.md#삭제한-기억의-재사용)을 구분한다. 시험 통과만으로 카드 전체나 M5를 닫지 않는다.
+**먼저 바뀐 경로의 회귀 시험을 쓴다.** [#193](https://github.com/Hearts-Team/Iris-Server/pull/193)에서 MC-07·19의 삭제 반례를 막았다. [격리 시험과 남은 검증](memory-experiments.md#삭제한-기억의-재사용)을 구분한다. 시험 통과만으로 카드 전체나 M5를 닫지 않는다.
 
 | 경로 | 첫 대조 | 멈출 조건 |
 | --- | --- | --- |

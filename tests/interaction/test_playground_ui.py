@@ -3111,7 +3111,7 @@ def test_metrics_shows_changes_and_unknowns_with_release_links(playground):
     expect(fourth).to_be_hidden()
     first.get_by_text("나머지 후보 1개").press("Enter")
     expect(fourth).to_be_visible()
-    pulls = "https://github.com/Hearts-Team/Hearts-Team/pull/"
+    pulls = "https://github.com/Hearts-Team/Iris-Server/pull/"
     link = first.get_by_role("link", name="#301")
     expect(link).to_have_attribute("href", pulls + "301")
     expect(link).to_have_attribute("target", "_blank")
@@ -3122,7 +3122,7 @@ def test_metrics_shows_changes_and_unknowns_with_release_links(playground):
     expect(worse).to_contain_text("1월 6일부터")
     expect(worse).to_contain_text("원인 후보 #301 (직전 배포 #299 다음)")
     expect(worse.get_by_role("link", name="0123456789ab")).to_have_attribute(
-        "href", "https://github.com/Hearts-Team/Hearts-Team/commit/0123456789ab"
+        "href", "https://github.com/Hearts-Team/Iris-Server/commit/0123456789ab"
     )
     # 형식이 다른 배포 이름은 링크나 태그로 만들지 않는다.
     expect(worse).to_contain_text("<b>custom</b>나머지 후보 2개")
@@ -3148,7 +3148,7 @@ def test_metrics_shows_changes_and_unknowns_with_release_links(playground):
     expect(browsing.locator(".metrics-days")).to_have_count(0)
     expect(panel.locator(".metrics-help")).to_contain_text("Mock 실행은 뺀 수치")
     expect(panel.get_by_role("link", name="사용법 문서")).to_have_attribute(
-        "href", "https://github.com/Hearts-Team/Hearts-Team/blob/dev/docs/team-metrics.md"
+        "href", "https://github.com/Hearts-Team/Iris-Server/blob/dev/docs/team-metrics.md"
     )
 
 
