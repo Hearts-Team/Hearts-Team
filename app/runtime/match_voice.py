@@ -114,21 +114,30 @@ class Interview:
 
     async def prepare(self):
         # A slow extraction must not block the conversation, the clock or keepalives.
+        failed = False
         while True:
             question, answer = await self.turns.get()
             try:
                 if blocked(answer) or blocked(question):
                     continue
-                draft, _ = await compose(
-                    self.context,
-                    self.state.agent,
-                    self.state.language,
-                    self.state.remaining(time.time()),
-                    self.state.draft,
-                    question,
-                    answer,
-                    text=False,
-                )
+                try:
+                    draft, _ = await compose(
+                        self.context,
+                        self.state.agent,
+                        self.state.language,
+                        self.state.remaining(time.time()),
+                        self.state.draft,
+                        question,
+                        answer,
+                        text=False,
+                    )
+                except Exception:
+                    # One failure skips its answer. Do not keep a call that can remember nothing.
+                    if failed:
+                        raise
+                    failed = True
+                    continue
+                failed = False
                 self.state.draft = draft
                 await self.update()
             finally:

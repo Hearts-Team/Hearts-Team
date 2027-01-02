@@ -1,5 +1,6 @@
 """Synthetic transcript. Real SDK serialization, authenticated routes and PostgreSQL transactions."""
 
+import asyncio
 import json
 import os
 from time import time
@@ -26,7 +27,7 @@ from app.memory.match import (
 from app.memory.match_store import Match, MatchStore
 from app.memory.store import MemoryStore
 from app.playground import scope_for
-from app.runtime import match
+from app.runtime import match, match_voice
 from app.runtime.match_voice import Interview, initial_input
 
 from .api_helpers import shared_client
@@ -35,6 +36,37 @@ from .test_live_voice import transport as transport
 
 PATH = "/api/runs/match"
 ANSWER = "수채화가 좋아요. 설명은 짧게 해주세요."
+
+
+def test_one_failed_extraction_skips_only_its_answer(monkeypatch):
+    async def scenario():
+        state = Match(
+            request_id=uuid4(), agent="moonhalo", language="ko", mode="voice", deadline=time() + 300
+        )
+        talk = Interview(None, state, None)
+        draft = Draft(segments=[{"text": "둘째 답"}])
+        results = iter([TimeoutError(), draft, TimeoutError(), TimeoutError()])
+        saved = []
+
+        async def compose(*args, **kwargs):
+            result = next(results)
+            if isinstance(result, Exception):
+                raise result
+            return result, ""
+
+        async def update(**kwargs):
+            saved.append(talk.state.draft)
+
+        monkeypatch.setattr(match_voice, "compose", compose)
+        monkeypatch.setattr(talk, "update", update)
+        for answer in ("첫 답", "둘째 답", "셋째 답", "넷째 답"):
+            talk.turns.put_nowait(("질문", answer))
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(talk.prepare(), 2)
+        assert saved == [draft] and state.draft == draft
+        assert talk.turns.empty()
+
+    asyncio.run(scenario())
 
 
 def candidate(quote="수채화", topic="interest", before="요즘 ", **changes):
