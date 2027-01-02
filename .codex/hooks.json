@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "uv run --no-project --directory \"$(git rev-parse --show-toplevel)\" python -m tools.pr_inbox",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  }
+}

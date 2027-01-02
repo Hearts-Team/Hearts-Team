@@ -1,0 +1,181 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Private route to the Hearts browser preview. No public EC2 listener or new VM.
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  LinkSubnet:
+    Type: AWS::EC2::Subnet::Id
+  HostPrivateIp:
+    Type: String
+  HostGroup:
+    Type: AWS::EC2::SecurityGroup::Id
+  HostRoleName:
+    Type: String
+  ProjectId:
+    Type: String
+    AllowedPattern: 'proj_[a-zA-Z0-9_-]+'
+  TokenDigest:
+    Type: String
+    NoEcho: true
+    AllowedPattern: '[0-9a-f]{64}'
+  ExpiresAt:
+    Type: String
+    AllowedPattern: '[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z'
+Resources:
+  ModelAccess:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: !Sub '${AWS::StackName}-invoke'
+      Roles: [!Ref HostRoleName]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: bedrock:InvokeModel
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:project/${ProjectId}'
+              - !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/global.amazon.ergo-1.0'
+            Condition:
+              DateLessThan:
+                aws:CurrentTime: !Ref ExpiresAt
+          - Effect: Allow
+            Action: bedrock:InvokeModel
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/amazon.ergo-1.0'
+              - !Sub 'arn:${AWS::Partition}:bedrock:::foundation-model/amazon.ergo-1.0'
+            Condition:
+              DateLessThan:
+                aws:CurrentTime: !Ref ExpiresAt
+              ArnEquals:
+                bedrock:InferenceProfileArn: !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/global.amazon.ergo-1.0'
+  LinkGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Outbound only to Hearts preview API
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 18081
+          ToPort: 18081
+          CidrIp: !Sub '${HostPrivateIp}/32'
+  AllowPreview:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref HostGroup
+      SourceSecurityGroupId: !GetAtt LinkGroup.GroupId
+      IpProtocol: tcp
+      FromPort: 18081
+      ToPort: 18081
+      Description: Only the Hearts preview API Gateway link
+  Link:
+    Type: AWS::ApiGatewayV2::VpcLink
+    Properties:
+      Name: !Ref AWS::StackName
+      SecurityGroupIds: [!GetAtt LinkGroup.GroupId]
+      SubnetIds: [!Ref LinkSubnet]
+  Namespace:
+    Type: AWS::ServiceDiscovery::HttpNamespace
+    Properties:
+      Name: !Ref AWS::StackName
+  Service:
+    Type: AWS::ServiceDiscovery::Service
+    Properties:
+      NamespaceId: !Ref Namespace
+      Name: browser
+  Endpoint:
+    Type: AWS::ServiceDiscovery::Instance
+    Properties:
+      ServiceId: !GetAtt Service.Id
+      InstanceId: preview
+      InstanceAttributes:
+        AWS_INSTANCE_IPV4: !Ref HostPrivateIp
+        AWS_INSTANCE_PORT: '18081'
+  Api:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Ref AWS::StackName
+      ProtocolType: HTTP
+  VerifyRole:
+    Type: AWS::IAM::Role
+    Properties:
+      # The verifier neither calls AWS nor persists request logs.
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: sts:AssumeRole
+            Principal:
+              Service: lambda.amazonaws.com
+  Verify:
+    Type: AWS::Lambda::Function
+    Properties:
+      Role: !GetAtt VerifyRole.Arn
+      Runtime: python3.13
+      Handler: index.handler
+      Timeout: 3
+      Environment:
+        Variables:
+          DIGEST: !Ref TokenDigest
+          EXPIRES: !Ref ExpiresAt
+      Code:
+        ZipFile: |
+          import hashlib, hmac, os, time
+          from datetime import datetime
+          def handler(event, context):
+              header = (event.get("headers") or {}).get("authorization", "")
+              digest = hashlib.sha256(header.removeprefix("Bearer ").encode()).hexdigest()
+              return {"isAuthorized": header.startswith("Bearer ") and
+                      hmac.compare_digest(digest, os.environ["DIGEST"]) and
+                      time.time() < datetime.fromisoformat(os.environ["EXPIRES"]).timestamp()}
+  Auth:
+    Type: AWS::ApiGatewayV2::Authorizer
+    Properties:
+      ApiId: !Ref Api
+      Name: preview-key
+      AuthorizerType: REQUEST
+      AuthorizerPayloadFormatVersion: '2.0'
+      EnableSimpleResponses: true
+      AuthorizerResultTtlInSeconds: 0
+      IdentitySource: ['$request.header.Authorization']
+      AuthorizerUri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${Verify.Arn}/invocations'
+  VerifyPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt Verify.Arn
+      Principal: apigateway.amazonaws.com
+      Action: lambda:InvokeFunction
+      SourceArn: !Sub 'arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${Api}/authorizers/${Auth}'
+  Proxy:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref Api
+      ConnectionId: !Ref Link
+      ConnectionType: VPC_LINK
+      IntegrationMethod: ANY
+      IntegrationType: HTTP_PROXY
+      IntegrationUri: !GetAtt Service.Arn
+      PayloadFormatVersion: '1.0'
+      RequestParameters:
+        'overwrite:path': '$request.path'
+      TimeoutInMillis: 10000
+  PreviewRoute:
+    Type: AWS::ApiGatewayV2::Route
+    DependsOn: VerifyPermission
+    Properties:
+      ApiId: !Ref Api
+      AuthorizationType: CUSTOM
+      AuthorizerId: !Ref Auth
+      RouteKey: 'ANY /preview/{proxy+}'
+      Target: !Sub 'integrations/${Proxy}'
+  PreviewStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref Api
+      StageName: $default
+      AutoDeploy: true
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 8
+        ThrottlingRateLimit: 5
+Outputs:
+  BaseURL:
+    Value: !GetAtt Api.ApiEndpoint

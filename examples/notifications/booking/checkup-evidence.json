@@ -1,0 +1,131 @@
+{
+  "proposal_evidence": {
+    "proposal": {
+      "proposal_id": "00000000-0000-4000-8000-000000000013",
+      "kind": "deadline_approaching",
+      "message": "건강검진이 내일까지예요. 내일 오전에 예약할 방법을 확인할까요?",
+      "expires_at": "2030-12-30T17:00:00+09:00"
+    },
+    "state": "active",
+    "problem_ref": "deadline-1",
+    "problem_started_at": "2030-12-30T14:00:00+09:00",
+    "basis_revision": "b1",
+    "hold_state": "clear",
+    "source": {
+      "event_id": "00000000-0000-4000-8000-000000000101",
+      "resource_id": "exam-source",
+      "revision": "s1",
+      "source": "messages",
+      "occurred_at": "2030-12-30T14:00:00+09:00",
+      "facts": {
+        "subject": "가상 건강검진",
+        "deadline": "2030-12-31T23:59:00+09:00"
+      }
+    },
+    "reoffer_until": "2030-12-30T17:00:00+09:00",
+    "reference_until": "2031-01-01T00:00:00+09:00",
+    "history_complete_since": "2030-12-30T14:00:00+09:00",
+    "history_complete_until": "2030-12-30T17:00:00+09:00"
+  },
+  "approved_call": {
+    "requirements": {
+      "branch_ref": "branch-2",
+      "contact_ref": "exam-contact-v1",
+      "service_ref": "checkup-1",
+      "mode": "confirm_within_limits",
+      "purpose": "book",
+      "windows": [
+        {
+          "start": "2030-12-31T09:00:00+09:00",
+          "end": "2030-12-31T12:00:00+09:00"
+        }
+      ],
+      "duration_minutes": null,
+      "disclosure_fields": [
+        "name",
+        "birth_date"
+      ],
+      "dial_before": "2030-12-30T14:31:00+09:00",
+      "confirm_before": "2030-12-30T14:31:00+09:00"
+    },
+    "disclosures": [
+      {
+        "field": "name",
+        "value_ref": "synthetic-1"
+      },
+      {
+        "field": "birth_date",
+        "value_ref": "synthetic-2"
+      }
+    ]
+  },
+  "support": {
+    "status": "supported",
+    "enforces": [
+      "destination",
+      "dial_deadline",
+      "stop",
+      "disclosure",
+      "target",
+      "whole_window",
+      "confirm_deadline"
+    ],
+    "reports": [
+      "dispatch",
+      "target_match",
+      "effect",
+      "interval",
+      "confirmation_time"
+    ],
+    "valid_until": "2030-12-30T15:00:00+09:00",
+    "recheck": {
+      "available_until": "2030-12-30T15:00:00+09:00",
+      "min_interval_seconds": 5,
+      "max_attempts": 3
+    }
+  },
+  "report": {
+    "operation_id": "00000000-0000-4000-8000-000000000202",
+    "dispatch": "sent",
+    "report": "final",
+    "report_ref": "report-2",
+    "report_version": 1,
+    "target_match": "same",
+    "effect": "booked",
+    "answer": "answered",
+    "alternatives": [],
+    "start": "2030-12-31T10:30:00+09:00",
+    "end": null,
+    "confirmed_at": "2030-12-30T14:22:00+09:00"
+  },
+  "permissions": [
+    {
+      "disclosure": {
+        "field": "name",
+        "value_ref": "synthetic-1"
+      },
+      "source": "profile",
+      "about_user": true,
+      "branch_ref": "branch-2",
+      "contact_ref": "exam-contact-v1",
+      "service_ref": "checkup-1",
+      "purpose": "book",
+      "permitted": true,
+      "valid_until": "2030-12-30T15:00:00+09:00"
+    },
+    {
+      "disclosure": {
+        "field": "birth_date",
+        "value_ref": "synthetic-2"
+      },
+      "source": "profile",
+      "about_user": true,
+      "branch_ref": "branch-2",
+      "contact_ref": "exam-contact-v1",
+      "service_ref": "checkup-1",
+      "purpose": "book",
+      "permitted": true,
+      "valid_until": "2030-12-30T15:00:00+09:00"
+    }
+  ]
+}

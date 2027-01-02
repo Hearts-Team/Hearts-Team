@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>로그인 · Hearts Agent Playground</title>
+  <link rel="icon" href="/heart.svg">
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/login.js"></script>
+</head>
+<body class="login">
+  <header>
+    <div class="brand"><img width="34" height="34" src="/heart.svg" alt="">Hearts</div>
+    <h1>Agent Playground</h1>
+  </header>
+  <main>
+    <section aria-labelledby="loginTitle">
+      <div class="hero"><img src="/mascot.svg" alt="" width="155"></div>
+      <h2 id="loginTitle">Playground 로그인</h2>
+      <p>공용 개발 서버에서 사용할 개인 API 키를 입력하세요.</p>
+      <form id="login" method="post" autocomplete="off">
+        <label for="apiKey">API 키</label>
+        <input id="apiKey" type="password" placeholder="hearts_dev_…" autocomplete="off"
+          spellcheck="false" autocapitalize="none" required aria-describedby="loginError">
+        <p id="loginError" role="alert"></p>
+        <button type="submit">로그인</button>
+      </form>
+      <small>키가 없거나 만료되었다면 서버 관리자에게 문의하세요.</small>
+      <noscript>로그인하려면 브라우저에서 JavaScript를 허용하세요.</noscript>
+    </section>
+  </main>
+</body>
+</html>

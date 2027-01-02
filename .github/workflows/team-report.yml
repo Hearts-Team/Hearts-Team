@@ -1,0 +1,36 @@
+name: Team report
+
+on:
+  schedule:
+    - cron: "0 0 * * 1" # 월요일 09:00 KST
+  workflow_dispatch:
+    inputs:
+      days:
+        description: 살펴볼 날짜 수(1~90)
+        default: "14"
+
+permissions:
+  actions: read
+  checks: read
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: team-report
+  cancel-in-progress: true
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: dev
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Write the report to the run summary
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DAYS: ${{ inputs.days || '14' }}
+        run: python3 -m tools.team_report --days "$DAYS" >> "$GITHUB_STEP_SUMMARY"

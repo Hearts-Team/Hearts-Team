@@ -1,0 +1,23 @@
+name: PR body
+
+on:
+  pull_request:
+    # 본문만 고쳐도 다시 검사한다.
+    types: [opened, edited, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+jobs:
+  door:
+    name: Door
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # 머지 커밋과 base를 비교해 새 마이그레이션을 찾는다.
+          fetch-depth: 2
+          persist-credentials: false
+      - name: 'PR #${{ github.event.number }} into ${{ github.base_ref }} at ${{ github.event.pull_request.head.sha }}'
+        run: python3 -m tools.pr_body

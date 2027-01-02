@@ -1,0 +1,1432 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "hearts.v1 app",
+  "$defs": {
+    "Answer": {
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Run Id",
+          "type": "string"
+        },
+        "sub_id": {
+          "pattern": "\\S",
+          "title": "Sub Id",
+          "type": "string"
+        },
+        "type": {
+          "const": "command",
+          "title": "Type",
+          "type": "string"
+        },
+        "command_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Command Id",
+          "type": "string"
+        },
+        "expected_revision": {
+          "exclusiveMinimum": 0,
+          "title": "Expected Revision",
+          "type": "integer"
+        },
+        "action": {
+          "const": "answer",
+          "title": "Action",
+          "type": "string"
+        },
+        "data": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TextAnswer"
+            },
+            {
+              "$ref": "#/$defs/ChoiceAnswer"
+            }
+          ],
+          "title": "Data"
+        }
+      },
+      "required": [
+        "run_id",
+        "sub_id",
+        "type",
+        "command_id",
+        "expected_revision",
+        "action",
+        "data"
+      ],
+      "title": "Answer",
+      "type": "object"
+    },
+    "Applied": {
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Run Id",
+          "type": "string"
+        },
+        "sub_id": {
+          "pattern": "\\S",
+          "title": "Sub Id",
+          "type": "string"
+        },
+        "type": {
+          "const": "applied",
+          "title": "Type",
+          "type": "string"
+        },
+        "seq": {
+          "minimum": 0,
+          "title": "Seq",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "run_id",
+        "sub_id",
+        "type",
+        "seq"
+      ],
+      "title": "Applied",
+      "type": "object"
+    },
+    "Approve": {
+      "additionalProperties": false,
+      "properties": {
+        "approval_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Approval Id",
+          "type": "string"
+        },
+        "intent": {
+          "const": "approve",
+          "title": "Intent",
+          "type": "string"
+        },
+        "option_id": {
+          "anyOf": [
+            {
+              "pattern": "\\S",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Option Id"
+        }
+      },
+      "required": [
+        "approval_id",
+        "intent"
+      ],
+      "title": "Approve",
+      "type": "object"
+    },
+    "ApproveWithEdits": {
+      "additionalProperties": false,
+      "description": "웹의 명시적인 수정 후 승인. edit만으로는 실행하지 않는다.",
+      "properties": {
+        "approval_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Approval Id",
+          "type": "string"
+        },
+        "intent": {
+          "const": "approve_with_edits",
+          "title": "Intent",
+          "type": "string"
+        },
+        "edits": {
+          "additionalProperties": false,
+          "maxProperties": 16,
+          "minProperties": 1,
+          "patternProperties": {
+            "\\S": {
+              "type": "string"
+            }
+          },
+          "title": "Edits",
+          "type": "object"
+        }
+      },
+      "required": [
+        "approval_id",
+        "intent",
+        "edits"
+      ],
+      "title": "ApproveWithEdits",
+      "type": "object"
+    },
+    "BrowserControl": {
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Run Id",
+          "type": "string"
+        },
+        "sub_id": {
+          "pattern": "\\S",
+          "title": "Sub Id",
+          "type": "string"
+        },
+        "type": {
+          "const": "command",
+          "title": "Type",
+          "type": "string"
+        },
+        "command_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Command Id",
+          "type": "string"
+        },
+        "expected_revision": {
+          "exclusiveMinimum": 0,
+          "title": "Expected Revision",
+          "type": "integer"
+        },
+        "action": {
+          "enum": [
+            "browser.takeover",
+            "browser.release"
+          ],
+          "title": "Action",
+          "type": "string"
+        },
+        "data": {
+          "$ref": "#/$defs/BrowserRef"
+        }
+      },
+      "required": [
+        "run_id",
+        "sub_id",
+        "type",
+        "command_id",
+        "expected_revision",
+        "action",
+        "data"
+      ],
+      "title": "BrowserControl",
+      "type": "object"
+    },
+    "BrowserInput": {
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Run Id",
+          "type": "string"
+        },
+        "sub_id": {
+          "pattern": "\\S",
+          "title": "Sub Id",
+          "type": "string"
+        },
+        "stream_id": {
+          "pattern": "\\S",
+          "title": "Stream Id",
+          "type": "string"
+        },
+        "control_epoch": {
+          "exclusiveMinimum": 0,
+          "title": "Control Epoch",
+          "type": "integer"
+        },
+        "observation_version": {
+          "exclusiveMinimum": 0,
+          "title": "Observation Version",
+          "type": "integer"
+        },
+        "frame_id": {
+          "exclusiveMinimum": 0,
+          "title": "Frame Id",
+          "type": "integer"
+        },
+        "type": {
+          "const": "browser.input",
+          "title": "Type",
+          "type": "string"
+        },
+        "input_id": {
+          "pattern": "\\S",
+          "title": "Input Id",
+          "type": "string"
+        },
+        "input_seq": {
+          "exclusiveMinimum": 0,
+          "title": "Input Seq",
+          "type": "integer"
+        },
+        "action": {
+          "const": "click",
+          "title": "Action",
+          "type": "string"
+        },
+        "target_ref": {
+          "pattern": "\\S",
+          "title": "Target Ref",
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "sub_id",
+        "stream_id",
+        "control_epoch",
+        "observation_version",
+        "frame_id",
+        "type",
+        "input_id",
+        "input_seq",
+        "action",
+        "target_ref"
+      ],
+      "title": "BrowserInput",
+      "type": "object"
+    },
+    "BrowserRef": {
+      "additionalProperties": false,
+      "properties": {
+        "stream_id": {
+          "pattern": "\\S",
+          "title": "Stream Id",
+          "type": "string"
+        },
+        "control_epoch": {
+          "exclusiveMinimum": 0,
+          "title": "Control Epoch",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "stream_id",
+        "control_epoch"
+      ],
+      "title": "BrowserRef",
+      "type": "object"
+    },
+    "BrowserSubscription": {
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Run Id",
+          "type": "string"
+        },
+        "sub_id": {
+          "pattern": "\\S",
+          "title": "Sub Id",
+          "type": "string"
+        },
+        "stream_id": {
+          "pattern": "\\S",
+          "title": "Stream Id",
+          "type": "string"
+        },
+        "type": {
+          "enum": [
+            "browser.observe",
+            "browser.unobserve"
+          ],
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "sub_id",
+        "stream_id",
+        "type"
+      ],
+      "title": "BrowserSubscription",
+      "type": "object"
+    },
+    "Cancel": {
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Run Id",
+          "type": "string"
+        },
+        "sub_id": {
+          "pattern": "\\S",
+          "title": "Sub Id",
+          "type": "string"
+        },
+        "type": {
+          "const": "command",
+          "title": "Type",
+          "type": "string"
+        },
+        "command_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Command Id",
+          "type": "string"
+        },
+        "expected_revision": {
+          "exclusiveMinimum": 0,
+          "title": "Expected Revision",
+          "type": "integer"
+        },
+        "action": {
+          "const": "cancel",
+          "title": "Action",
+          "type": "string"
+        },
+        "data": {
+          "$ref": "#/$defs/Record"
+        }
+      },
+      "required": [
+        "run_id",
+        "sub_id",
+        "type",
+        "command_id",
+        "expected_revision",
+        "action",
+        "data"
+      ],
+      "title": "Cancel",
+      "type": "object"
+    },
+    "ChoiceAnswer": {
+      "additionalProperties": false,
+      "properties": {
+        "question_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Question Id",
+          "type": "string"
+        },
+        "option_id": {
+          "maxLength": 64,
+          "pattern": "\\S",
+          "title": "Option Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "question_id",
+        "option_id"
+      ],
+      "title": "ChoiceAnswer",
+      "type": "object"
+    },
+    "ClientFeatures": {
+      "additionalProperties": false,
+      "properties": {
+        "features": {
+          "items": {
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "title": "Features",
+          "type": "array"
+        },
+        "type": {
+          "const": "client.features",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "features",
+        "type"
+      ],
+      "title": "ClientFeatures",
+      "type": "object"
+    },
+    "Command": {
+      "discriminator": {
+        "mapping": {
+          "answer": "#/$defs/Answer",
+          "browser.release": "#/$defs/BrowserControl",
+          "browser.takeover": "#/$defs/BrowserControl",
+          "cancel": "#/$defs/Cancel",
+          "cost_continue": "#/$defs/ContinueCost",
+          "decision": "#/$defs/Decision",
+          "revise": "#/$defs/Revise",
+          "voice.end": "#/$defs/EndVoice",
+          "voice.stop": "#/$defs/StopVoice",
+          "voice.takeover": "#/$defs/TakeVoice"
+        },
+        "propertyName": "action"
+      },
+      "oneOf": [
+        {
+          "$ref": "#/$defs/Answer"
+        },
+        {
+          "$ref": "#/$defs/Decision"
+        },
+        {
+          "$ref": "#/$defs/Cancel"
+        },
+        {
+          "$ref": "#/$defs/Revise"
+        },
+        {
+          "$ref": "#/$defs/ContinueCost"
+        },
+        {
+          "$ref": "#/$defs/StopVoice"
+        },
+        {
+          "$ref": "#/$defs/EndVoice"
+        },
+        {
+          "$ref": "#/$defs/TakeVoice"
+        },
+        {
+          "$ref": "#/$defs/BrowserControl"
+        }
+      ]
+    },
+    "CommandStatus": {
+      "additionalProperties": false,
+      "properties": {
+        "command_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Command Id",
+          "type": "string"
+        },
+        "run_id": {
+          "anyOf": [
+            {
+              "format": "uuid",
+              "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Run Id"
+        },
+        "sub_id": {
+          "anyOf": [
+            {
+              "pattern": "\\S",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Sub Id"
+        },
+        "conversation_id": {
+          "anyOf": [
+            {
+              "pattern": "\\S",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Conversation Id"
+        },
+        "type": {
+          "const": "command.status",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "command_id",
+        "type"
+      ],
+      "title": "CommandStatus",
+      "type": "object"
+    },
+    "ContinueCost": {
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Run Id",
+          "type": "string"
+        },
+        "sub_id": {
+          "pattern": "\\S",
+          "title": "Sub Id",
+          "type": "string"
+        },
+        "type": {
+          "const": "command",
+          "title": "Type",
+          "type": "string"
+        },
+        "command_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Command Id",
+          "type": "string"
+        },
+        "expected_revision": {
+          "exclusiveMinimum": 0,
+          "title": "Expected Revision",
+          "type": "integer"
+        },
+        "action": {
+          "const": "cost_continue",
+          "title": "Action",
+          "type": "string"
+        },
+        "data": {
+          "$ref": "#/$defs/CostWaitRef"
+        }
+      },
+      "required": [
+        "run_id",
+        "sub_id",
+        "type",
+        "command_id",
+        "expected_revision",
+        "action",
+        "data"
+      ],
+      "title": "ContinueCost",
+      "type": "object"
+    },
+    "CostWaitRef": {
+      "additionalProperties": false,
+      "properties": {
+        "wait_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Wait Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "wait_id"
+      ],
+      "title": "CostWaitRef",
+      "type": "object"
+    },
+    "Cursor": {
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Run Id",
+          "type": "string"
+        },
+        "view_id": {
+          "pattern": "\\S",
+          "title": "View Id",
+          "type": "string"
+        },
+        "seq": {
+          "minimum": 0,
+          "title": "Seq",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "run_id",
+        "view_id",
+        "seq"
+      ],
+      "title": "Cursor",
+      "type": "object"
+    },
+    "Decision": {
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Run Id",
+          "type": "string"
+        },
+        "sub_id": {
+          "pattern": "\\S",
+          "title": "Sub Id",
+          "type": "string"
+        },
+        "type": {
+          "const": "command",
+          "title": "Type",
+          "type": "string"
+        },
+        "command_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Command Id",
+          "type": "string"
+        },
+        "expected_revision": {
+          "exclusiveMinimum": 0,
+          "title": "Expected Revision",
+          "type": "integer"
+        },
+        "action": {
+          "const": "decision",
+          "title": "Action",
+          "type": "string"
+        },
+        "data": {
+          "discriminator": {
+            "mapping": {
+              "approve": "#/$defs/Approve",
+              "approve_with_edits": "#/$defs/ApproveWithEdits",
+              "edit": "#/$defs/Edit",
+              "reject": "#/$defs/Reject"
+            },
+            "propertyName": "intent"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Edit"
+            },
+            {
+              "$ref": "#/$defs/Approve"
+            },
+            {
+              "$ref": "#/$defs/ApproveWithEdits"
+            },
+            {
+              "$ref": "#/$defs/Reject"
+            }
+          ],
+          "title": "Data"
+        }
+      },
+      "required": [
+        "run_id",
+        "sub_id",
+        "type",
+        "command_id",
+        "expected_revision",
+        "action",
+        "data"
+      ],
+      "title": "Decision",
+      "type": "object"
+    },
+    "Discarded": {
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Run Id",
+          "type": "string"
+        },
+        "sub_id": {
+          "pattern": "\\S",
+          "title": "Sub Id",
+          "type": "string"
+        },
+        "view_id": {
+          "pattern": "\\S",
+          "title": "View Id",
+          "type": "string"
+        },
+        "result_id": {
+          "pattern": "\\S",
+          "title": "Result Id",
+          "type": "string"
+        },
+        "result_version": {
+          "exclusiveMinimum": 0,
+          "title": "Result Version",
+          "type": "integer"
+        },
+        "invalidation_id": {
+          "pattern": "\\S",
+          "title": "Invalidation Id",
+          "type": "string"
+        },
+        "scope": {
+          "items": {
+            "enum": [
+              "text",
+              "audio",
+              "preview"
+            ],
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Scope",
+          "type": "array"
+        },
+        "type": {
+          "const": "discarded",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "sub_id",
+        "view_id",
+        "result_id",
+        "result_version",
+        "invalidation_id",
+        "scope",
+        "type"
+      ],
+      "title": "Discarded",
+      "type": "object"
+    },
+    "Edit": {
+      "additionalProperties": false,
+      "properties": {
+        "approval_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Approval Id",
+          "type": "string"
+        },
+        "intent": {
+          "const": "edit",
+          "title": "Intent",
+          "type": "string"
+        },
+        "edits": {
+          "additionalProperties": false,
+          "minProperties": 1,
+          "patternProperties": {
+            "\\S": {
+              "type": "string"
+            }
+          },
+          "title": "Edits",
+          "type": "object"
+        }
+      },
+      "required": [
+        "approval_id",
+        "intent",
+        "edits"
+      ],
+      "title": "Edit",
+      "type": "object"
+    },
+    "EndVoice": {
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "command",
+          "title": "Type",
+          "type": "string"
+        },
+        "action": {
+          "const": "voice.end",
+          "title": "Action",
+          "type": "string"
+        },
+        "conversation_id": {
+          "pattern": "\\S",
+          "title": "Conversation Id",
+          "type": "string"
+        },
+        "command_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Command Id",
+          "type": "string"
+        },
+        "data": {
+          "$ref": "#/$defs/Selection"
+        }
+      },
+      "required": [
+        "type",
+        "action",
+        "conversation_id",
+        "command_id",
+        "data"
+      ],
+      "title": "EndVoice",
+      "type": "object"
+    },
+    "JsonValue": {},
+    "Record": {
+      "additionalProperties": false,
+      "properties": {},
+      "title": "Record",
+      "type": "object"
+    },
+    "Reject": {
+      "additionalProperties": false,
+      "properties": {
+        "approval_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Approval Id",
+          "type": "string"
+        },
+        "intent": {
+          "const": "reject",
+          "title": "Intent",
+          "type": "string"
+        }
+      },
+      "required": [
+        "approval_id",
+        "intent"
+      ],
+      "title": "Reject",
+      "type": "object"
+    },
+    "Revise": {
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Run Id",
+          "type": "string"
+        },
+        "sub_id": {
+          "pattern": "\\S",
+          "title": "Sub Id",
+          "type": "string"
+        },
+        "type": {
+          "const": "command",
+          "title": "Type",
+          "type": "string"
+        },
+        "command_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Command Id",
+          "type": "string"
+        },
+        "expected_revision": {
+          "exclusiveMinimum": 0,
+          "title": "Expected Revision",
+          "type": "integer"
+        },
+        "action": {
+          "const": "revise",
+          "title": "Action",
+          "type": "string"
+        },
+        "data": {
+          "$ref": "#/$defs/Revision"
+        }
+      },
+      "required": [
+        "run_id",
+        "sub_id",
+        "type",
+        "command_id",
+        "expected_revision",
+        "action",
+        "data"
+      ],
+      "title": "Revise",
+      "type": "object"
+    },
+    "Revision": {
+      "additionalProperties": false,
+      "properties": {
+        "message": {
+          "pattern": "\\S",
+          "title": "Message",
+          "type": "string"
+        },
+        "seen_operations": {
+          "additionalProperties": false,
+          "patternProperties": {
+            "\\S": {
+              "$ref": "#/$defs/JsonValue"
+            }
+          },
+          "title": "Seen Operations",
+          "type": "object"
+        },
+        "target_ref": {
+          "anyOf": [
+            {
+              "pattern": "\\S",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Target Ref"
+        },
+        "hold_unstarted": {
+          "default": false,
+          "title": "Hold Unstarted",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "message",
+        "seen_operations"
+      ],
+      "title": "Revision",
+      "type": "object"
+    },
+    "Selection": {
+      "additionalProperties": false,
+      "properties": {
+        "selection_epoch": {
+          "exclusiveMinimum": 0,
+          "title": "Selection Epoch",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "selection_epoch"
+      ],
+      "title": "Selection",
+      "type": "object"
+    },
+    "SelectionControl": {
+      "additionalProperties": false,
+      "properties": {
+        "selection_epoch": {
+          "exclusiveMinimum": 0,
+          "title": "Selection Epoch",
+          "type": "integer"
+        },
+        "control_epoch": {
+          "exclusiveMinimum": 0,
+          "title": "Control Epoch",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "selection_epoch",
+        "control_epoch"
+      ],
+      "title": "SelectionControl",
+      "type": "object"
+    },
+    "StopVoice": {
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Run Id",
+          "type": "string"
+        },
+        "sub_id": {
+          "pattern": "\\S",
+          "title": "Sub Id",
+          "type": "string"
+        },
+        "type": {
+          "const": "command",
+          "title": "Type",
+          "type": "string"
+        },
+        "command_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Command Id",
+          "type": "string"
+        },
+        "expected_revision": {
+          "exclusiveMinimum": 0,
+          "title": "Expected Revision",
+          "type": "integer"
+        },
+        "action": {
+          "const": "voice.stop",
+          "title": "Action",
+          "type": "string"
+        },
+        "data": {
+          "$ref": "#/$defs/VoiceRef"
+        }
+      },
+      "required": [
+        "run_id",
+        "sub_id",
+        "type",
+        "command_id",
+        "expected_revision",
+        "action",
+        "data"
+      ],
+      "title": "StopVoice",
+      "type": "object"
+    },
+    "Subscribe": {
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Run Id",
+          "type": "string"
+        },
+        "sub_id": {
+          "pattern": "\\S",
+          "title": "Sub Id",
+          "type": "string"
+        },
+        "type": {
+          "const": "subscribe",
+          "title": "Type",
+          "type": "string"
+        },
+        "features_id": {
+          "anyOf": [
+            {
+              "pattern": "\\S",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Features Id"
+        },
+        "after": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Cursor"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "run_id",
+        "sub_id",
+        "type"
+      ],
+      "title": "Subscribe",
+      "type": "object"
+    },
+    "TakeVoice": {
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Run Id",
+          "type": "string"
+        },
+        "sub_id": {
+          "pattern": "\\S",
+          "title": "Sub Id",
+          "type": "string"
+        },
+        "type": {
+          "const": "command",
+          "title": "Type",
+          "type": "string"
+        },
+        "command_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Command Id",
+          "type": "string"
+        },
+        "expected_revision": {
+          "exclusiveMinimum": 0,
+          "title": "Expected Revision",
+          "type": "integer"
+        },
+        "action": {
+          "const": "voice.takeover",
+          "title": "Action",
+          "type": "string"
+        },
+        "data": {
+          "$ref": "#/$defs/SelectionControl"
+        }
+      },
+      "required": [
+        "run_id",
+        "sub_id",
+        "type",
+        "command_id",
+        "expected_revision",
+        "action",
+        "data"
+      ],
+      "title": "TakeVoice",
+      "type": "object"
+    },
+    "TextAnswer": {
+      "additionalProperties": false,
+      "properties": {
+        "question_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Question Id",
+          "type": "string"
+        },
+        "text": {
+          "maxLength": 500,
+          "pattern": "\\S",
+          "title": "Text",
+          "type": "string"
+        }
+      },
+      "required": [
+        "question_id",
+        "text"
+      ],
+      "title": "TextAnswer",
+      "type": "object"
+    },
+    "Unsubscribe": {
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Run Id",
+          "type": "string"
+        },
+        "sub_id": {
+          "pattern": "\\S",
+          "title": "Sub Id",
+          "type": "string"
+        },
+        "type": {
+          "const": "unsubscribe",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "sub_id",
+        "type"
+      ],
+      "title": "Unsubscribe",
+      "type": "object"
+    },
+    "VoicePlayback": {
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Run Id",
+          "type": "string"
+        },
+        "sub_id": {
+          "pattern": "\\S",
+          "title": "Sub Id",
+          "type": "string"
+        },
+        "stream_id": {
+          "pattern": "\\S",
+          "title": "Stream Id",
+          "type": "string"
+        },
+        "control_epoch": {
+          "exclusiveMinimum": 0,
+          "title": "Control Epoch",
+          "type": "integer"
+        },
+        "generation": {
+          "exclusiveMinimum": 0,
+          "title": "Generation",
+          "type": "integer"
+        },
+        "type": {
+          "const": "voice.playback",
+          "title": "Type",
+          "type": "string"
+        },
+        "state": {
+          "enum": [
+            "started",
+            "finished",
+            "stopped",
+            "cleared"
+          ],
+          "title": "State",
+          "type": "string"
+        },
+        "result_id": {
+          "anyOf": [
+            {
+              "pattern": "\\S",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Result Id"
+        },
+        "result_version": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Result Version"
+        }
+      },
+      "required": [
+        "run_id",
+        "sub_id",
+        "stream_id",
+        "control_epoch",
+        "generation",
+        "type",
+        "state"
+      ],
+      "title": "VoicePlayback",
+      "type": "object"
+    },
+    "VoiceRef": {
+      "additionalProperties": false,
+      "properties": {
+        "stream_id": {
+          "pattern": "\\S",
+          "title": "Stream Id",
+          "type": "string"
+        },
+        "generation": {
+          "exclusiveMinimum": 0,
+          "title": "Generation",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "stream_id",
+        "generation"
+      ],
+      "title": "VoiceRef",
+      "type": "object"
+    },
+    "VoiceReleased": {
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Run Id",
+          "type": "string"
+        },
+        "sub_id": {
+          "pattern": "\\S",
+          "title": "Sub Id",
+          "type": "string"
+        },
+        "type": {
+          "const": "voice.released",
+          "title": "Type",
+          "type": "string"
+        },
+        "selection_epoch": {
+          "exclusiveMinimum": 0,
+          "title": "Selection Epoch",
+          "type": "integer"
+        },
+        "control_epoch": {
+          "exclusiveMinimum": 0,
+          "title": "Control Epoch",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "run_id",
+        "sub_id",
+        "type",
+        "selection_epoch",
+        "control_epoch"
+      ],
+      "title": "VoiceReleased",
+      "type": "object"
+    }
+  },
+  "discriminator": {
+    "mapping": {
+      "applied": "#/$defs/Applied",
+      "browser.input": "#/$defs/BrowserInput",
+      "browser.observe": "#/$defs/BrowserSubscription",
+      "browser.unobserve": "#/$defs/BrowserSubscription",
+      "client.features": "#/$defs/ClientFeatures",
+      "command": "#/$defs/Command",
+      "command.status": "#/$defs/CommandStatus",
+      "discarded": "#/$defs/Discarded",
+      "subscribe": "#/$defs/Subscribe",
+      "unsubscribe": "#/$defs/Unsubscribe",
+      "voice.playback": "#/$defs/VoicePlayback",
+      "voice.released": "#/$defs/VoiceReleased"
+    },
+    "propertyName": "type"
+  },
+  "oneOf": [
+    {
+      "$ref": "#/$defs/ClientFeatures"
+    },
+    {
+      "$ref": "#/$defs/Subscribe"
+    },
+    {
+      "$ref": "#/$defs/Unsubscribe"
+    },
+    {
+      "$ref": "#/$defs/Applied"
+    },
+    {
+      "$ref": "#/$defs/Command"
+    },
+    {
+      "$ref": "#/$defs/CommandStatus"
+    },
+    {
+      "$ref": "#/$defs/Discarded"
+    },
+    {
+      "$ref": "#/$defs/VoiceReleased"
+    },
+    {
+      "$ref": "#/$defs/VoicePlayback"
+    },
+    {
+      "$ref": "#/$defs/BrowserSubscription"
+    },
+    {
+      "$ref": "#/$defs/BrowserInput"
+    }
+  ]
+}

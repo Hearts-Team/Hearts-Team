@@ -1,0 +1,33 @@
+{
+  "approval": {
+    "run_id": "00000000-0000-4000-8000-000000000005",
+    "approval_id": "00000000-0000-4000-8000-000000000006",
+    "expires_at": "2030-04-08T10:31:00+09:00",
+    "destination": "가상치과 02-000-0000",
+    "objective": "4월 9일 오후 3시 예약을 옮기고 기존 치과 일정도 바꿉니다.",
+    "allowed_windows": [
+      {
+        "start": "2030-04-11T13:00:00+09:00",
+        "end": "2030-04-11T17:00:00+09:00"
+      },
+      {
+        "start": "2030-04-12T09:00:00+09:00",
+        "end": "2030-04-12T12:00:00+09:00"
+      }
+    ],
+    "disclosure_fields": [
+      "name"
+    ],
+    "calendar_effect": "update"
+  },
+  "allowed_options": [
+    "inquire_only",
+    "confirm_within_limits"
+  ],
+  "reason": "initial",
+  "duration_minutes": 30,
+  "dial_before": "2030-04-08T10:31:00+09:00",
+  "confirm_before": "2030-04-08T10:31:00+09:00",
+  "calendar_before": "2030-04-08T10:40:00+09:00",
+  "view_version": 2
+}

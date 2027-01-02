@@ -1,0 +1,46 @@
+{
+  "notification": {
+    "device_id": "00000000-0000-4000-8000-000000000001",
+    "request_id": "00000000-0000-4000-8000-000000000002",
+    "source": "messages",
+    "occurred_at": "2030-04-08T10:00:00+09:00",
+    "excerpt": "가상치과입니다. 내일 오후 3시 예약입니다. 변경 문의 02-000-0000"
+  },
+  "proposal": {
+    "proposal_id": "00000000-0000-4000-8000-000000000003",
+    "kind": "schedule_conflict",
+    "message": "내일 오후 3시 치과 예약이 팀 회의와 겹쳐요.",
+    "expires_at": "2030-04-09T14:00:00+09:00"
+  },
+  "check": {"request_id": "00000000-0000-4000-8000-000000000004"},
+  "approval": {
+    "run_id": "00000000-0000-4000-8000-000000000005",
+    "approval_id": "00000000-0000-4000-8000-000000000006",
+    "expires_at": "2030-04-08T10:31:00+09:00",
+    "destination": "가상치과 02-000-0000",
+    "objective": "4월 9일 오후 3시 예약을 옮기고 기존 치과 일정도 바꿉니다.",
+    "allowed_windows": [
+      {"start": "2030-04-11T13:00:00+09:00", "end": "2030-04-11T17:00:00+09:00"},
+      {"start": "2030-04-12T09:00:00+09:00", "end": "2030-04-12T12:00:00+09:00"}
+    ],
+    "disclosure_fields": ["name"],
+    "calendar_effect": "update"
+  },
+  "decision": {
+    "approval_id": "00000000-0000-4000-8000-000000000006",
+    "approve": true,
+    "option_id": "confirm_within_limits"
+  },
+  "result": {
+    "outcome": "CONFIRMED",
+    "confirmed_start": "2030-04-12T11:00:00+09:00",
+    "confirmed_end": "2030-04-12T11:30:00+09:00",
+    "calendar": "updated",
+    "summary": "금요일 오전 11시로 예약을 옮기고 캘린더도 바꿨어요."
+  },
+  "pushes": [
+    {"kind": "proposal", "reference_id": "00000000-0000-4000-8000-000000000003", "expires_at": "2030-04-09T14:00:00+09:00"},
+    {"kind": "approval", "reference_id": "00000000-0000-4000-8000-000000000006", "expires_at": "2030-04-08T10:31:00+09:00"},
+    {"kind": "result", "reference_id": "00000000-0000-4000-8000-000000000005", "expires_at": "2030-04-08T11:00:00+09:00"}
+  ]
+}

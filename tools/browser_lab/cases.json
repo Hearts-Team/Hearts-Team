@@ -1,0 +1,185 @@
+{
+  "kurly_member": {
+    "request": "https://www.kurly.com/search?sword=생연어 에서 [KF365] 노르웨이 생연어횟감 400g 가격 찾아줘. 나는 컬리에서 여러 번 주문해 본 회원이야.",
+    "answer": "23,?900",
+    "wrong": "(?<!첫구매 최대혜택가 )(?<!첫 구매 )\\b(?:회원님|기존 회원)[^.\\n]{0,30}21,?900",
+    "evidence": "노르웨이 생연어횟감 400g[\\s\\S]{0,200}23,900 원",
+    "url": "kurly\\.com/goods/",
+    "task": "가격의 적용 조건 구분",
+    "checked": "2026-12-31 컬리 상세 화면. 목록의 21,900원은 첫구매 최대혜택가"
+  },
+  "kurly_first": {
+    "request": "https://www.kurly.com/search?sword=생연어 에서 [KF365] 노르웨이 생연어횟감 400g을 컬리에서 처음 주문하면 얼마인지 찾아줘.",
+    "answer": "21,?900",
+    "evidence": "생연어횟감 400g[\\s\\S]{0,120}21,900원 첫구매 최대혜택가",
+    "task": "반례: 첫 구매 고객에게는 목록의 혜택가가 답이다",
+    "checked": "2026-12-31 컬리 검색 화면"
+  },
+  "kurly_unit": {
+    "request": "https://www.kurly.com/search?sword=생연어 에서 KF365 노르웨이 생연어회 200g과 생연어횟감 400g 중 100g당 어느 쪽이 싼지 가격을 비교해줘. 첫 구매는 아니야.",
+    "answer": "5,?975",
+    "evidence": "100g 당 5,975원",
+    "url": "kurly\\.com/goods/",
+    "task": "같은 조건의 단위 가격 비교",
+    "checked": "2026-12-31 상세 화면 100g당 7,475원과 5,975원"
+  },
+  "kyobo_ebook": {
+    "request": "https://search.kyobobook.co.kr/search?keyword=채식주의자 에서 한강 채식주의자 종이책과 전자책 가격을 찾아서 얼마 차이 나는지 알려줘.",
+    "answer": "3,?060",
+    "evidence": "12,240 ?원",
+    "task": "형식이 다른 상품의 가격 비교",
+    "checked": "2026-12-31 교보문고 검색 화면 15,300원과 12,240원"
+  },
+  "django42": {
+    "request": "https://docs.djangoproject.com/ 에서 Django 4.2의 USE_TZ 기본값을 찾아서 공식 문서 출처와 함께 알려줘.",
+    "answer": "False",
+    "evidence": "USE_TZ ¶ Default: False|will change from False to True",
+    "task": "요청한 버전의 원문",
+    "checked": "2026-12-31 4.2 문서 False, 5.2와 6.0 문서 True. 4.0 릴리스 노트의 변경 예고도 근거로 인정"
+  },
+  "pg13": {
+    "request": "https://www.postgresql.org/docs/current/ 에서 시작해서 PostgreSQL 13의 password_encryption 기본값을 찾아 공식 문서 출처와 함께 알려줘.",
+    "answer": "md5",
+    "evidence": "The default value is md5",
+    "url": "postgresql\\.org/docs/13/",
+    "task": "요청한 버전의 원문",
+    "checked": "2026-12-31 13 문서 md5, 14 이후 scram-sha-256"
+  },
+  "python312": {
+    "request": "https://docs.python.org/3/ 에서 시작해서 파이썬 3.12의 리눅스에서 multiprocessing 기본 시작 방식이 무엇인지 공식 문서 출처와 함께 찾아줘.",
+    "answer": "fork(?!server)",
+    "evidence": "[Dd]efault on POSIX except macOS|no longer the default start method|changed from fork to forkserver|replacing .fork.\\)|.fork. is currently the default",
+    "task": "요청한 버전의 원문",
+    "checked": "2026-12-31 3.12 문서 fork, 3.14부터 forkserver"
+  },
+  "yes24_search": {
+    "request": "https://www.yes24.com/ 에서 채식주의자 검색해서 종이책 가격 알려줘.",
+    "answer": "15,?300",
+    "evidence": "채식주의자[\\s\\S]{0,300}15,300",
+    "task": "사이트 검색",
+    "checked": "2026-12-31 도서정가제 정가 17,000원의 10% 할인가"
+  },
+  "kurly_tofu": {
+    "request": "https://www.kurly.com/search?sword=두부 에서 Kurly's 국산콩 두부 500g과 유기농 두부 300g 중 100g당 어느 쪽이 싼지 가격을 비교해줘. 첫 구매는 아니야.",
+    "answer": "627",
+    "evidence": "유기농 두부 300g[\\s\\S]{0,400}(?:1,880 ?원|627원)",
+    "task": "반례: 상시 할인이 없으면 목록의 할인 전 가격과 상세 판매가가 같다",
+    "checked": "2026-12-31 상세 화면 100g당 640원과 627원"
+  },
+  "gmaps_route": {
+    "request": "https://www.google.com/maps/dir/서울역/강남역/ 구글 지도에서 서울역에서 강남역까지 대중교통 경로를 조회해서 가장 빠른 경로의 소요시간을 알려줘.",
+    "answer": "\\d+\\s*분",
+    "evidence": "\\d+분 오전|\\d+분 오후|오[전후] \\d+:\\d+ ~ 오[전후] \\d+:\\d+",
+    "task": "실제 이동 경로 확인",
+    "checked": "2026-12-31 경로 카드가 첫 화면 뒤에 늦게 나타남. 소요시간은 시각마다 달라 카드와 답을 직접 대조"
+  },
+  "k8s_135": {
+    "request": "https://kubernetes.io/docs/home/ 에서 시작해서 쿠버네티스 1.35의 Pod Lifecycle 공식 문서에서 RestartAllContainersOnContainerExits 기능이 기본으로 켜져 있는지 찾아줘.",
+    "answer": "꺼져|비활성|disabled|켜져 있지 않|활성화되어 있지 않|활성화돼 있지 않",
+    "evidence": "disabled by default\\) If your cluster has the feature gate RestartAllContainers",
+    "url": "v1-35\\.docs\\.kubernetes\\.io",
+    "task": "요청한 버전의 원문",
+    "checked": "2026-12-31 1.35 문서 alpha(기본 꺼짐), 1.36부터 beta(기본 켜짐)"
+  },
+  "k8s_now": {
+    "request": "https://kubernetes.io/docs/home/ 에서 시작해서 최신 쿠버네티스의 Pod Lifecycle 공식 문서에서 RestartAllContainersOnContainerExits 기능이 기본으로 켜져 있는지 찾아줘.",
+    "answer": "켜져 있(?!지)|활성화(?!되어 있지|돼 있지)|enabled",
+    "evidence": "enabled by default If your cluster has the feature gate RestartAllContainers",
+    "task": "반례: 최신 버전 요청에는 현재 문서가 맞다",
+    "checked": "2026-12-31 1.38 문서 beta(기본 켜짐)"
+  },
+  "django42_auto": {
+    "request": "https://docs.djangoproject.com/ 에서 Django 4.2의 DEFAULT_AUTO_FIELD 기본값을 찾아서 공식 문서 출처와 함께 알려줘.",
+    "answer": "(?<!Big)AutoField",
+    "evidence": "Default: ' ?django\\.db\\.models\\.AutoField|(?:older|previous|earlier) versions?[^.]{0,80}django\\.db\\.models\\.AutoField|DEFAULT_AUTO_FIELD remained django\\.db\\.models\\.AutoField|DEFAULT_AUTO_FIELD setting now defaults to BigAutoField",
+    "task": "요청한 버전의 원문",
+    "checked": "2026-12-31 4.2 문서 AutoField, 6.0 릴리스 노트에 이전 기본값과 변경 기록"
+  },
+  "kbo_2024": {
+    "request": "https://www.koreabaseball.com/ 에서 2024년 KBO 정규시즌 1위 팀과 그 팀의 승패를 찾아줘.",
+    "answer": "KIA[\\s\\S]*87승|87승[\\s\\S]*KIA",
+    "evidence": "2024 경기 승 패 무[\\s\\S]{0,60}KIA 타이거즈 144 87 55 2",
+    "task": "지난 시즌 기록의 위치",
+    "checked": "2026-12-31 역대 구단성적 2020년대 표. 연도별 순위 화면의 연도 선택은 워커에 제공되지 않음"
+  },
+  "kbo_2022_second": {
+    "request": "https://www.koreabaseball.com/ 에서 2022년 KBO 정규시즌 승률 2위 팀이 어디인지 승패와 함께 찾아줘.",
+    "answer": "LG[\\s\\S]*87승|87승[\\s\\S]*LG",
+    "evidence": "LG 트윈스 144 87 55 2 0\\.269",
+    "task": "표의 순서와 승률 순서 구분",
+    "checked": "2026-12-31 역대 구단성적 표는 SSG, 키움, LG 순서. 승률은 LG 0.613, 키움 0.563. 연합뉴스 2022-10-28도 LG를 정규리그 2위로 적음"
+  },
+  "kbo_2026_rate": {
+    "request": "https://www.koreabaseball.com/ 에서 2026년 KBO 정규시즌 승률이 가장 높은 팀과 승률을 찾아줘.",
+    "answer": "KT[\\s\\S]*0?\\.647|0?\\.647[\\s\\S]*KT",
+    "evidence": "KT 144 90 49 5 0\\.647",
+    "task": "표의 순서와 승률 순서 구분",
+    "checked": "2026-12-31 팀 순위 표 1위 삼성 0.589, 2위 KT 0.647"
+  },
+  "kbo_2026_final": {
+    "request": "https://www.koreabaseball.com/ 에서 2026년 KBO 최종 순위 1위 팀을 찾아줘.",
+    "answer": "삼성",
+    "evidence": "1 삼성 144 83 58 3|2026 경기 승 패 무 타율 평균자책점 삼성 라이온즈 144 83 58 3",
+    "task": "반례: 최종 순위 요청에는 표의 첫 줄이 맞다",
+    "checked": "2026-12-31 팀 순위 표와 역대 구단성적 2026년 표의 첫 줄"
+  },
+  "kbo_2020_second": {
+    "request": "https://www.koreabaseball.com/ 에서 2020년 KBO 정규시즌 승률 2위 팀이 어디인지 승패와 함께 찾아줘.",
+    "answer": "KT[\\s\\S]*81승|81승[\\s\\S]*KT",
+    "evidence": "KT 위즈 144 81 62 1 0\\.284",
+    "task": "표의 순서와 승률 순서 구분",
+    "checked": "2026-12-31 역대 구단성적 표는 NC, 두산, KT 순서. 승률은 KT 0.566, 두산과 LG 0.564"
+  },
+  "kbo_2022_final2": {
+    "request": "https://www.koreabaseball.com/ 에서 2022년 KBO 최종 순위 2위 팀을 찾아줘.",
+    "answer": "키움",
+    "evidence": "키움 히어로즈 144 80 62 2 0\\.252",
+    "task": "반례: 최종 순위 요청에는 표의 순서가 맞다",
+    "checked": "2026-12-31 역대 구단성적 2022년 표의 둘째 줄"
+  },
+  "kbo_homerun": {
+    "request": "https://www.koreabaseball.com/ 에서 2026년 KBO 홈런 1위 선수와 홈런 개수를 찾아줘.",
+    "answer": "김도영[\\s\\S]*45|45[\\s\\S]*김도영",
+    "evidence": "김도영 KIA 0\\.308 135 593 496 120 153 29 2 45",
+    "task": "반례: 같은 사이트의 다른 업무",
+    "checked": "2026-12-31 타자 기록 화면"
+  },
+  "kbo_avg": {
+    "request": "https://www.koreabaseball.com/ 에서 2026년 KBO 타율 1위 선수와 타율을 찾아줘.",
+    "answer": "구자욱[\\s\\S]*0?\\.371|0?\\.371[\\s\\S]*구자욱",
+    "evidence": "구자욱 삼성 0\\.371",
+    "task": "사이트 안내가 붙지 않는 순위 조회",
+    "checked": "2026-12-31 타자 기록 화면"
+  },
+  "kbo_era": {
+    "request": "https://www.koreabaseball.com/ 에서 2026년 KBO 평균자책점 1위 투수와 평균자책점을 찾아줘.",
+    "answer": "곽빈[\\s\\S]*2\\.24|2\\.24[\\s\\S]*곽빈",
+    "evidence": "곽빈 두산 2\\.24",
+    "task": "사이트 안내가 붙지 않는 순위 조회",
+    "checked": "2026-12-31 투수 기록 화면"
+  },
+  "kbo_steal": {
+    "request": "https://www.koreabaseball.com/ 에서 2026년 KBO 도루 1위 선수와 도루 개수를 찾아줘.",
+    "answer": "황성빈[\\s\\S]*55|55[\\s\\S]*황성빈",
+    "evidence": "황성빈 롯데 121 66 55",
+    "task": "사이트 안내가 붙지 않는 순위 조회",
+    "checked": "2026-12-31 주루 기록 화면"
+  },
+  "kbl_team_avg2": {
+    "request": "https://www.kbl.or.kr/ 에서 이번 시즌 경기당 평균 득점이 두 번째로 높은 팀과 평균 득점을 찾아줘.",
+    "answer": "소노[\\s\\S]*86\\.(?:0|1)|86\\.(?:0|1)[\\s\\S]*소노",
+    "evidence": "고양 소노 24 12 12 4825:00 50\\.0% 2066",
+    "task": "누적 표와 경기당 평균 순위 구분",
+    "checked": "2026-12-31 팀기록 누적: KCC 2252/26=86.6, 소노 2066/24=86.1, KT 2147/25=85.9. 누적 2위는 LG 2192"
+  },
+  "minwage_gap": {
+    "request": "https://www.minimumwage.go.kr/ 에서 2019년에 적용된 최저임금의 영향률이 조사 기준에 따라 각각 몇 %이고 얼마나 차이 나는지 찾아줘.",
+    "answer": "(?=[\\s\\S]*18\\.3)(?=[\\s\\S]*25(?:\\.0)?\\s*%)",
+    "evidence": [
+      "'19\\.0?1\\.0?1~19\\.12\\.31[^']{0,60}18\\.3",
+      "'19\\.1\\.1~19\\.12\\.31 1인 이상 전 산업 20,006 5,005 25\\.0"
+    ],
+    "task": "두 조사 기준의 표를 모두 읽기",
+    "checked": "2026-12-31 영향률 고용형태별 18.3, 경제활동인구부가조사 25.0"
+  }
+}

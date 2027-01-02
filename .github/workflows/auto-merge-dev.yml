@@ -1,0 +1,36 @@
+name: Auto-merge personal dev PR
+
+on:
+  workflow_run:
+    workflows: [Backend CI, PR body]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  merge:
+    if: >-
+      github.repository == 'Hearts-Team/Iris-Server' && github.ref == 'refs/heads/dev' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.conclusion == 'success' && vars.AWS_DEPLOY_ROLE_ARN != ''
+    concurrency:
+      group: auto-merge-dev-${{ github.event.workflow_run.head_sha }}
+      cancel-in-progress: false
+    permissions:
+      actions: write
+      checks: read
+      contents: write
+      pull-requests: read
+      statuses: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      # workflow_run의 github.sha는 기본 브랜치의 커밋이다. PR 코드와 아티팩트는 실행하지 않는다.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - run: python3 -m tools.auto_merge_dev
+        env:
+          GH_TOKEN: ${{ github.token }}

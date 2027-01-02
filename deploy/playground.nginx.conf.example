@@ -1,0 +1,349 @@
+# EC2 호스트의 nginx http 블록에 포함. 예시 IP와 인증서 경로를 교체합니다.
+limit_req_zone $binary_remote_addr zone=hearts_dev:1m rate=10r/s;
+limit_req_zone $binary_remote_addr zone=hearts_login:1m rate=1r/s;
+
+# 요청 원문을 기록하지 않는다. 새로운 메서드와 경로는 고정값으로 묶는다.
+map $request_method $hearts_method {
+    default OTHER;
+    GET GET;
+    HEAD HEAD;
+    POST POST;
+    PUT PUT;
+    DELETE DELETE;
+    OPTIONS OPTIONS;
+    PATCH PATCH;
+}
+map $uri $hearts_route {
+    default other;
+    /health health;
+    /openapi.json docs;
+    ~^/docs(?:/|$) docs;
+    ~^/(?:api/|admin/)?runs(?:/|$) runs;
+    ~^/(?:login|logout)$ auth;
+    /gmail/push gmail;
+}
+log_format hearts_private escape=json
+    '{"time":"$time_iso8601","method":"$hearts_method","route":"$hearts_route",'
+    '"status":$status,"seconds":$request_time,"bytes":$body_bytes_sent}';
+
+server {
+    access_log /var/log/nginx/access.log hearts_private;
+    # 일반 오류도 접속 기록에서 상태 코드로 집계한다. 원문이 섞일 수 있는 오류 상세는 제한한다.
+    error_log /var/log/nginx/error.log crit;
+    listen 443 ssl;
+    server_name 192.0.2.10;
+    ssl_certificate /etc/nginx/ssl/hearts/fullchain.pem;
+    ssl_certificate_key /etc/nginx/ssl/hearts/hearts.key;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    if ($host != 192.0.2.10) { return 404; }
+    client_max_body_size 64k;
+    limit_req_status 429;
+    proxy_http_version 1.1;
+    proxy_buffering off;
+    proxy_read_timeout 180s;
+
+    # Hearts Swagger UI. Only published assets and the developer API schema.
+    location = /docs/ { return 302 /docs; }
+    location = /docs {
+        auth_basic off;
+        limit_except GET { deny all; }
+        alias /var/www/hearts-swagger/index.html;
+        default_type text/html;
+        charset utf-8;
+        add_header Cache-Control "no-store";
+        add_header X-Content-Type-Options nosniff;
+        add_header X-Frame-Options DENY;
+        add_header Referrer-Policy no-referrer;
+        add_header Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+    }
+    location = /openapi.json {
+        auth_basic off;
+        limit_except GET { deny all; }
+        proxy_pass http://127.0.0.1:8000/_hearts/openapi.json;
+        proxy_pass_request_headers off;
+        proxy_pass_request_body off;
+        proxy_set_header Content-Length "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        include /etc/nginx/hearts-proxy-key.conf;
+        proxy_intercept_errors on;
+        error_page 401 403 404 502 503 504 = @hearts_legacy_schema;
+        add_header X-Content-Type-Options nosniff;
+    }
+    # Images predating the schema route use the original static document.
+    location @hearts_legacy_schema {
+        root /var/www/hearts-swagger;
+        default_type application/json;
+        add_header Cache-Control "no-store";
+        add_header X-Content-Type-Options nosniff;
+        add_header X-Hearts-Schema legacy;
+    }
+    location ~ "^/docs/(swagger-ui-bundle[.]js|swagger-ui[.]css|init[.]js|LICENSE|NOTICE|swagger-ui-bundle[.]js[.]LICENSE[.]txt)$" {
+        auth_basic off;
+        limit_except GET { deny all; }
+        alias /var/www/hearts-swagger/$1;
+        types { application/javascript js; text/css css; }
+        default_type text/plain;
+        add_header Cache-Control "no-cache";
+        add_header X-Content-Type-Options nosniff;
+    }
+
+    # KAT 결과 보고 전용. 앱에서 별도 Bearer 인증과 통화 ID를 확인한다.
+    location = /kat/result {
+        auth_basic off;
+        limit_except POST { deny all; }
+        limit_req zone=hearts_dev burst=30 nodelay;
+        proxy_pass http://127.0.0.1:8000/kat/result;
+        proxy_set_header Host $host;
+        proxy_set_header X-Hearts-User "";
+        proxy_set_header X-API-Key "";
+        proxy_set_header Cookie "";
+    }
+
+    # Google Pub/Sub의 새 메일 신호 전용. 앱에서 Google이 서명한 토큰을 확인한다.
+    location = /gmail/push {
+        auth_basic off;
+        limit_except POST { deny all; }
+        limit_req zone=hearts_dev burst=30 nodelay;
+        proxy_pass http://127.0.0.1:8000/gmail/push;
+        proxy_set_header Host $host;
+        proxy_set_header X-Hearts-User "";
+        proxy_set_header X-API-Key "";
+        proxy_set_header Cookie "";
+    }
+
+    location = /health {
+        limit_except GET { deny all; }
+        proxy_pass http://127.0.0.1:8000/health;
+        proxy_pass_request_headers off;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+    }
+
+    # 채팅에 첨부하는 파일. 본문 한도는 이 경로에서만 올리고, 10MB 검사는 FastAPI가 한다.
+    # 임시 파일에 모으지 않고 바로 넘겨 사진이 호스트 디스크에 남지 않게 하고, 키를 본문보다 먼저 확인한다.
+    # FastAPI는 동시에 여덟 개만 받으므로 차례를 기다리는 동안 연결을 끊지 않는다.
+    location = /api/runs/files {
+        limit_except POST { deny all; }
+        auth_basic off;
+        client_max_body_size 11m;
+        client_body_timeout 30s;
+        proxy_request_buffering off;
+        proxy_send_timeout 180s;
+        limit_req zone=hearts_dev burst=30 nodelay;
+        proxy_pass http://127.0.0.1:8000;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Hearts-User "";
+        include /etc/nginx/hearts-proxy-key.conf;
+        proxy_set_header Authorization "";
+        proxy_set_header Cookie "";
+    }
+
+    # 웹·API·관리자 모두 runs 하위 경로와 실행 ID 검증을 FastAPI에 맡긴다.
+    # 키 관리 등 인증이 다른 기능은 runs 아래에 등록하지 않는다.
+    # X-API-Key만 클라이언트 인증에 사용합니다. 키 관리 경로는 포함하지 않습니다.
+    # 위젯은 API 키 경로에서만 허용한다.
+    location ~ "^/api/(?:account|answer-reports|config|connections/gmail|calendar/events(?:/[0-9a-fA-F-]{36})?|devices/[0-9a-fA-F-]{36}|notifications|proposals(?:/[0-9a-fA-F-]{36}(?:/check)?)?|pending|phone-calls(?:/[0-9a-fA-F-]{36}(?:/(?:decision|end))?)?|widgets(?:/events|/calendar|/preferences|/(?:collections|items)/[A-Za-z0-9_-]{1,100}|/[A-Za-z0-9_-]{1,100}/actions)?|runs(?:/[A-Za-z0-9_-]+)*)$" {
+        auth_basic off;
+        limit_req zone=hearts_dev burst=30 nodelay;
+        proxy_pass http://127.0.0.1:8000;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Hearts-User "";
+        include /etc/nginx/hearts-proxy-key.conf;
+        proxy_set_header Authorization "";
+        proxy_set_header Cookie "";
+    }
+
+    # 로그인에서만 개인 키를 전달한다. 사용자 이름은 클라이언트가 지정할 수 없다.
+    location = /login {
+        limit_except POST { deny all; }
+        auth_basic off;
+        limit_req zone=hearts_login burst=5 nodelay;
+        proxy_pass http://127.0.0.1:8000;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Hearts-User "";
+        include /etc/nginx/hearts-proxy-key.conf;
+        proxy_set_header Authorization "";
+    }
+
+    # 앱의 Google 로그인. 키가 없는 앱이 Google ID 토큰으로 개인 키를 받는다.
+    location = /api/auth/google {
+        limit_except POST { deny all; }
+        auth_basic off;
+        limit_req zone=hearts_login burst=5 nodelay;
+        proxy_pass http://127.0.0.1:8000;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Hearts-User "";
+        include /etc/nginx/hearts-proxy-key.conf;
+        proxy_set_header Authorization "";
+        proxy_set_header X-API-Key "";
+        proxy_set_header Cookie "";
+    }
+
+    # Apple과 카카오 로그인 및 일회용 난수 발급
+    location = /api/auth/apple {
+        limit_except POST { deny all; }
+        auth_basic off;
+        limit_req zone=hearts_login burst=5 nodelay;
+        proxy_pass http://127.0.0.1:8000;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Hearts-User "";
+        include /etc/nginx/hearts-proxy-key.conf;
+        proxy_set_header Authorization "";
+        proxy_set_header X-API-Key "";
+        proxy_set_header Cookie "";
+    }
+
+    location = /api/auth/apple/nonce {
+        limit_except POST { deny all; }
+        auth_basic off;
+        limit_req zone=hearts_login burst=5 nodelay;
+        proxy_pass http://127.0.0.1:8000;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Hearts-User "";
+        include /etc/nginx/hearts-proxy-key.conf;
+        proxy_set_header Authorization "";
+        proxy_set_header X-API-Key "";
+        proxy_set_header Cookie "";
+    }
+
+    location = /api/auth/kakao {
+        limit_except POST { deny all; }
+        auth_basic off;
+        limit_req zone=hearts_login burst=5 nodelay;
+        proxy_pass http://127.0.0.1:8000;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Hearts-User "";
+        include /etc/nginx/hearts-proxy-key.conf;
+        proxy_set_header Authorization "";
+        proxy_set_header X-API-Key "";
+        proxy_set_header Cookie "";
+    }
+
+    location = /api/auth/kakao/nonce {
+        limit_except POST { deny all; }
+        auth_basic off;
+        limit_req zone=hearts_login burst=5 nodelay;
+        proxy_pass http://127.0.0.1:8000;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Hearts-User "";
+        include /etc/nginx/hearts-proxy-key.conf;
+        proxy_set_header Authorization "";
+        proxy_set_header X-API-Key "";
+        proxy_set_header Cookie "";
+    }
+
+    # Android 7a 일반 채팅의 읽기 전용 7b 구독. API 키는 요청 헤더로만 전달한다.
+    location = /api/runs/ws {
+        auth_basic off;
+        limit_req zone=hearts_dev burst=30 nodelay;
+        if ($is_args) { return 404; }
+        if ($http_upgrade !~* "^websocket$") { return 404; }
+        proxy_pass http://127.0.0.1:8000;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Hearts-User "";
+        include /etc/nginx/hearts-proxy-key.conf;
+        proxy_set_header Authorization "";
+        proxy_set_header Cookie "";
+    }
+
+    # Playground hearts.v1 전용. 일반 요청과 SSE는 기존 연결 헤더를 유지한다.
+    location = /runs/ws {
+        auth_basic off;
+        limit_req zone=hearts_dev burst=30 nodelay;
+        if ($is_args) { return 404; }
+        if ($http_upgrade !~* "^websocket$") { return 404; }
+        proxy_pass http://127.0.0.1:8000;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Hearts-User "";
+        include /etc/nginx/hearts-proxy-key.conf;
+        proxy_set_header X-API-Key "";
+        proxy_set_header Authorization "";
+    }
+
+    location = /admin/runs/ws {
+        auth_basic "Hearts dev";
+        auth_basic_user_file /etc/nginx/hearts.htpasswd;
+        limit_req zone=hearts_dev burst=30 nodelay;
+        if ($is_args) { return 404; }
+        if ($http_upgrade !~* "^websocket$") { return 404; }
+        rewrite ^/admin(/.*)$ $1 break;
+        proxy_pass http://127.0.0.1:8000;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Hearts-User $remote_user;
+        include /etc/nginx/hearts-proxy-key.conf;
+        proxy_set_header X-API-Key "";
+        proxy_set_header Authorization "";
+        proxy_set_header Cookie "";
+    }
+
+    # FastAPI가 로그인 화면을 제공하고 세션 쿠키를 검사한다.
+    location ~ "^/(?:index[.]html|style[.]css|login[.]js|playground[.]js|heart[.]svg|mascot[.]svg|config|logout|phone-calls(?:/[0-9a-fA-F-]{36}(?:/(?:decision|end))?)?|runs(?:/[A-Za-z0-9_-]+)*)?$" {
+        auth_basic off;
+        limit_req zone=hearts_dev burst=30 nodelay;
+        proxy_pass http://127.0.0.1:8000;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Hearts-User "";
+        include /etc/nginx/hearts-proxy-key.conf;
+        proxy_set_header X-API-Key "";
+        proxy_set_header Authorization "";
+    }
+
+    # 관리자 화면과 기존 키 관리 API는 Basic 인증만 사용한다.
+    location ~ "^/(?:admin/(?:config|phone-calls(?:/[0-9a-fA-F-]{36}(?:/(?:decision|end))?)?|runs(?:/[A-Za-z0-9_-]+)*)?|(?:admin/)?developer/(?:keys|answer-reports)(?:/[0-9a-fA-F-]{36})?)$" {
+        rewrite ^/admin(/.*)$ $1 break;
+        auth_basic "Hearts dev";
+        auth_basic_user_file /etc/nginx/hearts.htpasswd;
+        limit_req zone=hearts_dev burst=30 nodelay;
+        proxy_pass http://127.0.0.1:8000;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Hearts-User $remote_user;
+        include /etc/nginx/hearts-proxy-key.conf;
+        proxy_set_header X-API-Key "";
+        proxy_set_header Authorization "";
+        proxy_set_header Cookie "";
+    }
+    location / { return 404; }
+}

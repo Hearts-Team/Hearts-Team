@@ -1,7 +1,10 @@
 *
 !app/
 !app/**
+!tools/android_demo.py
 !pyproject.toml
 !uv.lock
 **/__pycache__/
 **/*.pyc
+**/*.hearts-key
+**/*.hearts-keys.sql

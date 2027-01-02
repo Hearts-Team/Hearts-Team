@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Hearts Agent Playground</title>
+  <link rel="icon" href="/heart.svg">
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/playground.js"></script>
+</head>
+<body>
+  <svg xmlns="http://www.w3.org/2000/svg" class="symbols" aria-hidden="true">
+    <symbol id="gear" viewBox="0 0 24 24"><path d="M4 7h7m4 0h5M4 17h3m4 0h9"/><circle cx="13" cy="7" r="2.5"/><circle cx="9" cy="17" r="2.5"/></symbol>
+    <symbol id="plus" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></symbol>
+    <symbol id="cube" viewBox="0 0 24 24"><path d="m12 2 9 5v10l-9 5-9-5V7l9-5Zm0 20V12l9-5m-9 5L3 7m4.5-2.5 9 5"/></symbol>
+    <symbol id="down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="calendar" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M7 3v4m10-4v4M3 10h18M8 15h2"/></symbol>
+    <symbol id="clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+    <symbol id="list" viewBox="0 0 24 24"><path d="m3 6 1 1 3-3m-4 8 1 1 3-3m-4 8 1 1 3-3M11 6h10m-10 6h10m-10 6h10"/></symbol>
+    <symbol id="arrow" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></symbol>
+    <symbol id="shield" viewBox="0 0 24 24"><path d="m12 3 8 3v6c0 4-4 8-8 9-4-1-8-5-8-9V6zM9 12l2 2 4-4"/></symbol>
+    <symbol id="ask" viewBox="0 0 24 24"><path d="M3 6a3 3 0 0 1 3-3h12a3 3 0 0 1 3 3v9a3 3 0 0 1-3 3h-8l-6 4v-4.8A3 3 0 0 1 3 15zM9.7 8.5a2.4 2.4 0 1 1 3.6 2c-1 .6-1.3 1-1.3 1.8M12 15h.01"/></symbol>
+    <symbol id="report" viewBox="0 0 24 24"><path d="M14 3H5v18h14V8zM14 3v5h5M9 12h6m-6 4h4"/></symbol>
+    <symbol id="external" viewBox="0 0 24 24"><path d="M14 4h6v6m0-6L10 14M9 5H5a1 1 0 0 0-1 1v13a1 1 0 0 0 1 1h13a1 1 0 0 0 1-1v-4"/></symbol>
+    <symbol id="icon-send" viewBox="0 0 24 24"><path d="M12 20V4m-7 7 7-7 7 7"/></symbol>
+    <symbol id="pulse" viewBox="0 0 24 24"><path d="M2 12h5l3-9 4 18 3-9h5"/></symbol>
+    <symbol id="code" viewBox="0 0 24 24"><path d="m7 7-5 5 5 5M17 7l5 5-5 5m-3-13-4 16"/></symbol>
+    <symbol id="tool" viewBox="0 0 24 24"><path d="M21 7a6 6 0 0 1-8 7L6 21a2.2 2.2 0 0 1-3-3l7-7a6 6 0 0 1 7-8l-4 4 4 4Z"/></symbol>
+    <symbol id="icon-tokens" viewBox="0 0 24 24"><ellipse cx="12" cy="6" rx="8" ry="3.5"/><path d="M4 6v12c0 4.6 16 4.6 16 0V6M4 12c0 4.6 16 4.6 16 0"/></symbol>
+    <symbol id="bookmark" viewBox="0 0 24 24"><path d="M6 3h12v18l-6-4.5L6 21zM9.5 8h5"/></symbol>
+    <symbol id="icon-close" viewBox="0 0 24 24"><path d="m5 5 14 14M5 19 19 5"/></symbol>
+  </svg>
+  <header>
+    <div class="brand"><img width="34" height="34" src="/heart.svg" alt="">Hearts</div>
+    <h1>Agent Playground</h1>
+    <span id="connection" class="dot">연결 중</span>
+    <button id="memories" class="outline" aria-label="기억" title="기억"><svg><use href="#bookmark"/></svg><span>기억</span></button>
+    <button id="activities" class="outline" aria-label="내 활동" title="내 활동"><svg><use href="#clock"/></svg><span>내 활동</span></button>
+    <button id="settings" class="outline" aria-label="실행 설정"><svg><use href="#gear"/></svg><span>실행 설정</span></button>
+    <button id="logout" class="outline" hidden>로그아웃</button>
+  </header>
+  <main>
+    <section id="chat" aria-label="에이전트 대화">
+      <div class="toolbar">
+        <label class="picker">
+          <svg><use href="#cube"/></svg>
+          <select id="mode" aria-label="모델 선택">
+            <option value="openai" selected>OpenAI</option>
+            <option value="bedrock">Bedrock</option>
+            <option value="mock">Mock</option>
+          </select>
+          <svg><use href="#down"/></svg>
+        </label>
+        <span id="modeNote">설정 확인 중</span>
+        <button id="openaiKey" class="outline" hidden>OpenAI 키 입력</button>
+        <button id="reset" class="outline"><svg><use href="#plus"/></svg>새 대화</button>
+        <button class="mobile outline" id="openTrace" aria-label="실행 추적 열기"><svg><use href="#pulse"/></svg></button>
+      </div>
+      <div id="messages">
+        <div id="welcome">
+          <div class="hero"><img src="/mascot.svg" alt="" width="184"></div>
+          <h2>무엇을 테스트할까요?</h2>
+          <p>일정을 조회하고 에이전트의 실행 과정을 확인해 보세요.</p>
+          <div class="prompts">
+            <button><svg><use href="#calendar"/></svg>월요일에 무슨 일정이 있어?<svg><use href="#arrow"/></svg></button>
+            <button><svg><use href="#clock"/></svg>화요일 팀 회의는 몇 시야?<svg><use href="#arrow"/></svg></button>
+            <button><svg><use href="#list"/></svg>월요일과 화요일 일정을 보여줘<svg><use href="#arrow"/></svg></button>
+            <button><svg><use href="#ask"/></svg>일정 알려줘<svg><use href="#arrow"/></svg></button>
+          </div>
+          <button id="consentPrompt" class="outline" hidden><svg><use href="#shield"/></svg>건강, 종교 같은 민감정보도 기억할지 선택하기</button>
+        </div>
+        <div id="history" role="log" aria-live="polite"></div>
+      </div>
+      <footer>
+        <div class="run-options">
+          <div class="loop-bar">
+            <span id="runtimeLabel">Runtime</span>
+            <div class="loop-options" role="radiogroup" aria-labelledby="runtimeLabel">
+              <label><input type="radio" name="runtime" value="default" id="defaultRuntime" autocomplete="off" checked><span>기존</span></label>
+              <label><input type="radio" name="runtime" value="7a" id="queueRuntime" autocomplete="off" disabled><span>7a · 큐 + Worker</span></label>
+            </div>
+          </div>
+          <div class="loop-bar">
+            <span id="loopLabel">Agent Loop</span>
+            <div class="loop-options" role="radiogroup" aria-labelledby="loopLabel">
+              <label><input type="radio" name="loop" value="default" id="defaultLoop" autocomplete="off" checked><span>기존</span></label>
+              <label><input type="radio" name="loop" value="7c" id="readLoop" autocomplete="off"><span>7c · 읽기 전용</span></label>
+              <label><input type="radio" name="loop" value="7c-tools" id="toolsLoop" autocomplete="off" disabled><span>7c · 실제 조회</span></label>
+            </div>
+          </div>
+          <div class="loop-bar">
+            <span id="transportLabel">전송 방식</span>
+            <div class="loop-options" role="radiogroup" aria-labelledby="transportLabel">
+              <label><input type="radio" name="transport" value="sse" id="sseTransport" autocomplete="off" checked><span>SSE</span></label>
+              <label><input type="radio" name="transport" value="7b" id="wsTransport" autocomplete="off"><span>7b · WebSocket</span></label>
+              <label title="답변·승인·거절·취소도 WebSocket으로 전송"><input type="radio" name="transport" value="7b-commands" id="commandTransport" autocomplete="off"><span>7b · 양방향</span></label>
+              <label title="명령을 보내는 WebSocket으로 상태·실행 추적·결과도 수신"><input type="radio" name="transport" value="7b-details" id="detailTransport" autocomplete="off"><span>7b · 상세 수신</span></label>
+            </div>
+          </div>
+          <div class="loop-bar">
+            <label for="llmGateway">LLM Gateway</label>
+            <div class="picker gateway-picker">
+              <select id="llmGateway" autocomplete="off" disabled>
+                <option value="" selected>서버 기본</option>
+                <option value="auto">자동 · Luna / Terra</option>
+                <option value="luna">Luna 고정</option>
+                <option value="terra">Terra 고정</option>
+                <option value="hybrid" disabled>혼합 · 7c</option>
+              </select>
+              <svg aria-hidden="true"><use href="#down"/></svg>
+            </div>
+          </div>
+        </div>
+        <p id="transportNotice" role="status"></p>
+        <form>
+          <textarea id="question" aria-label="메시지" rows="1" maxlength="4000" placeholder="Hearts에게 메시지를 보내세요"></textarea>
+          <button type="button" class="outline" id="phone" hidden title="입력한 내용으로 전화 초안 만들기">전화 준비</button>
+          <button id="send" aria-label="전송" disabled><svg><use href="#icon-send"/></svg></button>
+        </form>
+        <small id="hint">앞의 답에 이어 말할 수 있습니다. Shift + Enter로 줄바꿈</small>
+      </footer>
+    </section>
+    <aside aria-label="실행 추적">
+      <div class="toolbar">
+        <h2><svg><use href="#pulse"/></svg>실행 추적</h2>
+        <span class="dot" id="status">대기 중</span>
+        <button class="outline" id="json" disabled><svg><use href="#code"/></svg>JSON</button>
+        <button class="mobile" id="closeTrace" aria-label="실행 추적 닫기"><svg><use href="#icon-close"/></svg></button>
+      </div>
+      <div id="trace">
+        <div id="idle">
+          <svg viewBox="0 0 124 78" width="124" height="78" aria-hidden="true">
+            <path fill="none" stroke="#c1c6d1" stroke-width="1.5" stroke-dasharray="4 4" d="M22 38h16c15 0 12-20 26-20h30M38 38c15 0 12 22 26 22h30"/>
+            <g fill="white" stroke="#d5d9e2" stroke-width="1.4">
+              <rect x="5" y="23" width="31" height="31" rx="10"/>
+              <rect x="84" y="4" width="29" height="28" rx="9"/>
+              <rect x="84" y="46" width="29" height="28" rx="9"/>
+            </g>
+            <g stroke="#989faf" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round">
+              <path d="m17 33 9 5.5-9 5.5zM94 18l3 3 6-6M94 60h9"/>
+            </g>
+          </svg>
+          <h3>아직 실행 기록이 없습니다</h3>
+          <p>메시지를 보내면 모델과 도구 호출이<br>여기에 순서대로 표시됩니다.</p>
+        </div>
+        <ol id="steps"></ol>
+        <details id="lookups" hidden><summary>일정 도구 입출력</summary><pre></pre></details>
+      </div>
+      <div class="stats">
+        <h3>실행 요약</h3>
+        <dl>
+          <div><dt><svg><use href="#cube"/></svg><span id="modelLabel">모델 호출</span></dt><dd id="models">—</dd></div>
+          <div><dt><svg><use href="#tool"/></svg>도구 호출</dt><dd id="tools">—</dd></div>
+          <div><dt><svg><use href="#icon-tokens"/></svg>토큰 사용량</dt><dd id="tokens">—</dd></div>
+          <div><dt><svg><use href="#clock"/></svg>실행 시간</dt><dd id="duration">—</dd></div>
+        </dl>
+        <p id="usage" hidden></p>
+        <p id="bedrockTiming" hidden></p>
+        <div id="bedrockUsage" hidden>
+          <p id="requestCounts"></p>
+          <details>
+            <summary>모델별 예상 비용 <strong id="estimatedCost"></strong></summary>
+            <p id="cacheDetails"></p>
+            <div id="modelBreakdown"></div>
+            <p>캐시 읽기·쓰기 요금을 반영한 예상 금액입니다. 모든 입력을 일반 단가로 계산했을 때와 비교하며, 쓰기 비용이 더 크면 추가 비용으로 표시합니다. 단가나 사용량이 불확실하면 미확인으로 표시합니다.</p>
+          </details>
+        </div>
+      </div>
+    </aside>
+  </main>
+  <dialog aria-labelledby="dialogTitle">
+    <div class="toolbar"><h2 id="dialogTitle"></h2><button id="close" aria-label="닫기"><svg><use href="#icon-close"/></svg></button></div>
+    <div id="detail"></div>
+  </dialog>
+  <template id="recordConsent">
+    <div class="record-consent">
+      <p>동의한 뒤 이 계정으로 <strong>웹 Playground에서 새로 시작한 실행</strong>만 기록합니다. Mock 실행은 제외하며 앱·API와 민감정보 기억 동의에는 영향을 주지 않습니다.</p>
+      <div class="consent-fact"><strong>목적과 열람자</strong><span>권한이 있는 운영자만 실행을 확인해 오류를 찾고 동작을 개선합니다. 모델 학습에는 쓰지 않습니다.</span></div>
+      <div class="consent-fact"><strong>기록할 내용</strong><span>요청과 앞 대화, 기억·일정·메일·화면의 글 등 모델 입력과 답변, 도구 입력과 결과, 승인과 최종 답변, 실행·파일 ID와 처리 결과를 저장합니다.</span></div>
+      <div class="consent-fact"><strong>민감정보 주의</strong><span>이미지·파일 원본은 저장하지 않습니다. 비밀값을 가려도 건강 정보, 다른 사람의 정보나 인식하지 못한 비밀값이 원문에 남을 수 있습니다.</span></div>
+      <div class="consent-fact"><strong>보관과 철회</strong><span>기록한 날부터 30일간 보관합니다. 언제든 여기서 철회할 수 있으며, 철회하거나 탈퇴하면 기존 개선용 기록도 즉시 삭제합니다.</span></div>
+      <div class="consent-fact"><strong>선택 사항</strong><span>동의하지 않아도 불이익 없이 Playground를 이용할 수 있습니다.</span></div>
+      <p role="status" tabindex="-1"></p>
+      <div class="consent-actions"></div>
+    </div>
+  </template>
+</body>
+</html>

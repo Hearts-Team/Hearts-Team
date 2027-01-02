@@ -6,29 +6,377 @@ on:
   push:
     branches: [main, dev]
   workflow_dispatch:
+    inputs:
+      auto_merge_sha:
+        description: 자동 머지가 요청한 배포 커밋 (수동 재배포는 비워 둠)
+        required: false
+        type: string
 
 permissions:
   contents: read
 
+# PR에 커밋을 연달아 푸시할 때만 이전 실행을 자동 취소한다.
+# push와 workflow_dispatch는 실행별 고유 그룹(run_id)과 비취소로 서로 간섭하지 않는다.
+concurrency:
+  group: >-
+    backend-ci-${{ github.event_name == 'pull_request' &&
+    format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  check:
+  plan:
+    name: CI plan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      run_id: ${{ steps.reuse.outputs.run_id }}
+      attempt: ${{ steps.reuse.outputs.attempt }}
+      tested: ${{ steps.reuse.outputs.tested }}
+      same_range: ${{ steps.reuse.outputs.same_range }}
+      memory_db: ${{ steps.scope.outputs.memory_db }}
+      runtime_db: ${{ steps.scope.outputs.runtime_db }}
+      runtime_queue_db: ${{ steps.scope.outputs.runtime_queue_db }}
+      browser_agent_ui: ${{ steps.scope.outputs.browser_agent_ui }}
+      memory_db_passed: ${{ steps.reuse.outputs.memory_db_passed }}
+      runtime_db_passed: ${{ steps.reuse.outputs.runtime_db_passed }}
+      runtime_queue_db_passed: ${{ steps.reuse.outputs.runtime_queue_db_passed }}
+      booking_phone_passed: ${{ steps.reuse.outputs.booking_phone_passed }}
+      playground_ui_passed: ${{ steps.reuse.outputs.playground_ui_passed }}
+      browser_agent_ui_passed: ${{ steps.reuse.outputs.browser_agent_ui_passed }}
+      browser_orders_ui_passed: ${{ steps.reuse.outputs.browser_orders_ui_passed }}
+      image_sha: ${{ steps.reuse.outputs.image_sha }}
+      openapi_sha: ${{ steps.reuse.outputs.openapi_sha }}
+    steps:
+      - name: Reject a superseded auto-merge deployment
+        if: github.event_name == 'workflow_dispatch' && inputs.auto_merge_sha != ''
+        env:
+          EXPECTED_SHA: ${{ inputs.auto_merge_sha }}
+        run: test "$GITHUB_SHA" = "$EXPECTED_SHA"
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      # The runs API reports the PR head, not the merge commit checked out by CI.
+      - name: 'PR #${{ github.event.number }} into ${{ github.base_ref }} at ${{ github.sha }}'
+        if: github.event_name == 'pull_request'
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Check which selective DB and Chromium suites apply
+        id: scope
+        if: github.event_name == 'pull_request'
+        run: python3 -I tools/ci_scope.py
+      - name: Find a successful PR run for this tree
+        id: reuse
+        if: >-
+          (github.event_name == 'push' && !github.event.forced && !github.event.created) ||
+          (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev' &&
+           inputs.auto_merge_sha != '')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
+        run: python3 -I tools/ci_reuse.py
+
+  check-core:
+    name: Check core
+    needs: plan
+    if: needs.plan.outputs.run_id == ''
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
       - run: python -m pip install uv==0.14.0
-      - run: uv sync --locked
+      - run: uv sync --locked --compile-bytecode
       - run: uv run --locked ruff check .
       - run: uv run --locked ruff format --check .
-      - run: uv run --locked pytest -q
+      # 백업 검사는 대부분 컨테이너를 기다리므로 pytest와 함께 실행한다.
+      - name: Run pytest, and check PostgreSQL backup and isolated restore without AWS
+        run: |
+          uv run --locked bash tests/deploy/postgres-backup.sh > "$RUNNER_TEMP/backup.log" 2>&1 &
+          backup=$!
+          failed=0
+          uv run --locked pytest -q -n 4 --dist worksteal \
+            -m 'not memory_db and not proactivity_db and not runtime_db and not chromium' \
+            --ignore=tests/runtime || failed=1
+          wait "$backup" || { failed=1; echo "::error::PostgreSQL backup check failed"; }
+          cat "$RUNNER_TEMP/backup.log"
+          exit "$failed"
+
+  check-runtime:
+    name: Check runtime
+    needs: plan
+    if: needs.plan.outputs.run_id == ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: python -m pip install uv==0.14.0
+      - run: uv sync --locked --compile-bytecode
+      - name: Run runtime non-DB pytest suite
+        run: |
+          uv run --locked pytest -q -n 4 --dist worksteal \
+            -m 'not memory_db and not proactivity_db and not runtime_db and not chromium' \
+            tests/runtime
+
+  # 브랜치 보호 필수 검사 이름(check)으로 두 분할 잡의 성공을 함께 강제한다.
+  check:
+    needs: [plan, check-core, check-runtime]
+    if: >-
+      always() &&
+      (github.event_name == 'pull_request' || needs.plan.result == 'success') &&
+      needs.plan.outputs.run_id == ''
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify both check shards passed
+        if: always()
+        env:
+          PLAN_RESULT: ${{ needs.plan.result }}
+          CORE_RESULT: ${{ needs.check-core.result }}
+          RUNTIME_RESULT: ${{ needs.check-runtime.result }}
+        run: |
+          test "$PLAN_RESULT" = "success"
+          test "$CORE_RESULT" = "success"
+          test "$RUNTIME_RESULT" = "success"
+
+  memory-db:
+    name: Memory DB
+    needs: plan
+    if: >-
+      (github.event_name == 'pull_request' && needs.plan.outputs.memory_db != 'false') ||
+      (github.event_name != 'pull_request' &&
+       (needs.plan.outputs.run_id == '' || needs.plan.outputs.memory_db_passed != 'true'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: python -m pip install uv==0.14.0
+      - run: uv sync --locked --compile-bytecode
+      - name: Test memory and Proactivity in disposable PostgreSQL databases
+        run: |
+          report="$RUNNER_TEMP/memory-proactivity.xml"
+          uv run --locked python -m tools.memory_lab db test --workers 4 -- \
+            -m 'memory_db or proactivity_db' tests/memory tests/proactivity --junitxml="$report"
+          python tools/ci_test_report.py "$report" \
+            tests.memory tests.proactivity \
+            tests.memory.lab.test_mc03 tests.memory.test_conversation \
+            tests.memory.lab.test_{mc08,mc27,mc31,memory_resume} \
+            tests.proactivity.test_{dispatcher,proposals,store,worker}
+
+  runtime-db:
+    name: Runtime DB
+    needs: plan
+    if: >-
+      (github.event_name == 'pull_request' && needs.plan.outputs.runtime_db != 'false') ||
+      (github.event_name != 'pull_request' &&
+       (needs.plan.outputs.run_id == '' || needs.plan.outputs.runtime_db_passed != 'true'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: python -m pip install uv==0.14.0
+      - run: uv sync --locked --compile-bytecode
+      - name: Test approval, proposals and recovery in a disposable PostgreSQL
+        run: |
+          report="$RUNNER_TEMP/runtime-db.xml"
+          uv run --locked python -m tools.memory_lab db test --workers 4 -- \
+            -m 'runtime_db and not booking_phone_db' tests/runtime \
+            --ignore=tests/runtime/queue --ignore=tests/runtime/test_playground_queue.py \
+            --junitxml="$report"
+          python tools/ci_test_report.py "$report" \
+            tests.runtime.test_notice_proposals \
+            tests.runtime.test_decision_crash tests.runtime.test_retention \
+            tests.runtime.test_playground_tools \
+            tests.runtime.test_check_store tests.runtime.test_device_delivery
+
+  runtime-queue-db:
+    name: Runtime Queue DB
+    needs: plan
+    if: >-
+      (github.event_name == 'pull_request' && needs.plan.outputs.runtime_queue_db != 'false') ||
+      (github.event_name != 'pull_request' &&
+       (needs.plan.outputs.run_id == '' || needs.plan.outputs.runtime_queue_db_passed != 'true'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: python -m pip install uv==0.14.0
+      - run: uv sync --locked --compile-bytecode
+      - name: Test runtime queue and worker flows in a disposable PostgreSQL
+        run: |
+          report="$RUNNER_TEMP/runtime-queue-db.xml"
+          uv run --locked python -m tools.memory_lab db test --workers 4 -- \
+            -m 'runtime_db and not booking_phone_db' \
+            tests/runtime/queue tests/runtime/test_playground_queue.py --junitxml="$report"
+          python tools/ci_test_report.py "$report" \
+            tests.runtime.queue tests.runtime.test_playground_queue \
+            tests.runtime.queue.test_api_failover tests.runtime.queue.test_dispatch_failover \
+            tests.runtime.queue.test_cluster tests.runtime.queue.test_pool \
+            tests.runtime.queue.test_peer_exit tests.runtime.queue.test_recovery \
+            tests.runtime.queue.test_drain tests.runtime.queue.test_process
+
+  # Booking Phone DB는 모든 PR에서 건너뛰고 dev·main 머지/배포 전(및 수동 실행)에만 실행한다.
+  booking-phone-db:
+    name: Booking Phone DB
+    needs: plan
+    if: >-
+      github.event_name != 'pull_request' &&
+      (needs.plan.outputs.run_id == '' || needs.plan.outputs.booking_phone_passed != 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: python -m pip install uv==0.14.0
+      - run: uv sync --locked --compile-bytecode
+      - name: Test booking and phone flows in a disposable PostgreSQL
+        run: |
+          report="$RUNNER_TEMP/booking-phone-db.xml"
+          uv run --locked python -m tools.memory_lab db test --workers 4 -- \
+            -m 'runtime_db and booking_phone_db' tests/runtime --junitxml="$report"
+          python tools/ci_test_report.py "$report" \
+            tests.runtime.test_booking_confirm_calls tests.runtime.test_booking_reoffer \
+            tests.runtime.test_clinic tests.runtime.test_booking_inquiries \
+            tests.runtime.test_booking_inbox tests.runtime.test_booking_registry \
+            tests.runtime.test_inbox_journey
+
+  # Playground UI는 모든 PR에서 건너뛰고 dev·main 머지/배포 전(및 수동 실행)에만 실행한다.
+  playground-ui:
+    name: Playground UI
+    needs: plan
+    if: >-
+      github.event_name != 'pull_request' &&
+      (needs.plan.outputs.run_id == '' || needs.plan.outputs.playground_ui_passed != 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      CHROMIUM_PYTEST_ARGS: --ignore=tests/interaction/computer_use --ignore=tests/integration
+      CHROMIUM_REPORT_GROUPS: >-
+        tests.interaction.test_playground_ui
+        tests.interaction.test_playground_socket_live
+    steps: &chromium-steps
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: python -m pip install uv==0.14.0
+      - run: uv sync --locked --compile-bytecode --extra browser
+      # Chromium에 필요한 라이브러리는 러너에 있다. --with-deps는 느린 apt 서버에서 글꼴 22MB를 받느라 몇 분씩 멈췄다.
+      - name: Install Chromium and allow its sandbox on the Ubuntu runner
+        run: |
+          export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/playwright"
+          uv run --locked --extra browser playwright install --only-shell chromium
+          # Keep the host policy in place. Only the root-owned headless shell needs user namespaces.
+          policy=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
+          if [[ -r "$policy" ]] && grep -qx 1 "$policy"; then
+            sudo cp -R "$PLAYWRIGHT_BROWSERS_PATH" /opt/hearts-playwright
+            PLAYWRIGHT_BROWSERS_PATH=/opt/hearts-playwright
+            sudo chmod -R go-w "$PLAYWRIGHT_BROWSERS_PATH"
+            shells=("$PLAYWRIGHT_BROWSERS_PATH"/chromium_headless_shell-*/chrome-headless-shell-linux64/chrome-headless-shell)
+            [[ ${#shells[@]} == 1 && ${shells[0]} =~ ^[a-zA-Z0-9/_-]+$ ]]
+            [[ -x "${shells[0]}" && $(realpath "${shells[0]}") == "${shells[0]}" ]]
+            sudo apparmor_parser -a <<EOF
+          abi <abi/4.0>,
+          include <tunables/global>
+          profile hearts-ci-chromium ${shells[0]} flags=(unconfined) {
+            userns,
+          }
+          EOF
+          fi
+          echo "PLAYWRIGHT_BROWSERS_PATH=$PLAYWRIGHT_BROWSERS_PATH" >> "$GITHUB_ENV"
+      - name: Install a Korean font so that width checks measure real Hangul
+        run: |
+          font="$HOME/.local/share/fonts/NanumGothic-Regular.ttf"
+          mkdir -p "${font%/*}"
+          curl -fsSL --retry 3 --max-time 60 -o "$font" \
+            https://raw.githubusercontent.com/google/fonts/16680f8688ffcd467d2eb2146a9ce0343404581d/ofl/nanumgothic/NanumGothic-Regular.ttf
+          echo "76f45ef4a6bcff344c837c95a7dcc26e017e38b5846d5ae0cdcb5b86be2e2d31  $font" | sha256sum -c
+      - name: Run Chromium pytest shard
+        env:
+          HEARTS_CHROMIUM_TESTS: "1"
+        run: |
+          report="$RUNNER_TEMP/chromium.xml"
+          read -ra pytest_args <<< "$CHROMIUM_PYTEST_ARGS"
+          read -ra report_groups <<< "$CHROMIUM_REPORT_GROUPS"
+          uv run --locked --extra browser pytest -q -n 4 --dist worksteal --max-worker-restart=0 \
+            -m chromium "${pytest_args[@]}" --junitxml="$report"
+          python tools/ci_test_report.py "$report" "${report_groups[@]}"
+
+  browser-agent-ui:
+    name: Browser Agent UI
+    needs: plan
+    if: >-
+      (github.event_name == 'pull_request' && needs.plan.outputs.browser_agent_ui != 'false') ||
+      (github.event_name != 'pull_request' &&
+       (needs.plan.outputs.run_id == '' || needs.plan.outputs.browser_agent_ui_passed != 'true'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      CHROMIUM_PYTEST_ARGS: tests/interaction/computer_use
+      CHROMIUM_REPORT_GROUPS: >-
+        tests.interaction.computer_use
+        tests.interaction.computer_use.test_automatic
+        tests.interaction.computer_use.test_chromium
+        tests.interaction.computer_use.test_masking
+        tests.interaction.computer_use.test_plans
+        tests.interaction.computer_use.test_public_search
+        tests.interaction.computer_use.test_widgets
+    steps: *chromium-steps
+
+  # Browser Orders UI는 모든 PR에서 건너뛰고 dev·main 머지/배포 전(및 수동 실행)에만 실행한다.
+  browser-orders-ui:
+    name: Browser Orders UI
+    needs: plan
+    if: >-
+      github.event_name != 'pull_request' &&
+      (needs.plan.outputs.run_id == '' || needs.plan.outputs.browser_orders_ui_passed != 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      CHROMIUM_PYTEST_ARGS: tests/integration
+      CHROMIUM_REPORT_GROUPS: >-
+        tests.integration
+        tests.integration.test_real_order_browser
+        tests.integration.test_real_order_shop_browser
+        tests.integration.test_real_order_shop_candidates
+    steps: *chromium-steps
 
   gitleaks:
     name: Gitleaks
+    needs: plan
+    if: needs.plan.outputs.run_id == '' || needs.plan.outputs.same_range != 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -46,80 +394,432 @@ jobs:
 
   docker:
     name: Docker
+    needs: plan
+    if: >-
+      needs.plan.outputs.run_id == '' ||
+      (github.ref == 'refs/heads/dev' && vars.AWS_DEPLOY_ROLE_ARN != '' &&
+       (needs.plan.outputs.attempt == '' || needs.plan.outputs.tested == '' ||
+        needs.plan.outputs.image_sha == '' || needs.plan.outputs.openapi_sha == ''))
+    outputs: &docker-outputs
+      openapi_sha: ${{ steps.swagger.outputs.sha }}
+      dev_build: ${{ steps.dev_image.outputs.build }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    env:
+    env: &docker-env
       API_IMAGE: hearts-api:${{ github.sha }}
-    steps:
-      - uses: actions/checkout@v4
+    steps: &docker-steps
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Build and verify API and PostgreSQL
+      # dev에 머지하면 PR에서 만든 이미지를 그대로 배포하므로 PR 번호를 이미지에 적어 둔다.
+      - name: Name the image after its PR
+        env:
+          PR: ${{ github.event.number }}
+        run: |
+          subject=$(git log -1 --format=%s)
+          if [[ -n "$PR" ]]; then
+            release="pr-$PR"
+          elif [[ "$subject" =~ ^Merge\ pull\ request\ \#([1-9][0-9]*)\  ]]; then
+            release="pr-${BASH_REMATCH[1]}"
+          else
+            release="sha-${GITHUB_SHA::12}"
+          fi
+          echo "HEARTS_RELEASE=$release" >> "$GITHUB_ENV"
+      # 러너의 Docker에서 바로 빌드한다. 별도 빌더를 쓰면 이미지를 다시 옮겨 와야 한다.
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          load: true
+          # 배포가 쓰는 이미지가 지금처럼 매니페스트 하나로 남게 한다.
+          provenance: false
+          tags: ${{ env.API_IMAGE }}
+          build-args: HEARTS_RELEASE=${{ env.HEARTS_RELEASE }}
+          cache-from: |
+            type=gha,scope=hearts-dev-dependencies
+            type=gha,scope=hearts-dev
+          # PR에서 쓴 캐시는 다른 PR이나 dev와 공유되지 않아 내보내기(약 38초)를 생략한다.
+          cache-to: >-
+            ${{ github.event_name != 'pull_request' && 'type=gha,mode=max,scope=hearts-dev' || '' }}
+      - name: Verify API, isolated browser and PostgreSQL
         run: |
           export POSTGRES_PASSWORD="$(openssl rand -hex 32)"
-          trap 'docker compose --profile db down --volumes' EXIT
-          docker compose --profile db up --build --wait --wait-timeout 120
+          mkdir -p "$RUNNER_TEMP/hearts/stage"
+          cp docker-compose.yml "$RUNNER_TEMP/hearts/stage/"
+          cd "$RUNNER_TEMP/hearts"
+          trap 'docker compose --project-directory "$PWD" -f "$GITHUB_WORKSPACE/docker-compose.yml" --profile db --profile browser down --volumes' EXIT
+          # Exercise both restricted logins against an empty, disposable database.
+          export PLAYGROUND_MODE=shared PLAYGROUND_HOST=192.0.2.10
+          export PLAYGROUND_PROXY_KEY="$(openssl rand -hex 32)"
+          key_password=$(openssl rand -hex 32)
+          runtime_password=$(openssl rand -hex 32)
+          export RUNTIME_DATABASE_URL="postgresql://hearts_runtime:$runtime_password@db/agent"
+          export DEVELOPER_KEYS_DATABASE_URL="postgresql+psycopg://hearts_keys:$key_password@db/agent"
+          fixture=(docker compose --project-directory "$PWD" -f stage/docker-compose.yml --profile db)
+          "${fixture[@]}" up -d --wait db
+          {
+            docker run --rm -i --network none "$API_IMAGE" /service/.venv/bin/python - <<'PY'
+          from sqlalchemy.schema import CreateTable
+          from sqlalchemy.dialects import postgresql
+          from app.core.developer_keys import keys
+          from app.proactivity.store import metadata
+          for table in (keys, *metadata.sorted_tables):
+              print(CreateTable(table).compile(dialect=postgresql.dialect()), ";")
+          PY
+            echo "CREATE ROLE hearts_runtime LOGIN PASSWORD '$runtime_password';"
+            echo "CREATE SCHEMA runtime AUTHORIZATION hearts_runtime;"
+            echo "GRANT SELECT, INSERT, UPDATE, DELETE ON proactivity_devices, proactivity_proposals, proactivity_pushes, proactivity_receipts, proactivity_device_acceptance, proactivity_device_claims TO hearts_runtime;"
+            echo "CREATE ROLE hearts_keys LOGIN PASSWORD '$key_password';"
+            echo "GRANT SELECT, UPDATE (last_used_at) ON developer_keys TO hearts_keys;"
+          } | "${fixture[@]}" exec -T db psql -X -q -v ON_ERROR_STOP=1 -U agent -d agent
+          bash "$GITHUB_WORKSPACE/deploy/rollout.sh" "$API_IMAGE" stage/docker-compose.yml
+          # The fresh Compose project must have real start and healthy events.
+          timeout 10 bash "$GITHUB_WORKSPACE/deploy/service-timing.sh" stage/services.time > times
+          for service in api browser; do
+            grep -Ex "DEPLOY_SERVICE $service ready [0-9]+ms" times
+          done
+          docker compose --profile browser exec -T browser /service/.venv/bin/python - <<'PY'
+          from playwright.sync_api import sync_playwright
+          with sync_playwright() as pw:
+              browser = pw.chromium.launch(chromium_sandbox=True)
+              page = browser.new_page()
+              page.set_content("<p>Hearts</p>")
+              assert page.inner_text("p") == "Hearts" and page.screenshot()
+              browser.close()
+          PY
           curl -fsS http://127.0.0.1:8000/health | jq -e '.status == "ok"'
-          docker compose exec -T db sh -ec 'PGPASSWORD="$POSTGRES_PASSWORD" psql -h 127.0.0.1 -U agent -d agent -Atc "SELECT 1"' | grep -qx 1
-      - name: Save tested image for dev
+          docker compose --profile db exec -T db sh -ec 'PGPASSWORD="$POSTGRES_PASSWORD" psql -h 127.0.0.1 -U agent -d agent -Atc "SELECT 1"' | grep -qx 1
+          docker compose --profile db exec -T db psql -X -v ON_ERROR_STOP=1 -U agent -d agent \
+            -c 'REVOKE DELETE ON proactivity_receipts FROM hearts_runtime'
+          if docker compose exec -T api /service/.venv/bin/python -m app.deploy_check 2>check.err; then
+            echo 'Missing receipt cleanup permission was not detected' >&2
+            exit 1
+          fi
+          grep -Fxq 'DEPLOY_CHECK_FAILED booking_database' check.err
+          docker compose --profile db exec -T db psql -X -v ON_ERROR_STOP=1 -U agent -d agent \
+            -c 'GRANT DELETE ON proactivity_receipts TO hearts_runtime'
+          # Read-only access is insufficient: successful logins update last_used_at.
+          docker compose --profile db exec -T db psql -X -v ON_ERROR_STOP=1 -U agent -d agent \
+            -c 'REVOKE UPDATE (last_used_at) ON developer_keys FROM hearts_keys'
+          if docker compose exec -T api /service/.venv/bin/python -m app.deploy_check 2>check.err; then
+            echo 'Missing key update permission was not detected' >&2
+            exit 1
+          fi
+          grep -Fxq 'DEPLOY_CHECK_FAILED key_database' check.err
+      - name: Verify developer OpenAPI from the tested image
+        id: swagger
+        run: |
+          bash deploy/check-openapi.sh "$API_IMAGE" > "$RUNNER_TEMP/openapi.json"
+          echo "sha=$(sha256sum "$RUNNER_TEMP/openapi.json" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - name: Save tested image for a possible dev merge
+        id: pr_image
+        if: >-
+          github.event_name == 'pull_request' && github.base_ref == 'dev' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          vars.AWS_DEPLOY_ROLE_ARN != ''
+        continue-on-error: true
+        run: |
+          docker save "$API_IMAGE" -o "$RUNNER_TEMP/api.tar"
+          echo "sha=$(sha256sum "$RUNNER_TEMP/api.tar" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      # Bind the archive and the expected schema to the successful Docker job.
+      - name: PR image ${{ steps.pr_image.outputs.sha }} OpenAPI ${{ steps.swagger.outputs.sha }}
+        if: steps.pr_image.outputs.sha != ''
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pr-api-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/api.tar
+          if-no-files-found: error
+          retention-days: 1
+      - name: Save freshly tested image for dev
+        id: dev_image
         if: github.ref == 'refs/heads/dev' && vars.AWS_DEPLOY_ROLE_ARN != ''
-        run: docker save "$API_IMAGE" -o "$RUNNER_TEMP/api.tar"
+        run: |
+          docker save "$API_IMAGE" -o "$RUNNER_TEMP/api.tar"
+          # A rebuild in the same run must not overwrite or reuse the first archive.
+          echo "build=$GITHUB_JOB-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: github.ref == 'refs/heads/dev' && vars.AWS_DEPLOY_ROLE_ARN != ''
         with:
-          name: dev-api
+          name: dev-api-${{ steps.dev_image.outputs.build }}
           path: ${{ runner.temp }}/api.tar
           if-no-files-found: error
           retention-days: 1
 
   deploy:
     name: Deploy dev
-    needs: [check, gitleaks, docker]
-    if: github.ref == 'refs/heads/dev' && vars.AWS_DEPLOY_ROLE_ARN != ''
+    needs:
+      - plan
+      - check
+      - check-core
+      - check-runtime
+      - memory-db
+      - runtime-db
+      - runtime-queue-db
+      - booking-phone-db
+      - playground-ui
+      - browser-agent-ui
+      - browser-orders-ui
+      - gitleaks
+      - docker
+    # A skipped job counts only when the plan proved that the PR already passed it.
+    if: >-
+      !cancelled() && !failure() &&
+      github.event_name != 'pull_request' && github.ref == 'refs/heads/dev' &&
+      vars.AWS_DEPLOY_ROLE_ARN != '' &&
+      needs.plan.result == 'success' &&
+      (needs.docker.result == 'success' ||
+       (needs.docker.result == 'skipped' && needs.plan.outputs.run_id != '' &&
+        needs.plan.outputs.attempt != '' && needs.plan.outputs.tested != '' &&
+        needs.plan.outputs.image_sha != '' && needs.plan.outputs.openapi_sha != '')) &&
+      (needs.gitleaks.result == 'success' ||
+       (needs.gitleaks.result == 'skipped' && needs.plan.outputs.run_id != '' &&
+        needs.plan.outputs.same_range == 'true')) &&
+      ((needs.check.result == 'success' && needs.check-core.result == 'success' &&
+        needs.check-runtime.result == 'success') ||
+       (needs.plan.outputs.run_id != '' &&
+        needs.check.result == 'skipped' && needs.check-core.result == 'skipped' &&
+        needs.check-runtime.result == 'skipped')) &&
+      (needs.memory-db.result == 'success' ||
+       (needs.memory-db.result == 'skipped' && needs.plan.outputs.run_id != '' &&
+        needs.plan.outputs.memory_db_passed == 'true')) &&
+      (needs.runtime-db.result == 'success' ||
+       (needs.runtime-db.result == 'skipped' && needs.plan.outputs.run_id != '' &&
+        needs.plan.outputs.runtime_db_passed == 'true')) &&
+      (needs.runtime-queue-db.result == 'success' ||
+       (needs.runtime-queue-db.result == 'skipped' && needs.plan.outputs.run_id != '' &&
+        needs.plan.outputs.runtime_queue_db_passed == 'true')) &&
+      (needs.booking-phone-db.result == 'success' ||
+       (needs.booking-phone-db.result == 'skipped' && needs.plan.outputs.run_id != '' &&
+        needs.plan.outputs.booking_phone_passed == 'true')) &&
+      (needs.playground-ui.result == 'success' ||
+       (needs.playground-ui.result == 'skipped' && needs.plan.outputs.run_id != '' &&
+        needs.plan.outputs.playground_ui_passed == 'true')) &&
+      (needs.browser-agent-ui.result == 'success' ||
+       (needs.browser-agent-ui.result == 'skipped' && needs.plan.outputs.run_id != '' &&
+        needs.plan.outputs.browser_agent_ui_passed == 'true')) &&
+      (needs.browser-orders-ui.result == 'success' ||
+       (needs.browser-orders-ui.result == 'skipped' && needs.plan.outputs.run_id != '' &&
+        needs.plan.outputs.browser_orders_ui_passed == 'true'))
+    outputs:
+      rebuild: ${{ steps.fallback.outputs.rebuild }}
+    env:
+      PR_RUN: ${{ needs.docker.result == 'skipped' && needs.plan.outputs.run_id || '' }}
+      DEV_BUILD: ${{ needs.docker.outputs.dev_build }}
+      OPENAPI_SHA: >-
+        ${{ needs.docker.result == 'skipped' && needs.plan.outputs.openapi_sha ||
+            needs.docker.outputs.openapi_sha }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 45
     concurrency: hearts-dev
-    permissions:
+    permissions: &deploy-permissions
+      actions: read
       contents: read
       id-token: write
-    steps:
+    steps: &deploy-steps
       - name: Reject stale deployments
         env:
           GH_TOKEN: ${{ github.token }}
         run: test "$(gh api "repos/$GITHUB_REPOSITORY/branches/dev" --jq .commit.sha)" = "$GITHUB_SHA"
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: actions/checkout@v7
         with:
-          name: dev-api
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Download the tested PR image
+        id: download
+        if: env.PR_RUN != ''
+        timeout-minutes: 3
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.PR_RUN }}
+          name: pr-api-${{ needs.plan.outputs.attempt }}
+          path: ${{ runner.temp }}/pr-image
+          digest-mismatch: error
+          skip-decompress: true
+      - name: Download the freshly tested image
+        id: fresh
+        if: env.PR_RUN == ''
+        timeout-minutes: 3
+        continue-on-error: ${{ github.job == 'deploy' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dev-api-${{ env.DEV_BUILD }}
           path: ${{ runner.temp }}
+          digest-mismatch: error
+      - name: Verify and load the tested image before AWS authentication
+        id: image
+        if: steps.download.outcome == 'success' || steps.fresh.outcome == 'success'
+        continue-on-error: ${{ env.PR_RUN != '' }}
+        env:
+          EXPECTED: ${{ needs.plan.outputs.image_sha }}
+          TESTED: ${{ needs.plan.outputs.tested }}
+        run: |
+          set -euo pipefail
+          [[ "$OPENAPI_SHA" =~ ^[0-9a-f]{64}$ ]]
+          cd "$RUNNER_TEMP"
+          if [[ -n "$PR_RUN" ]]; then
+            # Extract only the image. Never use a PR-supplied path or Compose file.
+            [[ "$EXPECTED" =~ ^[0-9a-f]{64}$ && "$TESTED" =~ ^[0-9a-f]{40}$ ]]
+            archive=(pr-image/*)
+            test "${#archive[@]}" -eq 1
+            unzip -p "${archive[0]}" api.tar > api.tar
+            echo "$EXPECTED  api.tar" | sha256sum --check -
+          fi
+          docker load -i api.tar
+          if [[ -n "$PR_RUN" ]]; then
+            docker tag "hearts-api:$TESTED" "hearts-api:$GITHUB_SHA"
+          fi
+          docker image inspect "hearts-api:$GITHUB_SHA" > /dev/null
+      - name: Request an isolated rebuild if the download or PR image verification failed
+        id: fallback
+        if: github.job == 'deploy' && steps.image.outcome != 'success'
+        run: |
+          echo "::warning::Image download or PR image verification failed. Rebuilding and testing before deployment."
+          echo "rebuild=true" >> "$GITHUB_OUTPUT"
+      - name: Recheck dev after loading the image and detect pending backup changes
+        id: backup
+        if: steps.image.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AUTO_MERGE_SHA: ${{ inputs.auto_merge_sha }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/branches/dev" --jq .commit.sha)" = "$GITHUB_SHA"
+          base=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=dev&event=push&status=success&per_page=1" --jq '.workflow_runs[0].head_sha // empty')
+          required=true
+          if [[ ( "$GITHUB_EVENT_NAME" == push || ( "$GITHUB_EVENT_NAME" == workflow_dispatch && -n "$AUTO_MERGE_SHA" ) ) && -n "$base" ]] && git merge-base --is-ancestor "$base" HEAD; then
+            # Reconcile on first installation too, even if the backup script merged earlier.
+            changed=$(git rev-list -1 --full-history "$base..HEAD" -- \
+              deploy/postgres-backup.yml deploy/postgres-backup.sh deploy/backup_ci.py)
+            if [[ -z "$changed" ]]; then required=false; fi
+          fi
+          echo "required=$required" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-python@v7
+        if: steps.image.outcome == 'success'
+        with:
+          python-version: "3.13"
+      - name: Install locked AWS SDK
+        if: steps.image.outcome == 'success'
+        run: |
+          python -m pip install uv==0.14.0
+          uv sync --locked --no-dev
       - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        id: aws
+        if: steps.image.outcome == 'success'
         with:
           role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
           aws-region: ap-northeast-2
-      - name: Publish the tested image and deploy by digest
+      - name: Verify a fresh restore before API rollout
+        if: steps.image.outcome == 'success'
+        env:
+          UPDATE_BACKUP_POLICY: ${{ steps.backup.outputs.required }}
+          DEV_INSTANCE_ID: ${{ vars.DEV_INSTANCE_ID }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/branches/dev" --jq .commit.sha)" = "$GITHUB_SHA"
+          env -u GH_TOKEN .venv/bin/python deploy/backup_ci.py
+          test "$(gh api "repos/$GITHUB_REPOSITORY/branches/dev" --jq .commit.sha)" = "$GITHUB_SHA"
+      - name: Sign in to ECR
+        id: registry
+        if: steps.image.outcome == 'success'
+        env:
+          ACCOUNT_ID: ${{ steps.aws.outputs.aws-account-id }}
+        run: |
+          set -euo pipefail
+          test -s "$GITHUB_WORKSPACE/docker-compose.yml"
+          [[ "$ACCOUNT_ID" =~ ^[0-9]{12}$ ]]
+          registry="$ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com"
+          tag="$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          aws ecr get-login-password | docker login --username AWS --password-stdin "$registry"
+          echo "image=$registry/hearts-dev:$tag" >> "$GITHUB_OUTPUT"
+      - name: Push the tested image to ECR
+        if: steps.image.outcome == 'success'
+        env:
+          IMAGE: ${{ steps.registry.outputs.image }}
+        run: |
+          set -euo pipefail
+          docker tag "hearts-api:$GITHUB_SHA" "$IMAGE"
+          docker push "$IMAGE"
+      - name: Resolve the immutable image digest
+        id: digest
+        if: steps.image.outcome == 'success'
+        env:
+          IMAGE: ${{ steps.registry.outputs.image }}
+        run: |
+          set -euo pipefail
+          digest=$(aws ecr describe-images --repository-name hearts-dev \
+            --image-ids "imageTag=${IMAGE##*:}" --query 'imageDetails[0].imageDigest' --output text)
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - name: Send the image digest and Compose file to SSM
+        id: rollout
+        if: steps.image.outcome == 'success'
         env:
           INSTANCE: ${{ vars.DEV_INSTANCE_ID }}
+          DIGEST: ${{ steps.digest.outputs.digest }}
         run: |
-          set -eu
-          account=$(aws sts get-caller-identity --query Account --output text)
-          registry="$account.dkr.ecr.$AWS_REGION.amazonaws.com"
-          tag="$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          image="$registry/hearts-dev:$tag"
-          aws ecr get-login-password | docker login --username AWS --password-stdin "$registry"
-          docker load -i "$RUNNER_TEMP/api.tar"
-          docker tag "hearts-api:$GITHUB_SHA" "$image"
-          docker push "$image"
-          digest=$(aws ecr describe-images --repository-name hearts-dev --image-ids "imageTag=$tag" --query 'imageDetails[0].imageDigest' --output text)
+          set -euo pipefail
+          compose="$GITHUB_WORKSPACE/docker-compose.yml"
+          compose_sha=$(sha256sum "$compose" | cut -d' ' -f1)
+          compose_b64=$(base64 -w 0 "$compose")
+          parameters=$(jq -cn --arg image "$DIGEST" --arg yaml "$compose_b64" --arg sha "$compose_sha" \
+            '{Digest:[$image], ComposeBase64:[$yaml], ComposeSha256:[$sha]}')
           command=$(aws ssm send-command --document-name HeartsDevDeploy --instance-ids "$INSTANCE" \
-            --parameters "Digest=$digest" --timeout-seconds 120 --query Command.CommandId --output text)
-          for attempt in {1..90}; do
-            sleep 5
-            status=$(aws ssm list-command-invocations --command-id "$command" --instance-id "$INSTANCE" \
-              --query 'CommandInvocations[0].Status' --output text)
-            case "$status" in
-              Success) echo "Deployed $digest"; exit 0 ;;
-              Pending|InProgress|Delayed|None) ;;
-              *) echo "SSM command $command: $status"; exit 1 ;;
-            esac
-          done
-          echo "Timed out waiting for SSM command $command"
-          exit 1
+            --parameters "$parameters" --timeout-seconds 120 --query Command.CommandId --output text)
+          [[ "$command" =~ ^[0-9a-f-]{36}$ ]]
+          echo "command=$command" >> "$GITHUB_OUTPUT"
+          echo "compose_sha=$compose_sha" >> "$GITHUB_OUTPUT"
+      - name: Wait for SSM and report server deployment times
+        if: steps.image.outcome == 'success'
+        env:
+          INSTANCE: ${{ vars.DEV_INSTANCE_ID }}
+          COMMAND_ID: ${{ steps.rollout.outputs.command }}
+          DIGEST: ${{ steps.digest.outputs.digest }}
+          COMPOSE_SHA: ${{ steps.rollout.outputs.compose_sha }}
+        run: |
+          set -euo pipefail
+          python3 -I deploy/wait_for_deploy.py
+          echo "Deployed $DIGEST with Compose SHA-256 $COMPOSE_SHA"
+      - name: Verify live Swagger and OpenAPI match the deployed image
+        if: steps.image.outcome == 'success'
+        env:
+          HOST: ${{ vars.DEV_PUBLIC_HOST }}
+        run: |
+          set -euo pipefail
+          [[ "$HOST" =~ ^[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+$ ]]
+          curl -fsS --retry 3 --max-time 10 "https://$HOST/docs" -o "$RUNNER_TEMP/docs.html"
+          grep -q 'id="swagger"' "$RUNNER_TEMP/docs.html"
+          curl -fsS --retry 3 --max-time 10 "https://$HOST/openapi.json" |
+            jq -ceS . > "$RUNNER_TEMP/live.json"
+          echo "$OPENAPI_SHA  $RUNNER_TEMP/live.json" | sha256sum -c -
+
+  # Reuse exactly the same checks, on a fresh runner without deployment permissions.
+  rebuild:
+    name: Rebuild and test Docker image
+    needs: deploy
+    if: >-
+      !cancelled() && needs.deploy.result == 'success' && needs.deploy.outputs.rebuild == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env: *docker-env
+    outputs: *docker-outputs
+    steps: *docker-steps
+
+  deploy-rebuilt:
+    name: Deploy rebuilt image to dev
+    needs: [plan, rebuild]
+    if: >-
+      !cancelled() && needs.rebuild.result == 'success' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      github.ref == 'refs/heads/dev' && vars.AWS_DEPLOY_ROLE_ARN != ''
+    env:
+      PR_RUN: ''
+      DEV_BUILD: ${{ needs.rebuild.outputs.dev_build }}
+      OPENAPI_SHA: ${{ needs.rebuild.outputs.openapi_sha }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    concurrency: hearts-dev
+    permissions: *deploy-permissions
+    steps: *deploy-steps

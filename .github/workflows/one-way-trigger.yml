@@ -1,0 +1,25 @@
+name: One-way trigger
+
+# 공개 저장소에서는 pull_request_target이 기본으로 막혀 있어, dev의 one-way.yml을 대신 실행한다.
+on:
+  pull_request:
+    branches: [dev]
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  actions: write
+
+jobs:
+  dispatch:
+    # 포크의 PR은 토큰 권한이 없어 직접 실행해야 한다.
+    if: >-
+      github.event.pull_request.base.ref == 'dev'
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && (github.event.action != 'edited' || github.event.changes.base)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: gh workflow run one-way.yml --repo "$GITHUB_REPOSITORY" --ref dev -f pr="$PR_NUMBER"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
