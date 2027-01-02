@@ -7,7 +7,7 @@ import secrets
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta, timezone
 from time import monotonic_ns
-from typing import Annotated, Literal, NoReturn
+from typing import TYPE_CHECKING, Annotated, Literal, NoReturn
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -52,6 +52,9 @@ from app.integration.connectors.kat import (
     KatError,
     Receipt,
 )
+
+if TYPE_CHECKING:
+    from app.runtime.kat_phone import KatLines
 
 logger = logging.getLogger(__name__)
 INTERRUPTED = {"CANCELED", "FAILED"}
@@ -232,10 +235,18 @@ class CallView(BaseModel):
     finished: bool
 
 
+class LineOwner(BaseModel):
+    """웹에서 7a 실전화를 선택한 원 로그인과 발신 주체."""
+
+    login: UUID | None
+    chat: bool
+
+
 class Call(BaseModel):
     """통화 한 건의 기록. 값이 바뀔 때마다 PhoneService가 저장한다."""
 
     approval: Approval
+    line: LineOwner | None = Field(default=None, exclude_if=lambda v: v is None)
     group: int | None = None
     agent: int | None = None
     receipt: Receipt | None = None
@@ -254,6 +265,7 @@ class Call(BaseModel):
     # Agent 실행이 결과를 기다리는 동안에는 서버가 KAT를 조회한다.
     _waiting: bool = PrivateAttr(default=False)
     _dialing: asyncio.Task | None = PrivateAttr(default=None)
+    _dispatch_started: bool = PrivateAttr(default=False)
     _stopped: asyncio.Event | None = PrivateAttr(default=None)
     _retention: asyncio.TimerHandle | None = PrivateAttr(default=None)
 
@@ -358,6 +370,7 @@ class PhoneService:
         self.client = client
         self.store: BaseStore = InMemoryStore()
         self.calls: dict[UUID, Call] = {}
+        self.lines: KatLines | None = None
         # KAT 유료 발신 비용을 막는다. 0이면 발신하지 않는다.
         self.daily_per_user = _limit("HEARTS_KAT_DAILY_CALLS", 20)
         self.daily_total = _limit("HEARTS_KAT_DAILY_CALLS_TOTAL", 100)
@@ -495,6 +508,8 @@ class PhoneService:
             call.report, call.history_id, call.received_at = result
         self._schedule_expiry(call, datetime.now(UTC))
         call._changed.set()
+        if call.line and self.lines:
+            await self.lines.saved(call)
 
     def has_approval(self, approval_id: UUID) -> bool:
         return any(c.approval.approval_id == approval_id for c in self.calls.values())
@@ -502,6 +517,9 @@ class PhoneService:
     def _evictable(self, call: Call) -> bool:
         call.expire()
         if not call.finished or call._waiting or call._lock.locked():
+            return False
+        # 종료 응답을 받아도 원 영수증 저장과 회선 반납을 재시도하는 동안은 보존한다.
+        if call.line and self.lines and call.approval.action.operation_id in self.lines.watching:
             return False
         if call.inquiry:
             return datetime.now(UTC) >= call.inquiry.recheck.available_until
@@ -514,7 +532,13 @@ class PhoneService:
             and call.report is None
         )
 
-    async def _add(self, approval: Approval, *, inquiry: InquiryState | None = None) -> Call:
+    async def _add(
+        self,
+        approval: Approval,
+        *,
+        inquiry: InquiryState | None = None,
+        line: LineOwner | None = None,
+    ) -> Call:
         def ensure_new():
             if approval.action.operation_id in self.calls or (
                 inquiry is not None and self.has_approval(approval.approval_id)
@@ -542,14 +566,16 @@ class PhoneService:
                 break
             if len(self.calls) >= MAX_CALLS:
                 raise HTTPException(429, "대기 중인 전화가 많습니다.")
-        call = Call(approval=approval, inquiry=inquiry)
+        call = Call(approval=approval, inquiry=inquiry, line=line)
         self.calls[approval.action.operation_id] = call
         # 첫 저장이 끝나기 전의 조회가 기록이 없다고 보고 통화를 지우지 않게 한다.
         async with call._lock:
             await self._save(call)
         return call
 
-    async def prepare(self, scope: Scope, spec: CallSpec) -> CallView:
+    async def prepare(
+        self, scope: Scope, spec: CallSpec, *, line: LineOwner | None = None
+    ) -> CallView:
         """사용자가 직접 작성한 전화의 승인안. Agent 실행과 무관하다."""
         action = Action(
             operation_id=uuid4(),
@@ -563,13 +589,22 @@ class PhoneService:
                 approval_id=uuid4(),
                 action=action,
                 expires_at=datetime.now(UTC) + timedelta(minutes=5),
-            )
+            ),
+            line=line,
         )
         return call.view(self.client)
 
-    def owned(self, scope: Scope, call_id: UUID) -> Call:
+    def owned(
+        self, scope: Scope, call_id: UUID, *, managed: bool = False, login: UUID | None = None
+    ) -> Call:
         call = self.calls.get(call_id)
-        if not call or call.inquiry is not None or call.approval.action.scope != scope:
+        if (
+            not call
+            or call.inquiry is not None
+            or call.approval.action.scope != scope
+            or bool(call.line) != managed
+            or (call.line and call.line.login != login)
+        ):
             raise HTTPException(404, "전화 요청이 없습니다.")
         return call
 
@@ -595,11 +630,47 @@ class PhoneService:
             call.decide(ApprovalStatus.CONSUMED if approved else ApprovalStatus.REJECTED)
             await self._save(call)
             if approved:
-                await self._dial(call)
+                if call.line:
+                    # HTTP 연결 종료와 상관없이 원 영수증을 저장한다. 잠금은 발신 완료까지 유지한다.
+                    call._dialing = asyncio.create_task(self._dial(call))
+                    try:
+                        await asyncio.shield(call._dialing)
+                    except asyncio.CancelledError:
+                        await call._dialing
+                        raise
+                else:
+                    await self._dial(call)
             return call.view(self.client)
 
     async def _dial(self, call: Call) -> None:
+        if not call.line:
+            return await self._dispatch(call)
+        try:
+            await self._dispatch(call)
+        except (Exception, asyncio.CancelledError) as exc:
+            # 카운터·발신 준비·영수증 저장의 실패를 구분한다. 업체 전송은 재시도하지 않는다.
+            logger.warning("7a 전화 상태 저장 재확인 (%s)", type(exc).__name__)
+            if not call._dispatch_started:
+                call.agent = None
+                call.error = call.error or "발신 준비 중 오류가 발생해 전화하지 않았습니다."
+            elif not call.receipt:
+                call.error = "발신 응답을 확인하지 못했습니다." + CHECK_KAT
+            try:
+                await self._save(call)
+            except Exception:
+                if self.lines:
+                    self.lines.watch(call, persist=True)
+                raise HTTPException(503, "원 통화 상태를 다시 확인하세요.") from None
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+
+    async def _dispatch(self, call: Call) -> None:
         action = call.approval.action
+        if call.line:
+            if not self.lines or not await self.lines.reserve(call):
+                call.error = "7a 회선 또는 실행 권한을 확인할 수 없어 발신하지 않았습니다."
+                await self._save(call)
+                return
         if refused := await self.count_dial(action.scope):
             call.error = refused
             await self._save(call)
@@ -610,6 +681,11 @@ class PhoneService:
                 call.agent = agent
                 # 재시작 후 발신을 요청했을 가능성이 있는지 구분할 수 있게 먼저 저장한다.
                 await self._save(call)
+                if call.line and (not self.lines or not await self.lines.enter(call)):
+                    call.agent = None
+                    call.error = "7a 발신 권한을 확인할 수 없어 발신하지 않았습니다."
+                    await self._save(call)
+                    return
                 lease = active_turn.get()
                 if lease:
                     try:
@@ -626,6 +702,7 @@ class PhoneService:
                     call.error = "실행이 중지되어 발신하지 않았습니다."
                     await self._save(call)
                     return
+                call._dispatch_started = True
                 call.receipt = await self.client.make_phone_call(
                     call.group,
                     channel,
@@ -635,6 +712,8 @@ class PhoneService:
                 )
         except (KatError, KeyError, ValueError, TypeError) as exc:
             call.error = str(exc) if isinstance(exc, KatError) else "KAT 설정 응답 오류"
+            if call.line and not call._dispatch_started:
+                call.agent = None
             if call.agent:
                 call.error += CHECK_KAT
         await self._save(call)
@@ -693,11 +772,11 @@ class PhoneService:
                 call._last_poll_start = started
 
     async def call_approved(
-        self, action: Action, *, stopped: asyncio.Event | None = None
+        self, action: Action, *, stopped: asyncio.Event | None = None, line: LineOwner | None = None
     ) -> ToolResult:
         """사용자가 승인한 Agent의 전화. 같은 operation_id로는 다시 발신하지 않는다."""
         if action.operation_id in self.calls:
-            return await self.recover(action)
+            return await self.recover(action, line=line)
         try:
             call = await self._add(
                 Approval(
@@ -705,7 +784,8 @@ class PhoneService:
                     action=action,
                     status=ApprovalStatus.CONSUMED,
                     expires_at=datetime.now(UTC),
-                )
+                ),
+                line=line,
             )
         except HTTPException as exc:
             return ToolResult(
@@ -729,10 +809,10 @@ class PhoneService:
         async with call._lock:
             await self._dial(call)
 
-    async def recover(self, action: Action) -> ToolResult:
+    async def recover(self, action: Action, *, line: LineOwner | None = None) -> ToolResult:
         """기존 통화만 조회한다. 만료되거나 지워진 기록은 미발신의 증거가 아니다."""
         if call := self.calls.get(action.operation_id):
-            if call.inquiry or call.approval.action != action:
+            if call.line != line or call.inquiry or call.approval.action != action:
                 raise ActionConflict("통화 기록이 승인한 작업과 다릅니다.")
             try:
                 return await self.wait_for_result(call)
@@ -998,7 +1078,9 @@ class _PhoneInput(BaseModel):
     action: Annotated[Action, InjectedToolArg]
 
 
-def phone_tool(service: PhoneService, *, stopped: asyncio.Event | None = None) -> ToolSpec:
+def phone_tool(
+    service: PhoneService, *, stopped: asyncio.Event | None = None, line: LineOwner | None = None
+) -> ToolSpec:
     @tool(args_schema=_PhoneInput)
     async def make_phone_call(
         phone_number: str,
@@ -1013,7 +1095,12 @@ def phone_tool(service: PhoneService, *, stopped: asyncio.Event | None = None) -
         받는 번호와 목적을 확인한 뒤 호출하세요. 번호를 추측하지 마세요.
         다른 후보는 사용자가 허용한 범위에서 새 승인을 받아야 합니다.
         """
+        if line:
+            return await service.call_approved(action, stopped=stopped, line=line)
         return await service.call_approved(action, stopped=stopped)
+
+    async def recover(action):
+        return await service.recover(action, line=line)
 
     return ToolSpec(
         tool=make_phone_call,
@@ -1022,7 +1109,7 @@ def phone_tool(service: PhoneService, *, stopped: asyncio.Event | None = None) -
         prepare=check_call,
         preview=preview_call,
         revise=revise_call,
-        recover=service.recover,
+        recover=recover if line else service.recover,
         target_key=lambda args: args["phone_number"],
         wait_result=service.wait_late_result,
         retry_on_unknown=False,

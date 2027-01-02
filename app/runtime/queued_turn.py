@@ -138,8 +138,10 @@ class _Jobs(JobQueue):
         # 종료된 자체 턴과 그 영수증만 정리한다. 실행권 반납이 불명인 행은 남긴다.
         async with self.transaction() as cur:
             await cur.execute(
-                """DELETE FROM runtime.rt_resource r USING runtime.rt_mock_line m
-                   WHERE r.call_id=m.call_id AND r.claim_id IS NULL
+                """DELETE FROM runtime.rt_resource r
+                   WHERE (EXISTS (SELECT FROM runtime.rt_mock_line m WHERE m.call_id=r.call_id)
+                          OR EXISTS (SELECT FROM runtime.rt_kat_line k WHERE k.call_id=r.call_id))
+                     AND r.claim_id IS NULL
                      AND r.closed_at<clock_timestamp()-make_interval(mins => %s)""",
                 (RUNTIME_RETENTION_MINUTES,),
             )
@@ -161,8 +163,10 @@ class _Jobs(JobQueue):
                           WHERE f.run_id=r.run_id AND p.started_at IS NOT NULL
                             AND f.stopped_by IS NULL AND p.result IS NULL
                       )
-                      AND NOT EXISTS (SELECT FROM runtime.rt_ticket h
-                                      WHERE h.run_id=r.run_id AND NOT h.released)
+                      AND NOT EXISTS (
+                          SELECT FROM runtime.rt_ticket h LEFT JOIN runtime.rt_resource s USING(claim_id)
+                          WHERE h.run_id=r.run_id AND (NOT h.released OR
+                              (s.call_id IS NOT NULL AND s.closed_at IS NULL)))
                     ORDER BY r.ended_at LIMIT 100 FOR UPDATE OF r SKIP LOCKED
                 ), receipts AS (
                     DELETE FROM runtime.rt_receipt WHERE run_id IN (SELECT run_id FROM expired)
@@ -208,6 +212,24 @@ async def erase_turns(conn, scope: Scope) -> bool:
     )
     if await pending.fetchone():
         return False
+    if await (
+        await conn.execute("SELECT 1 WHERE to_regclass('runtime.rt_kat_line') IS NOT NULL")
+    ).fetchone():
+        # 진행 중이거나 종료를 확인할 수 없는 실제 회선은 턴 삭제로도 반납하지 않는다.
+        active = await conn.execute(
+            """SELECT 1 FROM runtime.rt_resource r JOIN runtime.rt_kat_line k USING(call_id)
+               WHERE r.owner->>'user_id'=%s AND r.owner->>'assistant_id'=%s
+                 AND r.closed_at IS NULL LIMIT 1""",
+            pair[1:],
+        )
+        if await active.fetchone():
+            return False
+        await conn.execute(
+            """DELETE FROM runtime.rt_resource r USING runtime.rt_kat_line k
+               WHERE r.call_id=k.call_id AND r.closed_at IS NOT NULL
+                 AND r.owner->>'user_id'=%s AND r.owner->>'assistant_id'=%s""",
+            pair[1:],
+        )
     if await (
         await conn.execute("SELECT 1 WHERE to_regclass('runtime.rt_mock_line') IS NOT NULL")
     ).fetchone():

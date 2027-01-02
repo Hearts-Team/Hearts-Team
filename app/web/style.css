@@ -83,7 +83,7 @@ footer { padding:14px 0 22px; text-align:center }
 .loop-options,.gateway-picker { width:64% }
 .loop-options:has(#toolsLoop) { width:auto; min-width:64% }
 .gateway-picker { font-size:inherit; color:var(--ink) }
-#llmGateway,#browserRoute { width:100%; padding-left:12px }
+#llmGateway,#browserRoute,#phoneRoute { width:100%; padding-left:12px }
 .loop-options { padding:3px; border-radius:11px; background:#f1f3f7 }
 .loop-options label { position:relative; flex:1 0 auto }
 .loop-options span { justify-content:center; height:30px; padding:0 6px; border-radius:8px; cursor:pointer }

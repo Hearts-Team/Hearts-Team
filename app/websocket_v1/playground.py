@@ -193,6 +193,10 @@ async def _watch(
     run = socket.state.runs.get(UUID(sub.run_id))
     if run is None or run.task.scope != socket.state.scope:
         raise HTTPException(404)
+    if run.phone_route == "14-8-2-kat" and (
+        commands is None or run.usage_key_id != getattr(socket.state, "usage_key_id", None)
+    ):
+        raise HTTPException(404)
     if not (_android_run(run, socket.state.usage_key_id) if commands is None else _eligible(run)):
         raise HTTPException(404)
 
